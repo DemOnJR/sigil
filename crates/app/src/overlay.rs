@@ -33,6 +33,8 @@ struct Seen {
     items: Vec<ItemId>,
     /// Where it is (`IN_INVENTORY`…), 0 when that was not worked out.
     place: u8,
+    /// How many of the item the label prices (a reward list's "3x Exalted Orb"); 1 on items.
+    qty: f32,
 }
 
 /// What the scanner found in one frame.
@@ -221,7 +223,7 @@ pub fn start(cx: &mut App, services: Services) {
                         if let Some((_, names)) = &uniques {
                             for (rect, cell, title, place) in std::mem::take(&mut scene.cards) {
                                 if let Some(id) = match_name(&title, names) {
-                                    scene.seen.push(Seen { rect, cell, items: vec![id], place });
+                                    scene.seen.push(Seen { rect, cell, items: vec![id], place, qty: 1.0 });
                                 }
                             }
                         }
@@ -337,6 +339,8 @@ const IN_EQUIPMENT: u8 = 2;
 const IN_STASH: u8 = 4;
 const IN_GUILD_STASH: u8 = 8;
 const IN_OTHER: u8 = 16;
+/// Marks a row of a reward list (with `IN_OTHER`): text, not an item in a slot.
+const LISTED: u8 = 32;
 
 /// Apply the "labels in …" switches of the settings.
 pub fn set_label_places(c: &crate::config::Config) {
@@ -504,6 +508,62 @@ fn gem_level(frame: &sigil_overlay_win::Frame, rect: (f32, f32, f32, f32)) -> Op
     let numeral: String = glyphs.into_iter().rev().collect();
     const ROMAN: [&str; 20] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX"];
     ROMAN.iter().position(|r| *r == numeral).map(|i| i as u8 + 1)
+}
+
+/// "3x Orb of Alchemy" → (3, "Orb of Alchemy"). The count's 1 often reads as I or l.
+fn reward_line(text: &str) -> Option<(f32, &str)> {
+    let (count, name) = text.trim().split_once(' ')?;
+    let digits = count.strip_suffix(['x', 'X'])?;
+    let n = match digits {
+        "I" | "l" | "i" | "|" => 1,
+        d => d.parse::<u32>().ok().filter(|n| (1..1000).contains(n))?,
+    };
+    let name = name.trim();
+    (name.len() >= 3).then_some((n as f32, name))
+}
+
+/// Rows of a reward list written on parchment at the left of the screen: where to put each
+/// row's label (just left of its text), the item and how many. Read again only when the
+/// list's picture changes; the page is told by its colour before any text is read.
+fn reward_rows(
+    ocr: &sigil_overlay_win::ocr::Ocr,
+    frame: &sigil_overlay_win::Frame,
+    last: &mut (u64, Vec<((f32, f32, f32, f32), ItemId, f32)>),
+) -> Vec<((f32, f32, f32, f32), ItemId, f32)> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (x0, y0) = (fh * 37 / 1000, fh * 10 / 100);
+    let (w, h) = (fh * 48 / 100, fh * 53 / 100);
+    if x0 + w > fw || w < 16 || h < 16 {
+        return Vec::new();
+    }
+    let parchment = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        let (b, g, r) = (i32::from(frame.bgra[i]), i32::from(frame.bgra[i + 1]), i32::from(frame.bgra[i + 2]));
+        r > 165 && g > 150 && b > 130 && r >= g && g >= b && r - b < 60
+    };
+    let column = x0 + w * 55 / 100;
+    let steps = (y0..y0 + h).step_by(4);
+    let pale = steps.clone().filter(|&y| parchment(column, y)).count();
+    if pale * 8 < steps.count() {
+        *last = (0, Vec::new());
+        return Vec::new();
+    }
+    let hash = region_hash(frame, x0, y0, w, h);
+    if hash == last.0 {
+        return last.1.clone();
+    }
+    let side = fh as f32 * 0.05;
+    let rows = ocr
+        .read(&crop(frame, x0, y0, w, h), w as u32, h as u32)
+        .into_iter()
+        .filter_map(|line| {
+            let (qty, name) = reward_line(&line.text)?;
+            let (x, y) = (line.rect.0 + x0 as f32, line.rect.1 + y0 as f32);
+            Some(((x - side - side * 0.2, y - 2.0, side, line.rect.3 + 4.0), item_id(name), qty))
+        })
+        .collect::<Vec<_>>();
+    *last = (hash, rows.clone());
+    rows
 }
 
 /// Letters of a name, upper case: what is left of a title once its ornaments and spacing
@@ -696,6 +756,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut pins: Vec<Pin> = Vec::new();
     let mut last_title: (u64, u8) = (0, 0);
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
+    let mut last_rewards: (u64, Vec<((f32, f32, f32, f32), ItemId, f32)>) = (0, Vec::new());
     let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
     let mut last_cursor = None;
     let (mut was_hovering, mut last_left) = (false, 0u8);
@@ -815,7 +876,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         && let Some(kind) = uncut().get(&ItemId(item))
                     {
                         let items = vec![item_id(&format!("{} (Level {level})", UNCUT[*kind]))];
-                        seen.push(Seen { rect: snap_to_lines(&img, rect), cell: grid.cell, items, place });
+                        seen.push(Seen { rect: snap_to_lines(&img, rect), cell: grid.cell, items, place, qty: 1.0 });
                     }
                 }
                 grids.push(grid);
@@ -834,7 +895,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     let e = img.height as f32 / 1440.0 * 3.0;
                     let (x, y, w, h) = hit.rect;
                     let rect = (x - e, y - e, w + 2.0 * e, h + 2.0 * e);
-                    seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)], place: left });
+                    seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)], place: left, qty: 1.0 });
                 }
             }
             // The uniques collection tab has no slots: cards with the unique's name on top.
@@ -844,6 +905,13 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 if place & (IN_STASH | IN_GUILD_STASH) != 0 && hidden & place == 0 {
                     let cell = img.height as f32 * 0.0487;
                     cards = find_cards(ocr, &frame, &mut last_cards).into_iter().map(|(rect, title)| (rect, cell, title, place)).collect();
+                }
+            }
+            // A reward list on parchment (Runeshape Combinations): rows of "3x Exalted Orb".
+            if hidden & IN_OTHER == 0 && let Some(ocr) = ocr.as_ref() {
+                let cell = img.height as f32 * 0.0487;
+                for (rect, item, qty) in reward_rows(ocr, &frame, &mut last_rewards) {
+                    seen.push(Seen { rect, cell, items: vec![item], place: IN_OTHER | LISTED, qty });
                 }
             }
             // The game paints the hovered item's slot green, so it may not match while the mouse
@@ -1366,7 +1434,7 @@ fn seen_item(grid: &Grid, hit: &sigil_vision::Hit, catalog: &Catalog) -> Seen {
     if items.is_empty() {
         items.push(ItemId(hit.item));
     }
-    Seen { rect, cell: grid.cell, items, place: 0 }
+    Seen { rect, cell: grid.cell, items, place: 0, qty: 1.0 }
 }
 
 /// Move each edge of an item's rectangle onto the pixel its grid line is actually drawn on
@@ -1450,7 +1518,7 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
             let cheapest = known.iter().min_by(|a, b| a.exalted.total_cmp(&b.exalted))?;
             let shared = seen.items.len() > 1 && known.len() > 1;
             let (x, y, w, h) = seen.rect;
-            let mut text = format_value(cheapest.exalted, unit, rates);
+            let mut text = format_value(cheapest.exalted * seen.qty, unit, rates);
             // ∧: worth at least this much (the picture is shared with a pricier variant), or
             // the price rose since the previous window. ∨: it fell.
             // A currency shown in its own unit (a Divine Orb is always 1D) has a fixed price: no mark.
@@ -1474,7 +1542,8 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
                 dot: (seen.cell / 36.0).round().max(1.0) / s,
                 text,
                 color: tier_text(tier),
-                border: (tier >= Tier::Mid).then(|| tier.color()),
+                // A row of a reward list is text, not a slot: no border around it.
+                border: (tier >= Tier::Mid && seen.place & LISTED == 0).then(|| tier.color()),
                 alpha: 1.0,
             })
         })
@@ -1608,6 +1677,15 @@ mod tests {
     use super::{PriceUnit, Rates, format_value};
 
     #[test]
+    fn reward_lines_give_count_and_name() {
+        use super::reward_line;
+        assert_eq!(reward_line("3x Orb of Alchemy"), Some((3.0, "Orb of Alchemy")));
+        assert_eq!(reward_line("IX Lesser Ward Rune"), Some((1.0, "Lesser Ward Rune")));
+        assert_eq!(reward_line("Unique Jewellery"), None);
+        assert_eq!(reward_line("Runeshape Combinations"), None);
+    }
+
+    #[test]
     fn a_badly_read_title_still_names_its_window() {
         use super::{IN_GUILD_STASH, IN_OTHER, IN_STASH, title_place};
         for guild in ["GUILD STASH", "UILD STASH", "IJII-D STASH", "GUILD Sl ASH"] {
@@ -1661,6 +1739,9 @@ mod tests {
                     println!("  upper: {}", line.join(" "));
                 }
             }
+        }
+        for (rect, item, qty) in super::reward_rows(&ocr, &frame, &mut (0, Vec::new())) {
+            println!("reward {rect:?} {qty} x {:016x}", item.0);
         }
         let started = std::time::Instant::now();
         let cards = super::find_cards(&ocr, &frame, &mut (0, Vec::new()));

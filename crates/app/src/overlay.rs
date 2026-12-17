@@ -698,6 +698,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
     let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
     let mut last_cursor = None;
+    let (mut was_hovering, mut last_left) = (false, 0u8);
     // Items in a grid priced by a price check: (rect, cell, exalted, look). The check knows
     // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
     let mut checks: Vec<((f32, f32, f32, f32), f32, f64, Option<[u8; 16]>)> = Vec::new();
@@ -747,7 +748,16 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             // inside its area are only its slot frames lining up, never a real grid.
             let stash = sigil_vision::read_stash(&img, &layouts, &catalog);
             // The window on the left is only read when one of its switches is off.
-            let left = if (hidden | hovered) & (IN_STASH | IN_GUILD_STASH | IN_OTHER) != 0 { left_window(ocr.as_ref(), &frame, &mut last_title) } else { 0 };
+            // A tooltip may lie over the title while the mouse is on an item: keep what the
+            // window was before.
+            let left = if (hidden | hovered) & (IN_STASH | IN_GUILD_STASH | IN_OTHER) == 0 {
+                0
+            } else if was_hovering && last_left != 0 {
+                last_left
+            } else {
+                left_window(ocr.as_ref(), &frame, &mut last_title)
+            };
+            last_left = left;
             let half = img.width as f32 / 2.0;
             let mut found = sigil_vision::find_grids(&img);
             // The gem tab: rows of 12 smaller cells under headings, found by their own lines.
@@ -767,7 +777,9 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         continue;
                     }
                 }
-                let inventory = grid.cols == 12 && grid.rows == 5 && grid.x > img.width as f32 / 2.0;
+                // Any grid on the right is the inventory: a tooltip lying over part of it makes
+                // it come out smaller than 12 x 5.
+                let inventory = grid.x > img.width as f32 / 2.0;
                 let place = if inventory { IN_INVENTORY } else { left };
                 if hidden & place != 0 {
                     grids.push(grid);
@@ -926,6 +938,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             } else {
                 calm = seen.clone();
             }
+            was_hovering = hovering;
             pins.retain_mut(|p| {
                 let (x, y, w, h) = p.rect;
                 // Only while a grid still covers the slot.
@@ -1081,7 +1094,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             // Places set to "hover": only the item under the mouse keeps its label.
             if hovered != 0 {
                 let under = |r: &(f32, f32, f32, f32)| cursor.is_some_and(|(mx, my)| mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3);
-                seen.retain(|s| hovered & s.place == 0 || under(&s.rect));
+                // The hovered slot is tinted and a tooltip may cover its neighbours, so the
+                // item under the mouse is the one seen there before the mouse came, when
+                // there is one.
+                let before = calm.iter().find(|c| hovered & c.place != 0 && under(&c.rect)).cloned();
+                seen.retain(|s| hovered & s.place == 0 || (before.is_none() && under(&s.rect)));
+                if let Some(item) = before {
+                    seen.retain(|s| !under(&s.rect));
+                    seen.push(item);
+                }
                 cards.retain(|c| hovered & c.3 == 0 || under(&c.0));
                 if hovered & IN_EQUIPMENT != 0 {
                     equipped.retain(|e| !e.3 || under(&e.0));

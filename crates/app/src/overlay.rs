@@ -45,6 +45,8 @@ struct Scene {
     pinned: Vec<((f32, f32, f32, f32), f32, String)>,
     /// Items a price check priced: (rect, cell, exalted value, in an equipment slot).
     equipped: Vec<((f32, f32, f32, f32), f32, f64, bool)>,
+    /// Cards of the uniques collection tab: (picture area, cell, the title as read).
+    cards: Vec<((f32, f32, f32, f32), f32, String)>,
 }
 
 /// An equipped item priced by a price check. Its mods set its price, and only the copied text
@@ -193,6 +195,8 @@ pub fn start(cx: &mut App, services: Services) {
         let mut tips: HashMap<String, Tip> = HashMap::new();
         let mut tip_ctx: Option<(String, &'static str)> = None;
         let mut last: Option<(Scene, HashMap<ItemId, Price>)> = None;
+        // Unique names of the league, to tell which unique a card's title is.
+        let mut uniques: Option<(String, Vec<(String, ItemId)>)> = None;
         while let Some(msg) = scenes.recv().await {
             let (scene, fresh_prices) = match msg {
                 Msg::Scene(scene) => {
@@ -201,6 +205,24 @@ pub fn start(cx: &mut App, services: Services) {
                     if tip_ctx.as_ref() != Some(&now_ctx) {
                         tips.clear();
                         tip_ctx = Some(now_ctx);
+                    }
+                    let mut scene = scene;
+                    if !scene.cards.is_empty() {
+                        let league = services.league();
+                        if uniques.as_ref().is_none_or(|(l, _)| *l != league) {
+                            let (api, lg) = (services.api.clone(), league.clone());
+                            let art = services.run(async move { api.unique_art(&lg, &crate::config::dir()).await }).await;
+                            if let Some(Ok(art)) = art {
+                                uniques = Some((league, art.keys().map(|n| (letters(n), item_id(n))).collect()));
+                            }
+                        }
+                        if let Some((_, names)) = &uniques {
+                            for (rect, cell, title) in std::mem::take(&mut scene.cards) {
+                                if let Some(id) = match_name(&title, names) {
+                                    scene.seen.push(Seen { rect, cell, items: vec![id] });
+                                }
+                            }
+                        }
                     }
                     (scene, None)
                 }
@@ -351,6 +373,233 @@ fn left_window(ocr: Option<&sigil_overlay_win::ocr::Ocr>, frame: &sigil_overlay_
     last.1
 }
 
+/// Cell of the gem stash tab and the x of its first line, as shares of the window's height.
+const GEM_CELL: f32 = 48.0 / 1080.0;
+const GEM_LEFT: f32 = 31.0 / 1080.0;
+/// An uncut gem told by its upper part: the catalog's picture is a looser fit there (the
+/// right kind measured 0.52–0.80, the next kind 1.30–1.44, other items above 1.0).
+const UPPER_MAX: f32 = 0.85;
+const UPPER_MARGIN: f32 = 1.5;
+const UNCUT: [&str; 3] = ["Uncut Skill Gem", "Uncut Spirit Gem", "Uncut Support Gem"];
+
+/// Uncut gems of every level → which kind (index into [`UNCUT`]).
+fn uncut() -> &'static HashMap<ItemId, usize> {
+    static MAP: std::sync::OnceLock<HashMap<ItemId, usize>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        UNCUT.iter().enumerate().flat_map(|(k, name)| (1..=20).map(move |l| (item_id(&format!("{name} (Level {l})")), k))).collect()
+    })
+}
+
+/// The rows of the gem stash tab. Its cells are smaller than a stash tab's and stand in
+/// strips under headings, so they are found by the lines between their 12 columns: a pixel
+/// row is part of a cell row when nearly all 11 lines show on it.
+fn gem_rows(frame: &sigil_overlay_win::Frame) -> Vec<sigil_vision::Grid> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let cell = fh as f32 * GEM_CELL;
+    let left = fh as f32 * GEM_LEFT;
+    let off = ((fh as f32 / 540.0).round() as usize).max(2);
+    let lines: Vec<usize> = (1..12).map(|k| (left + k as f32 * cell).round() as usize).collect();
+    if lines.iter().any(|&x| x + off >= fw || x < off) {
+        return Vec::new();
+    }
+    let lum = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        i32::from(frame.bgra[i]) + i32::from(frame.bgra[i + 1]) + i32::from(frame.bgra[i + 2])
+    };
+    let shown = |y: usize| lines.iter().filter(|&&x| ((lum(x - off, y) + lum(x + off, y)) / 2 - lum(x, y)).abs() > 9).count() >= 9;
+    let (y0, y1) = (fh * 15 / 100, fh * 70 / 100);
+    let mut grids: Vec<sigil_vision::Grid> = Vec::new();
+    let mut y = y0;
+    while y < y1 {
+        if !shown(y) {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < y1 && shown(y) {
+            y += 1;
+        }
+        let len = (y - start + 1) as f32;
+        let rows = (len / cell).round();
+        if rows < 1.0 || (len - rows * cell).abs() > cell * 0.15 {
+            continue;
+        }
+        let top = start as f32 - 0.5;
+        match grids.last_mut() {
+            Some(g) if (top - (g.y + g.rows as f32 * g.cell)).abs() < 3.0 => g.rows += rows as u32,
+            _ => grids.push(sigil_vision::Grid { x: left + 0.5, y: top, cell, cols: 12, rows: rows as u32 }),
+        }
+    }
+    grids
+}
+
+/// The level written on a gem: a white Roman numeral in the cell's lower right. `None` when
+/// it does not read as a number from 1 to 20.
+fn gem_level(frame: &sigil_overlay_win::Frame, rect: (f32, f32, f32, f32)) -> Option<u8> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let cell = rect.2;
+    let (x0, x1) = ((rect.0 + cell * 0.1) as usize, ((rect.0 + cell) as usize).min(fw));
+    let (y0, y1) = ((rect.1 + cell * 0.45) as usize, ((rect.1 + cell) as usize).min(fh));
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return None;
+    }
+    let white = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        frame.bgra[i..i + 3].iter().all(|&c| c > 205)
+    };
+    // The numeral's rows: the band of its height holding the most white.
+    let tall = ((cell * 0.208).round() as usize).max(4);
+    // Judged on the cell's right part, where the numeral ends: glints of the picture on the left must not pull the band off it.
+    let from = (rect.0 + cell * 0.55) as usize;
+    let per_row: Vec<usize> = (y0..y1).map(|y| (from..x1).filter(|&x| white(x, y)).count()).collect();
+    let top = (0..per_row.len().saturating_sub(tall) + 1).max_by_key(|&t| per_row[t..(t + tall).min(per_row.len())].iter().sum::<usize>())? + y0;
+    let bottom = (top + tall).min(y1);
+    // Glyphs from the right: runs of columns with white in the band.
+    let column = |x: usize| (top..bottom).filter(|&y| white(x, y)).count();
+    let mut glyphs = Vec::new();
+    let mut x = x1;
+    let mut gap = 0;
+    while x > x0 {
+        x -= 1;
+        if column(x) == 0 {
+            gap += 1;
+            if !glyphs.is_empty() && gap as f32 > cell * 0.14 {
+                break;
+            }
+            continue;
+        }
+        gap = 0;
+        let right = x;
+        while x > x0 && column(x - 1) > 0 {
+            x -= 1;
+        }
+        let width = right - x + 1;
+        let height = (top..bottom).filter(|&y| (x..=right).any(|c| white(c, y))).count();
+        if height * 10 < tall * 8 {
+            // Not a letter: a glint of the picture. Letters left of it would not be trusted.
+            if glyphs.is_empty() { continue } else { break }
+        }
+        let glyph = if width as f32 <= cell * 0.07 {
+            'I'
+        } else if width as f32 > cell * 0.25 {
+            return None;
+        } else {
+            // X stands on two feet, V on a point.
+            let feet: Vec<usize> = (x..=right).filter(|&c| white(c, bottom - 1) || white(c, bottom - 2)).collect();
+            let spread = feet.last().zip(feet.first()).map_or(0, |(b, a)| b - a + 1);
+            if spread * 10 >= width * 6 { 'X' } else { 'V' }
+        };
+        glyphs.push(glyph);
+    }
+    let numeral: String = glyphs.into_iter().rev().collect();
+    const ROMAN: [&str; 20] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX"];
+    ROMAN.iter().position(|r| *r == numeral).map(|i| i as u8 + 1)
+}
+
+/// Letters of a name, upper case: what is left of a title once its ornaments and spacing
+/// are gone.
+fn letters(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_uppercase).collect()
+}
+
+/// The unique a card title names. The card's corner ornaments often hide the first and last
+/// letters, so a title that is part of exactly one name counts too.
+fn match_name(title: &str, names: &[(String, ItemId)]) -> Option<ItemId> {
+    let t = letters(title);
+    if t.len() < 4 {
+        return None;
+    }
+    if let Some((_, id)) = names.iter().find(|(n, _)| *n == t) {
+        return Some(*id);
+    }
+    let mut part = names.iter().filter(|(n, _)| n.contains(&t) && n.len() <= t.len() + 3);
+    match (part.next(), part.next()) {
+        (Some((_, id)), None) => Some(*id),
+        _ => None,
+    }
+}
+
+/// The cards of the uniques collection tab: an orange frame with the unique's name in its
+/// top bar. Returns each card's picture area (below the name) and the name as read. Read
+/// again only when the tab's picture changes.
+fn find_cards(
+    ocr: &sigil_overlay_win::ocr::Ocr,
+    frame: &sigil_overlay_win::Frame,
+    last: &mut (u64, Vec<((f32, f32, f32, f32), String)>),
+) -> Vec<((f32, f32, f32, f32), String)> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (x0, x1) = (fh * 2 / 100, (fh * 60 / 100).min(fw));
+    // From under the category buttons to the bottom of the tab's list.
+    let (y0, y1) = (fh * 25 / 100, fh * 685 / 1000);
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return Vec::new();
+    }
+    let hash = region_hash(frame, x0, y0, x1 - x0, y1 - y0);
+    if hash == last.0 {
+        return last.1.clone();
+    }
+    let orange = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        let (b, r) = (i32::from(frame.bgra[i]), i32::from(frame.bgra[i + 2]));
+        r > 150 && r - b > 90
+    };
+    let bands = |hits: Vec<usize>| -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for v in hits {
+            match out.last_mut() {
+                Some(b) if v <= b.1 + 2 => b.1 = v,
+                _ => out.push((v, v)),
+            }
+        }
+        out
+    };
+    // The frames' vertical sides: left and right of each card.
+    let rows = (y0..y1).step_by(4).count();
+    let sides = bands((x0..x1).filter(|&x| (y0..y1).step_by(4).filter(|&y| orange(x, y)).count() * 4 >= rows).collect());
+    let title_h = fh * 35 / 1000;
+    let mut cards = Vec::new();
+    for pair in sides.chunks_exact(2) {
+        let (left, right) = (pair[0].0, pair[1].1);
+        if right < left + fh / 20 {
+            continue;
+        }
+        let across = (left..right).step_by(4).count();
+        let lines = bands((y0..y1).filter(|&y| (left..right).step_by(4).filter(|&x| orange(x, y)).count() * 10 >= across * 6).collect());
+        for (i, line) in lines.iter().enumerate() {
+            let top = line.1 + 1;
+            if line.1 == line.0 || top + title_h >= y1 {
+                continue;
+            }
+            let title = read_padded(ocr, frame, left, top, right - left, title_h);
+            if letters(&title).len() < 4 {
+                continue;
+            }
+            let art = top + title_h;
+            let bottom = lines[i + 1..].iter().map(|l| l.0).find(|&b| b > art + fh / 40).unwrap_or(y1);
+            cards.push(((left as f32, art as f32, (right - left + 1) as f32, (bottom - art) as f32), title));
+        }
+    }
+    *last = (hash, cards.clone());
+    cards
+}
+
+/// Read a small strip of text: Windows' text recognition needs room around the letters, so
+/// the strip is set on a dark margin. Returns the longest line.
+fn read_padded(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> String {
+    const PAD: usize = 30;
+    let (pw, ph) = (w + 2 * PAD, h + 2 * PAD);
+    let mut buf = vec![0u8; pw * ph * 4];
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[10, 15, 20, 255]);
+    }
+    let strip = crop(frame, x, y, w, h);
+    for row in 0..h {
+        let at = ((row + PAD) * pw + PAD) * 4;
+        buf[at..at + w * 4].copy_from_slice(&strip[row * w * 4..(row + 1) * w * 4]);
+    }
+    ocr.read(&buf, pw as u32, ph as u32).into_iter().map(|l| l.text).max_by_key(String::len).unwrap_or_default()
+}
+
 /// Screen points where a price check found a quest item, for the scan loop to pick up.
 static QUEST_AT: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
 
@@ -436,6 +685,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last_tip: (u64, Option<TipSeen>) = (0, None);
     let mut pins: Vec<Pin> = Vec::new();
     let mut last_title: (u64, u8) = (0, 0);
+    let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
     let mut last_hidden = HIDDEN.load(Ordering::Relaxed);
     // Items in a grid priced by a price check: (rect, cell, exalted, look). The check knows
     // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
@@ -454,7 +704,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 last_hash = 0;
                 // Empty scene: hide the labels while the game is in the background.
                 let game = sigil_overlay_win::game_rect().unwrap_or(sigil_overlay_win::Rect { x: 0, y: 0, width: 0, height: 0 });
-                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new() })).is_err() {
+                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new(), cards: Vec::new() })).is_err() {
                     return;
                 }
             }
@@ -481,7 +731,18 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             let stash = sigil_vision::read_stash(&img, &layouts, &catalog);
             // The window on the left is only read when one of its switches is off.
             let left = if hidden & (IN_STASH | IN_GUILD_STASH | IN_OTHER) != 0 { left_window(ocr.as_ref(), &frame, &mut last_title) } else { 0 };
-            for grid in sigil_vision::find_grids(&img) {
+            let half = img.width as f32 / 2.0;
+            let mut found = sigil_vision::find_grids(&img);
+            // The gem tab: rows of 12 smaller cells under headings, found by their own lines.
+            let gem_cell = img.height as f32 * GEM_CELL;
+            let known_left = found.iter().any(|g| g.x < half && matches!(g.cols, 12 | 24) && (g.cell / gem_cell - 1.0).abs() > 0.03);
+            let gems = if stash.is_none() && !known_left { gem_rows(&frame) } else { Vec::new() };
+            let gem_tab = !gems.is_empty();
+            if gem_tab {
+                found.retain(|g| g.x >= half);
+                found.extend(gems);
+            }
+            for grid in found {
                 if let Some(read) = &stash {
                     let (gx, gy, gw, gh) = (grid.x, grid.y, grid.cell * grid.cols as f32, grid.cell * grid.rows as f32);
                     let (ax, ay, aw, ah) = read.area;
@@ -494,10 +755,37 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     grids.push(grid);
                     continue;
                 }
+                let mut taken = vec![false; (grid.cols * grid.rows) as usize];
                 for hit in sigil_vision::recognise(&img, &grid, &catalog) {
+                    for (c, r) in (hit.col..hit.col + hit.w as u32).flat_map(|c| (hit.row..hit.row + hit.h as u32).map(move |r| (c, r))) {
+                        taken[(r * grid.cols + c) as usize] = true;
+                    }
                     let mut item = seen_item(&grid, &hit, &catalog);
+                    // Uncut gems share one picture: the numeral on it is the level.
+                    if hit.w == 1 && hit.h == 1 && let Some(kind) = item.items.iter().find_map(|i| uncut().get(i)) && let Some(level) = gem_level(&frame, item.rect) {
+                        item.items = vec![item_id(&format!("{} (Level {level})", UNCUT[*kind]))];
+                    }
                     item.rect = snap_to_lines(&img, item.rect);
                     seen.push(item);
+                }
+                // A long numeral hides enough of an uncut gem that its picture is not
+                // matched: where a level reads, tell the kind by the picture's upper part.
+                for i in (0..taken.len()).filter(|&i| !taken[i]) {
+                    let (c, r) = (i as u32 % grid.cols, i as u32 / grid.cols);
+                    if grid.is_empty(&img, c, r) {
+                        continue;
+                    }
+                    let rect = grid.rect(c, r, 1, 1);
+                    let Some(level) = gem_level(&frame, rect) else { continue };
+                    let ids: Vec<u64> = uncut().keys().map(|i| i.0).collect();
+                    if let Some((item, d, second)) = catalog.closest_above(&img, rect, &ids)
+                        && d <= UPPER_MAX
+                        && second >= d * UPPER_MARGIN
+                        && let Some(kind) = uncut().get(&ItemId(item))
+                    {
+                        let items = vec![item_id(&format!("{} (Level {level})", UNCUT[*kind]))];
+                        seen.push(Seen { rect: snap_to_lines(&img, rect), cell: grid.cell, items });
+                    }
                 }
                 grids.push(grid);
             }
@@ -516,6 +804,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     let (x, y, w, h) = hit.rect;
                     let rect = (x - e, y - e, w + 2.0 * e, h + 2.0 * e);
                     seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)] });
+                }
+            }
+            // The uniques collection tab has no slots: cards with the unique's name on top.
+            let mut cards = Vec::new();
+            if stash.is_none() && !known_left && !gem_tab && let Some(ocr) = ocr.as_ref() {
+                let place = left_window(Some(ocr), &frame, &mut last_title);
+                if place & (IN_STASH | IN_GUILD_STASH) != 0 && hidden & place == 0 {
+                    let cell = img.height as f32 * 0.0487;
+                    cards = find_cards(ocr, &frame, &mut last_cards).into_iter().map(|(rect, title)| (rect, cell, title)).collect();
                 }
             }
             // The game paints the hovered item's slot green, so it may not match while the mouse
@@ -763,8 +1060,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 .collect();
             last = seen.clone();
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
-            showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty();
-            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped })).is_err() {
+            showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty() || !cards.is_empty();
+            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards })).is_err() {
                 return;
             }
         }
@@ -1260,6 +1557,58 @@ fn paint_label(label: &Label, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::{PriceUnit, Rates, format_value};
+
+    /// Reads the cards of a saved capture of the uniques collection tab:
+    /// `SIGIL_TEST_PNG=<file> cargo test -p sigil cards_of_a_capture -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a capture and Windows text recognition"]
+    fn cards_of_a_capture() {
+        let path = std::env::var("SIGIL_TEST_PNG").expect("SIGIL_TEST_PNG");
+        let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let ch = info.color_type.samples();
+        let bgra: Vec<u8> = buf[..info.buffer_size()].chunks_exact(ch).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let frame = sigil_overlay_win::Frame { width: info.width, height: info.height, bgra };
+        let ocr = sigil_overlay_win::ocr::Ocr::new().expect("text recognition");
+        let mut title = (0, 0);
+        println!("left window: {}", super::left_window(Some(&ocr), &frame, &mut title));
+        for grid in super::gem_rows(&frame) {
+            println!("gem rows {grid:?}");
+            for row in 0..grid.rows {
+                let levels: Vec<String> = (0..12).map(|c| super::gem_level(&frame, grid.rect(c, row, 1, 1)).map_or("-".into(), |l| l.to_string())).collect();
+                println!("  {}", levels.join(" "));
+            }
+        }
+        // With the cached pictures: what each gem cell is taken for.
+        if let Some(set) = std::fs::read(crate::config::dir().join("icons.bin")).ok().and_then(|b| sigil_proto::decode::<sigil_proto::IconSet>(&b).ok()) {
+            let icons: Vec<sigil_vision::Icon> = set.icons.into_iter().map(|p| sigil_vision::Icon { item: p.item.0, w: p.w, h: p.h, px: p.px }).collect();
+            let catalog = sigil_vision::Catalog::new(&icons);
+            let img = sigil_vision::Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
+            let ids: Vec<u64> = super::uncut().keys().map(|i| i.0).collect();
+            for grid in super::gem_rows(&frame) {
+                let hits = sigil_vision::recognise(&img, &grid, &catalog);
+                println!("matched whole: {:?}", hits.iter().map(|h| (h.col, h.row, (h.distance * 100.0) as u32)).collect::<Vec<_>>());
+                for row in 0..grid.rows {
+                    let line: Vec<String> = (0..12)
+                        .map(|c| match catalog.closest_above(&img, grid.rect(c, row, 1, 1), &ids) {
+                            Some((item, d, second)) if !grid.is_empty(&img, c, row) => {
+                                format!("{}{:.2}/{:.2}", ["Sk", "Sp", "Su"][super::uncut()[&sigil_proto::ItemId(item)]], d, second)
+                            }
+                            _ => "-".into(),
+                        })
+                        .collect();
+                    println!("  upper: {}", line.join(" "));
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let cards = super::find_cards(&ocr, &frame, &mut (0, Vec::new()));
+        println!("{} cards in {:?}", cards.len(), started.elapsed());
+        for (rect, name) in cards {
+            println!("{rect:?} {name}");
+        }
+    }
 
     const R: Rates = Rates { divine: Some(214.0), chaos: Some(0.5) };
 

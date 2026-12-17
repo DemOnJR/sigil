@@ -32,6 +32,7 @@ pub struct Catalog {
     by_item: HashMap<u64, (bool, usize)>,
 }
 
+#[derive(Clone)]
 struct Prepared {
     item: u64,
     art: u64,
@@ -171,6 +172,46 @@ impl Catalog {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Which of `items` a one-cell box shows, judged by its upper part only: the game writes
+    /// a gem's level across the lower part, which a whole-picture match trips over. Returns
+    /// the item, its distance and the distance of the closest different picture.
+    pub fn closest_above(&self, img: &Image, rect: (f32, f32, f32, f32), items: &[u64]) -> Option<(u64, f32, f32)> {
+        let (x, y, w, h) = rect;
+        let mut sample = vec![0f32; SMALL_SIDE * SMALL_SIDE * 3];
+        sample_rect(img, x + 1.0, y + 1.0, w - 1.0, h - 1.0, SMALL_SIDE, SMALL_SIDE, &mut sample);
+        let mut best: Option<(u64, u64, f32)> = None;
+        let mut second = f32::INFINITY;
+        let mut tried: Vec<u64> = Vec::new();
+        for item in items {
+            let Some(&(false, i)) = self.by_item.get(item) else { continue };
+            let icon = &self.small[i];
+            if tried.contains(&icon.art) {
+                continue;
+            }
+            tried.push(icon.art);
+            let mut upper = icon.clone();
+            for (k, w) in upper.weight.iter_mut().enumerate() {
+                if k / SMALL_SIDE >= SMALL_SIDE * 55 / 100 {
+                    *w = 0.0;
+                }
+            }
+            upper.total = upper.weight.iter().sum();
+            if upper.total <= 0.0 {
+                continue;
+            }
+            let d = distance(&sample, &upper, f32::INFINITY);
+            match best {
+                Some((_, _, bd)) if d >= bd => second = second.min(d),
+                Some((_, _, bd)) => {
+                    second = second.min(bd);
+                    best = Some((icon.item, icon.art, d));
+                }
+                None => best = Some((icon.item, icon.art, d)),
+            }
+        }
+        best.map(|(item, _, d)| (item, d, second))
     }
 
     /// Every item drawn with the same picture as `item` (including itself).

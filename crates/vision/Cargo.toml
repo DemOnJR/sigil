@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 
 [dev-dependencies]
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 serde_json.workspace = true
 sigil-ninja.workspace = true

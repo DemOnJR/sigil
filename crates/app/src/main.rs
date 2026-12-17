@@ -199,7 +199,7 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
             return;
         }
     };
-    tracing::info!(base = %item.base, name = ?item.name, rarity = ?item.rarity, "price check: parsed item");
+    tracing::info!(base = %item.base, name = ?item.name, rarity = ?item.rarity, class = %item.class, quest = item.is_quest(), "price check: parsed item");
     // The tooltip is where the cursor is; the popup goes beside it.
     let anchor = Anchor::capture();
     // One popup window, reused: the new item replaces the old one and the window is raised

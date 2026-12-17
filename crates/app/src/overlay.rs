@@ -364,6 +364,10 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 for hit in sigil_vision::recognise(&img, &grid, &catalog) {
                     let mut item = seen_item(&grid, &hit, &catalog);
+                    // Quest items are never traded: no price, no border.
+                    if quest_backdrop(&img, item.rect, grid.cell) {
+                        continue;
+                    }
                     item.rect = snap_to_lines(&img, item.rect);
                     seen.push(item);
                 }
@@ -682,6 +686,28 @@ fn seen_item(grid: &Grid, hit: &sigil_vision::Hit, catalog: &Catalog) -> Seen {
         items.push(ItemId(hit.item));
     }
     Seen { rect, cell: grid.cell, items }
+}
+
+/// The game draws a quest item's cells on a green backdrop (≈ 1, 29, 1) instead of the usual
+/// blue (≈ 1, 1, 29). Read at the corners of the item's top-left cell, where art rarely is.
+fn quest_backdrop(img: &Image, (x, y, _, _): (f32, f32, f32, f32), cell: f32) -> bool {
+    let green = |px: f32, py: f32| {
+        let mut votes = 0;
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let (qx, qy) = ((px as usize) + dx, (py as usize) + dy);
+                if qx < img.width && qy < img.height {
+                    let [r, g, b] = img.rgb(qx, qy);
+                    if g >= 16 && r <= 10 && b <= 10 {
+                        votes += 1;
+                    }
+                }
+            }
+        }
+        votes >= 5
+    };
+    let (near, far) = (3.0, cell - 6.0);
+    [(near, near), (far, near), (near, far), (far, far)].iter().filter(|(dx, dy)| green(x + dx, y + dy)).count() >= 3
 }
 
 /// Move each edge of an item's rectangle onto the pixel its grid line is actually drawn on

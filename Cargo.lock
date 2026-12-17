@@ -5185,6 +5185,7 @@ name = "sigil-vision"
 version = "0.1.0"
 dependencies = [
  "image",
+ "png",
  "serde_json",
  "sigil-ninja",
  "sigil-proto",

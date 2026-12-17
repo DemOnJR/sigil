@@ -51,7 +51,9 @@ struct Pin {
     rect: (f32, f32, f32, f32),
     cell: f32,
     key: String,
-    hash: Option<u64>,
+    /// Coarse picture of the slot (4×4 mean brightness, inside the slot frame), taken once the
+    /// mouse is off it; the price stays while the slot still looks like that.
+    look: Option<[u8; 16]>,
 }
 
 /// A tablet or waystone tooltip on screen: its title bar (physical pixels in the game's client
@@ -446,7 +448,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             {
                 let key = tip.query.key();
                 pins.retain(|p| p.rect != slot.0);
-                pins.push(Pin { rect: slot.0, cell: slot.1, key, hash: None });
+                pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None });
                 pins.truncate(64);
             }
             let fw = frame.width as usize;
@@ -460,10 +462,16 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 if under(&p.rect) {
                     return true;
                 }
-                let (x, y) = (x.max(0.0) as usize + 3, y.max(0.0) as usize + 3);
-                let (w, h) = ((w as usize).saturating_sub(6).min(fw.saturating_sub(x)), (h as usize).saturating_sub(6).min(fh.saturating_sub(y)));
-                let now = region_hash(&frame, x, y, w, h);
-                *p.hash.get_or_insert(now) == now
+                // Inside the slot frame (the hover highlight is drawn on it), with some tolerance
+                // for the highlight fading and the game's own small animations.
+                let inset = (w * 0.15).max(4.0);
+                let (x, y) = ((x + inset).max(0.0) as usize, (y + inset).max(0.0) as usize);
+                let side = |v: f32| (v - 2.0 * inset).max(4.0) as usize;
+                let (w, h) = (side(w).min(fw.saturating_sub(x)), side(h).min(fh.saturating_sub(y)));
+                let now = coarse_look(&frame, x, y, w, h);
+                let then = *p.look.get_or_insert(now);
+                let moved = then.iter().zip(&now).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+                moved <= 2
             });
             let overlaps_tip = |r: &(f32, f32, f32, f32)| {
                 tip_box.is_some_and(|(x, y, w, h)| r.0 < x + w && r.0 + r.2 > x && r.1 < y + h && r.1 + r.3 > y)
@@ -517,6 +525,28 @@ fn crop(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize
     let mut out = Vec::with_capacity(w * h * 4);
     for row in y..y + h {
         out.extend_from_slice(&frame.bgra[(row * fw + x) * 4..(row * fw + x + w) * 4]);
+    }
+    out
+}
+
+/// Mean brightness of 4×4 blocks of a region: a picture that survives small changes.
+fn coarse_look(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> [u8; 16] {
+    let fw = frame.width as usize;
+    let mut out = [0u8; 16];
+    for by in 0..4 {
+        for bx in 0..4 {
+            let (mut sum, mut n) = (0u32, 0u32);
+            for yy in (y + by * h / 4..y + (by + 1) * h / 4).step_by(2) {
+                for xx in (x + bx * w / 4..x + (bx + 1) * w / 4).step_by(2) {
+                    let i = (yy * fw + xx) * 4;
+                    if let Some(p) = frame.bgra.get(i..i + 3) {
+                        sum += (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+                        n += 1;
+                    }
+                }
+            }
+            out[by * 4 + bx] = (sum / n.max(1)) as u8;
+        }
     }
     out
 }

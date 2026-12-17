@@ -185,6 +185,44 @@ impl Catalog {
     }
 }
 
+/// Whether the picture continues across any edge of a hit: along the edge, the share of points
+/// with art (not backdrop) a few pixels inside and a few pixels outside the grid line.
+fn art_crosses_edge(img: &Image, grid: &Grid, hit: &Hit) -> bool {
+    let (x, y, w, h) = grid.rect(hit.col, hit.row, hit.w as u32, hit.h as u32);
+    let off = (grid.cell * 0.08).max(2.0);
+    let art = |px: f32, py: f32| {
+        if px < 0.0 || py < 0.0 || px as usize >= img.width || py as usize >= img.height {
+            return false;
+        }
+        let [r, g, b] = img.rgb(px as usize, py as usize);
+        r.max(g).max(b) >= ART_LEVEL && r.max(g).max(b) - r.min(g).min(b) < 160
+    };
+    let share = |pts: &mut dyn Iterator<Item = (f32, f32, f32, f32)>| {
+        let (mut both, mut n) = (0, 0);
+        for (ax, ay, bx, by) in pts {
+            n += 1;
+            if art(ax, ay) && art(bx, by) {
+                both += 1;
+            }
+        }
+        n > 0 && both as f32 / n as f32 >= CROSS_SHARE
+    };
+    let (gx, gy) = (grid.x, grid.y);
+    let inside_x = |cx: f32| cx > gx + 1.0 && cx < gx + grid.cell * grid.cols as f32 - 1.0;
+    let inside_y = |cy: f32| cy > gy + 1.0 && cy < gy + grid.cell * grid.rows as f32 - 1.0;
+    let steps = |len: f32| (0..(len as usize)).step_by(2).map(|t| t as f32 + 0.5);
+    let left = inside_x(x - off) && share(&mut steps(h).map(|t| (x + off, y + t, x - off, y + t)));
+    let right = inside_x(x + w + off) && share(&mut steps(h).map(|t| (x + w - off, y + t, x + w + off, y + t)));
+    let top = inside_y(y - off) && share(&mut steps(w).map(|t| (x + t, y + off, x + t, y - off)));
+    let bottom = inside_y(y + h + off) && share(&mut steps(w).map(|t| (x + t, y + h - off, x + t, y + h + off)));
+    left || right || top || bottom
+}
+
+/// Brighter than any backdrop (blue/green/red ≈ 29, empty slot ≈ 6, grid line ≈ 45).
+const ART_LEVEL: u8 = 60;
+/// Share of an edge where art sits on both sides of the line for the match to be cut.
+const CROSS_SHARE: f32 = 0.12;
+
 /// Normalised distance between a screen sample (RGB 0..1) and an icon; stops early (returns
 /// infinity) once it exceeds `limit`.
 /// Below this mean colourfulness (max − min channel, 0..1) a screen box counts as greyed out:
@@ -394,5 +432,8 @@ pub fn recognise(img: &Image, grid: &Grid, catalog: &Catalog) -> Vec<Hit> {
             hits.push(Hit { col: (i % cols) as u32, row: (i / cols) as u32, w: 1, h: 1, item, distance: d });
         }
     }
+    // A multi-cell match whose art runs on across one of its edges cuts through a bigger item
+    // (a 1×4 unique on one column of a 2×4 crossbow): an item's art never leaves its own cells.
+    hits.retain(|h| h.w as u32 * h.h as u32 == 1 || !art_crosses_edge(img, grid, h));
     hits
 }

@@ -241,6 +241,7 @@ impl SettingsView {
                     }
                     "auto-update" => crate::updater::set_auto(cx.global::<Settings>().0.auto_update),
                     "start-windows" => crate::updater::set_autostart(cx.global::<Settings>().0.start_with_windows),
+                    "screen-share" => crate::overlay::set_visible_on_screen_share(cx.global::<Settings>().0.visible_on_screen_share),
                     _ => {}
                 }
             }))
@@ -507,6 +508,14 @@ impl SettingsView {
                 "Tablet and waystone prices",
                 "Prices a tablet or waystone from its tooltip: one trade search per item.",
                 Self::toggle("tooltip-prices", config.tooltip_prices, cx, |c| c.tooltip_prices = !c.tooltip_prices),
+            )
+            .into_any_element(),
+            Self::row(
+                "Show on screen share",
+                "Discord, OBS and recordings see the prices on your items. Off hides them from every capture.",
+                Self::toggle("screen-share", config.visible_on_screen_share, cx, |c| {
+                    c.visible_on_screen_share = !c.visible_on_screen_share
+                }),
             )
             .into_any_element(),
         ]

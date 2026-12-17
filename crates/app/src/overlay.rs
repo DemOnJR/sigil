@@ -9,6 +9,7 @@
 //! sees its own labels.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -251,6 +252,31 @@ pub fn start(cx: &mut App, services: Services) {
     .detach();
 }
 
+/// The price layer's window, to change its capture visibility while it is open.
+static LAYER: AtomicIsize = AtomicIsize::new(0);
+/// Labels visible to screen sharing (and the game read from its own window).
+static SHARED: AtomicBool = AtomicBool::new(false);
+
+/// Show Sigil's labels to screen sharing (Discord, OBS) or hide them. Shown, the game is read
+/// through Windows Graphics Capture of its own window, which never contains the labels;
+/// where that is unavailable the labels stay hidden.
+pub fn set_visible_on_screen_share(on: bool) {
+    let on = on && sigil_overlay_win::window_capture_supported();
+    // Order matters: never read the screen while the labels are visible on it.
+    if on {
+        sigil_overlay_win::set_window_capture(true);
+    }
+    SHARED.store(on, Ordering::Relaxed);
+    let h = LAYER.load(Ordering::Relaxed);
+    if h != 0 && std::env::var_os("SIGIL_CAPTURABLE").is_none() {
+        sigil_overlay_win::set_capture_excluded(h, !on);
+    }
+    if !on {
+        sigil_overlay_win::set_window_capture(false);
+    }
+    tracing::info!(visible = on, "labels on screen share");
+}
+
 fn open_layer(cx: &mut App, scene: &Scene) -> gpui::Task<anyhow::Result<WindowHandle<Layer>>> {
     let s = scene.scale;
     let r = scene.game;
@@ -274,10 +300,11 @@ fn open_layer(cx: &mut App, scene: &Scene) -> gpui::Task<anyhow::Result<WindowHa
         if let Some(h) = crate::hwnd(window) {
             sigil_overlay_win::style_overlay(h, true);
             sigil_overlay_win::place_client(h, r.x, r.y);
-            // SIGIL_CAPTURABLE=1 leaves the labels in screen captures, to check their placement.
-            if std::env::var_os("SIGIL_CAPTURABLE").is_none() {
-                sigil_overlay_win::exclude_from_capture(h);
-            }
+            LAYER.store(h, Ordering::Relaxed);
+            // Hidden from captures unless the game is read from its own window (or
+            // SIGIL_CAPTURABLE=1, to check the labels' placement on a snapshot).
+            let shared = SHARED.load(Ordering::Relaxed) || std::env::var_os("SIGIL_CAPTURABLE").is_some();
+            sigil_overlay_win::set_capture_excluded(h, !shared);
         }
         cx.new(|_| Layer { labels: Vec::new() })
     })

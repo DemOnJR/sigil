@@ -198,7 +198,12 @@ mod imp {
     }
 
     pub fn game_rect() -> Option<Rect> {
-        let hwnd = game_window()? as HWND;
+        game_rect_of(game_window()?)
+    }
+
+    /// Screen position and size of a window's client area.
+    pub fn game_rect_of(hwnd: RawHwnd) -> Option<Rect> {
+        let hwnd = hwnd as HWND;
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let mut origin = POINT { x: 0, y: 0 };
         // SAFETY: valid out-pointers; a stale hwnd makes the calls fail and return 0.
@@ -412,7 +417,35 @@ mod imp {
 
     /// Copy the game's client area from the screen (what the player sees), as BGRA pixels.
     /// Passive: the same pixels a screenshot would contain; nothing is read from the game.
+    /// Read the game from its own window (Windows Graphics Capture) instead of the screen.
+    /// Sigil's labels are then never in the picture, so they may be shown to screen sharing.
+    pub fn set_window_capture(on: bool) {
+        WINDOW_CAPTURE.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn window_capture_supported() -> bool {
+        crate::wgc::supported()
+    }
+
+    static WINDOW_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Show or hide a window of Sigil's in screen captures and screen sharing.
+    pub fn set_capture_excluded(hwnd: RawHwnd, excluded: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+        // SAFETY: display affinity of a window we own.
+        unsafe { SetWindowDisplayAffinity(hwnd as HWND, if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
+    }
+
+    /// The game's picture: from its own window when window capture is on (never falls back
+    /// to the screen then, which would contain Sigil's visible labels), else from the screen.
     pub fn capture_game() -> Option<Frame> {
+        if WINDOW_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+            return crate::wgc::capture_window(game_window()?);
+        }
+        capture_screen()
+    }
+
+    fn capture_screen() -> Option<Frame> {
         use windows_sys::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
@@ -508,9 +541,15 @@ mod imp {
     pub fn watch_foreground(_: impl Fn() + Send + Sync + 'static) {}
     pub fn set_alt_click_enabled(_: bool) {}
     pub fn capture_game() -> Option<super::Frame> { None }
+    pub fn set_window_capture(_: bool) {}
+    pub fn window_capture_supported() -> bool { false }
+    pub fn set_capture_excluded(_: RawHwnd, _: bool) {}
+    pub fn game_rect_of(_: RawHwnd) -> Option<Rect> { None }
     pub fn chat_command(_: &str) -> bool { false }
 }
 
 pub use imp::*;
 
 pub mod ocr;
+#[cfg(windows)]
+mod wgc;

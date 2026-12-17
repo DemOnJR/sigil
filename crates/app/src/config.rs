@@ -37,6 +37,9 @@ pub struct Config {
     pub share_checks: bool,
     /// Show prices on items in the Ritual window, inventory and stash (screen recognition).
     pub screen_prices: bool,
+    /// Let screen sharing and recordings (Discord, OBS) see Sigil's labels. The game is then
+    /// read from its own window instead of the screen, so the labels never get in the way.
+    pub visible_on_screen_share: bool,
     /// Currency of the prices drawn on items.
     pub price_unit: PriceUnit,
     /// Download and install new builds by itself (restarts Sigil when the game popup is closed).
@@ -68,6 +71,7 @@ impl Default for Config {
             share_checks: true,
             screen_prices: true,
             price_unit: PriceUnit::Auto,
+            visible_on_screen_share: true,
             auto_update: true,
             // Off here so an existing config.toml without the key keeps its state; a new
             // install turns it on in `load`.

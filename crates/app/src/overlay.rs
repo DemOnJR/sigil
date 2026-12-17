@@ -43,6 +43,50 @@ struct Scene {
     tooltip: Option<TipSeen>,
     /// Tablets and waystones priced while hovered, still in their slot: (rect, cell, search key).
     pinned: Vec<((f32, f32, f32, f32), f32, String)>,
+    /// Items a price check priced, equipped or in a grid: (rect, cell, exalted value).
+    equipped: Vec<((f32, f32, f32, f32), f32, f64)>,
+}
+
+/// An equipped item priced by a price check. Its mods set its price, and only the copied text
+/// has them, so the price is the last check's; it stays while the slot looks the same.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Equip {
+    slot: usize,
+    exalted: f64,
+    look: Option<[u8; 16]>,
+}
+
+/// The equipment slots, in inventory cells from the top-left of the 12×5 inventory grid:
+/// (x, y, width, height). Measured on the game's own layout, which scales with the cell.
+const EQUIP_SLOTS: [(f32, f32, f32, f32); 15] = [
+    (1.08, -8.91, 2.0, 4.0), // main hand
+    (8.96, -8.91, 2.0, 4.0), // off hand
+    (5.02, -9.14, 2.0, 2.0), // helmet
+    (5.02, -6.90, 2.0, 3.0), // body armour
+    (2.55, -4.67, 2.0, 2.0), // gloves
+    (7.47, -4.67, 2.0, 2.0), // boots
+    (5.02, -3.66, 2.0, 1.0), // belt
+    (3.54, -5.91, 1.0, 1.0), // left ring
+    (7.47, -5.91, 1.0, 1.0), // right ring
+    (7.47, -7.16, 1.0, 1.0), // amulet
+    (3.06, -2.41, 1.0, 2.0), // life flask
+    (8.01, -2.41, 1.0, 2.0), // mana flask
+    (4.52, -1.91, 1.0, 1.0), // charms
+    (5.52, -1.91, 1.0, 1.0),
+    (6.52, -1.91, 1.0, 1.0),
+];
+
+fn equip_file() -> std::path::PathBuf {
+    crate::config::dir().join("equipped.json")
+}
+
+/// Price checks that gave a value: where the mouse was (screen) and the exalted value.
+static CHECKED: std::sync::Mutex<Vec<((i32, i32), f64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A price check at screen `at` valued the item at `exalted`: if it is an equipped item, the
+/// price goes on its slot.
+pub fn pin_checked(at: (i32, i32), exalted: f64) {
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).push((at, exalted));
 }
 
 /// A slot whose item was priced from its tooltip. The price stays on it until the slot's
@@ -199,7 +243,7 @@ pub fn start(cx: &mut App, services: Services) {
                     });
                 }
             }
-            let has_any = !scene.seen.is_empty() || scene.tooltip.is_some() || !scene.pinned.is_empty();
+            let has_any = !scene.seen.is_empty() || scene.tooltip.is_some() || !scene.pinned.is_empty() || !scene.equipped.is_empty();
             // Window over the game's client area, recreated when the game moves or resizes.
             if has_any && layer.as_ref().is_none_or(|(_, r)| *r != scene.game) {
                 if let Some((old, _)) = layer.take() {
@@ -222,6 +266,7 @@ pub fn start(cx: &mut App, services: Services) {
                 let mut labels = build_labels(&scene, &prices, unit);
                 labels.extend(tooltip_label(&scene, &tips, &prices, unit));
                 labels.extend(pinned_labels(&scene, &tips, &prices, unit));
+                labels.extend(equipped_labels(&scene, &prices, unit));
                 labels
             } else {
                 let mut ids: Vec<ItemId> = scene.seen.iter().flat_map(|s| s.items.iter().copied()).collect();
@@ -244,6 +289,7 @@ pub fn start(cx: &mut App, services: Services) {
                 let mut labels = build_labels(&scene, &prices, unit);
                 labels.extend(tooltip_label(&scene, &tips, &prices, unit));
                 labels.extend(pinned_labels(&scene, &tips, &prices, unit));
+                labels.extend(equipped_labels(&scene, &prices, unit));
                 last = Some((scene, prices));
                 labels
             };
@@ -340,6 +386,10 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     // The last tooltip read: its picture's hash and what it was.
     let mut last_tip: (u64, Option<TipSeen>) = (0, None);
     let mut pins: Vec<Pin> = Vec::new();
+    // Items in a grid priced by a price check: (rect, cell, exalted, look). The check knows
+    // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
+    let mut checks: Vec<((f32, f32, f32, f32), f32, f64, Option<[u8; 16]>)> = Vec::new();
+    let mut equip: Vec<Equip> = std::fs::read(equip_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     loop {
         let started = Instant::now();
         let in_front = sigil_overlay_win::is_game_foreground();
@@ -353,7 +403,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 last_hash = 0;
                 // Empty scene: hide the labels while the game is in the background.
                 let game = sigil_overlay_win::game_rect().unwrap_or(sigil_overlay_win::Rect { x: 0, y: 0, width: 0, height: 0 });
-                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new() })).is_err() {
+                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new() })).is_err() {
                     return;
                 }
             }
@@ -361,6 +411,10 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             continue;
         };
         let hash = frame_hash(&frame);
+        // A finished price check may belong on a slot of a frame that has not changed.
+        if !CHECKED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            last_hash = 0;
+        }
         if hash != last_hash {
             last_hash = hash;
             let img = Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
@@ -532,6 +586,111 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             let overlaps_tip = |r: &(f32, f32, f32, f32)| {
                 tip_box.is_some_and(|(x, y, w, h)| r.0 < x + w && r.0 + r.2 > x && r.1 < y + h && r.1 + r.3 > y)
             };
+            // Equipped items: the price of the last price check on each slot.
+            let checked = std::mem::take(&mut *CHECKED.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut equipped = Vec::new();
+            let mut in_grid: Vec<(f32, f32, f64)> = Vec::new();
+            if !grids.iter().any(|g| g.cols == 12 && g.rows == 5) {
+                in_grid = checked.iter().map(|((sx, sy), ex)| ((sx - game.x) as f32, (sy - game.y) as f32, *ex)).collect();
+            }
+            if let Some(inv) = grids.iter().find(|g| g.cols == 12 && g.rows == 5) {
+                let slot_rect = |i: usize| {
+                    let (dx, dy, w, h) = EQUIP_SLOTS[i];
+                    (inv.x + dx * inv.cell, inv.y + dy * inv.cell, w * inv.cell, h * inv.cell)
+                };
+                let mut changed = false;
+                for ((sx, sy), exalted) in checked {
+                    let (mx, my) = ((sx - game.x) as f32, (sy - game.y) as f32);
+                    let hit = (0..EQUIP_SLOTS.len()).find(|&i| {
+                        let r = slot_rect(i);
+                        mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3
+                    });
+                    if let Some(slot) = hit {
+                        equip.retain(|e| e.slot != slot);
+                        equip.push(Equip { slot, exalted, look: None });
+                        changed = true;
+                    } else {
+                        in_grid.push((mx, my, exalted));
+                    }
+                }
+                let on_slot = (0..EQUIP_SLOTS.len()).any(|i| under(&slot_rect(i)));
+                equip.retain_mut(|e| {
+                    let (x, y, w, h) = slot_rect(e.slot);
+                    // A tooltip or the hint box may lie over the slot: judge its look only
+                    // while the mouse is on no item.
+                    if e.slot >= EQUIP_SLOTS.len() || y < 0.0 || hovering || on_slot {
+                        return e.slot < EQUIP_SLOTS.len();
+                    }
+                    let inset = (w.min(h) * 0.15).max(4.0);
+                    let (x, y) = ((x + inset).max(0.0) as usize, (y + inset).max(0.0) as usize);
+                    let side = |v: f32| (v - 2.0 * inset).max(4.0) as usize;
+                    let (w, h) = (side(w).min(fw.saturating_sub(x)), side(h).min(fh.saturating_sub(y)));
+                    let now = coarse_look(&frame, x, y, w, h);
+                    let then = match e.look {
+                        Some(then) => then,
+                        None => {
+                            e.look = Some(now);
+                            changed = true;
+                            now
+                        }
+                    };
+                    let same = then.iter().zip(&now).filter(|(a, b)| a.abs_diff(**b) > 24).count() <= 2;
+                    changed |= !same;
+                    same
+                });
+                if changed && let Ok(json) = serde_json::to_vec(&equip) {
+                    std::fs::write(equip_file(), json).ok();
+                }
+                equipped = equip
+                    .iter()
+                    .map(|e| (snap_to_lines(&img, slot_rect(e.slot)), inv.cell, e.exalted))
+                    .filter(|(r, ..)| !overlaps_tip(r))
+                    .collect();
+            }
+            // A price check on an item in a grid: its price replaces the picture's.
+            let at = |r: &(f32, f32, f32, f32), x: f32, y: f32| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+            for (mx, my, exalted) in in_grid {
+                let slot = seen.iter().find(|s| at(&s.rect, mx, my)).map(|s| (s.rect, s.cell)).or_else(|| {
+                    grids.iter().find_map(|g| {
+                        let (c, r) = (((mx - g.x) / g.cell).floor(), ((my - g.y) / g.cell).floor());
+                        (c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32).then(|| (g.rect(c as u32, r as u32, 1, 1), g.cell))
+                    })
+                });
+                if let Some((rect, cell)) = slot {
+                    checks.retain(|c| !at(&c.0, rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0));
+                    checks.push((rect, cell, exalted, None));
+                    checks.truncate(64);
+                }
+            }
+            checks.retain_mut(|(rect, _, _, look)| {
+                let (x, y, w, h) = *rect;
+                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                let Some(g) = grids.iter().find(|g| cx >= g.x && cy >= g.y && cx < g.x + g.cell * g.cols as f32 && cy < g.y + g.cell * g.rows as f32) else {
+                    return false;
+                };
+                if under(rect) || hovering {
+                    return true;
+                }
+                // Top-left cell of the item: empty once the item is gone.
+                let (c, r) = (((x + g.cell / 2.0 - g.x) / g.cell).floor().max(0.0) as u32, ((y + g.cell / 2.0 - g.y) / g.cell).floor().max(0.0) as u32);
+                if g.is_empty(&img, c, r) {
+                    return false;
+                }
+                let inset = (w.min(h) * 0.15).max(4.0);
+                let (x, y) = ((x + inset).max(0.0) as usize, (y + inset).max(0.0) as usize);
+                let side = |v: f32| (v - 2.0 * inset).max(4.0) as usize;
+                let (w, h) = (side(w).min(fw.saturating_sub(x)), side(h).min(fh.saturating_sub(y)));
+                let now = coarse_look(&frame, x, y, w, h);
+                let then = *look.get_or_insert(now);
+                then.iter().zip(&now).filter(|(a, b)| a.abs_diff(**b) > 24).count() <= 2
+            });
+            for (rect, cell, exalted, _) in &checks {
+                let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
+                seen.retain(|s| !at(&s.rect, cx, cy));
+                if !overlaps_tip(rect) {
+                    equipped.push((*rect, *cell, *exalted));
+                }
+            }
             let pinned: Vec<_> = pins
                 .iter()
                 .filter(|p| !p.quest)
@@ -540,8 +699,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 .collect();
             last = seen.clone();
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
-            showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty();
-            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned })).is_err() {
+            showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty();
+            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped })).is_err() {
                 return;
             }
         }
@@ -722,6 +881,27 @@ fn pinned_labels(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<It
                 color: tier_text(tier),
                 border: (tier >= Tier::Mid).then(|| tier.color()),
             })
+        })
+        .collect()
+}
+
+/// Prices of equipped items, from the last price check on each slot.
+fn equipped_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
+    let s = scene.scale;
+    let rates = Rates::from(prices);
+    scene
+        .equipped
+        .iter()
+        .map(|((x, y, w, h), cell, ex)| {
+            let ex = *ex as f32;
+            let tier = Tier::of(ex, rates.divine.map_or(0.0, |d| ex / d));
+            Label {
+                rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
+                dot: (cell / 36.0).round().max(1.0) / s,
+                text: format_value(ex, unit, rates),
+                color: tier_text(tier),
+                border: (tier >= Tier::Mid).then(|| tier.color()),
+            }
         })
         .collect()
 }

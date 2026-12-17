@@ -172,6 +172,8 @@ impl Anchor {
 }
 
 pub struct Panel {
+    /// Where the mouse was at the price check: an equipped item's price goes on its slot.
+    at: Option<(i32, i32)>,
     item: Item,
     league: String,
     services: Services,
@@ -326,7 +328,12 @@ impl Panel {
             let price = s.run(async move { api.price(&lg, id).await }).await;
             this.update(cx, |p, cx| {
                 p.price = match price {
-                    Some(Ok(v)) => Load::Ready(v),
+                    Some(Ok(v)) => {
+                        if let (Some(at), Some(price)) = (p.at, &v) {
+                            crate::overlay::pin_checked(at, f64::from(price.exalted));
+                        }
+                        Load::Ready(v)
+                    }
                     Some(Err(e)) => Load::Failed(e.to_string().into()),
                     None => Load::Failed("background runtime stopped".into()),
                 };
@@ -367,6 +374,7 @@ impl Panel {
             hidden: false,
             hwnd: None,
             _watch: watch,
+            at: sigil_overlay_win::cursor_pos(),
             item,
             league,
             services,
@@ -494,6 +502,9 @@ impl Panel {
             this.update(cx, |p, cx| {
                 match found {
                     Some(hit) => {
+                        if let (Some(at), Some(ex)) = (p.at, hit.0.estimate_ex) {
+                            crate::overlay::pin_checked(at, ex);
+                        }
                         p.shared = Some(hit);
                         p.trade = Load::Skipped;
                         p.dirty = false;
@@ -550,6 +561,9 @@ impl Panel {
                         let view = TradeView::new(check, rates);
                         // Share the summary (prices and a count, nothing about sellers) so the
                         // next player with this search doesn't need the trade site.
+                        if let (Some(at), Some(e)) = (p.at, view.estimate) {
+                            crate::overlay::pin_checked(at, e.value);
+                        }
                         let converted = view.estimate.is_some() || view.check.total == 0;
                         if share && converted {
                             let prices: Vec<f64> = view.exalted.iter().flatten().copied().collect();

@@ -193,6 +193,14 @@ pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status:
     query["filters"] = json!({
         "misc_filters": { "filters": { "corrupted": { "option": item.corrupted.to_string() } } }
     });
+    // An unidentified item sells as one (its mods are a gamble), and it copies no name: an
+    // unidentified unique is only its base type, so the rarity has to be asked for.
+    if item.unidentified {
+        query["filters"]["misc_filters"]["filters"]["identified"] = json!({ "option": "false" });
+        if item.rarity == Some(Rarity::Unique) {
+            query["filters"]["type_filters"] = json!({ "filters": { "rarity": { "option": "unique" } } });
+        }
+    }
     if query.get("type").is_none() && let Some(category) = item.trade_category() {
         query["filters"]["type_filters"] = json!({ "filters": { "category": { "option": category } } });
     }
@@ -571,6 +579,20 @@ mod tests {
         let q = build_query(&item, &stats, &[], TradeStatus::default());
         assert_eq!(q["query"]["type"], "Sapphire Ring");
         assert!(q["query"]["filters"].get("type_filters").is_none());
+    }
+
+    #[test]
+    fn an_unidentified_unique_is_searched_as_one() {
+        let text = "Item Class: Jewels\r\nRarity: Unique\r\nDiamond\r\n--------\r\nItem Level: 76\r\n--------\r\nUnidentified\r\n--------\r\nCorrupted\r\n";
+        let item = sigil_item::parse(text).unwrap();
+        assert!(item.unidentified && item.corrupted);
+        let q = build_query(&item, &StatIndex::default(), &[], TradeStatus::default());
+        assert_eq!(q["query"]["type"], "Diamond");
+        assert!(q["query"].get("name").is_none());
+        let filters = &q["query"]["filters"];
+        assert_eq!(filters["misc_filters"]["filters"]["identified"]["option"], "false");
+        assert_eq!(filters["misc_filters"]["filters"]["corrupted"]["option"], "true");
+        assert_eq!(filters["type_filters"]["filters"]["rarity"]["option"], "unique");
     }
 
     #[test]

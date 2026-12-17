@@ -349,6 +349,16 @@ pub fn set_label_places(c: &crate::config::Config) {
 
 /// Which window is open on the left, from its title: the stash, the guild stash, or anything
 /// else (a merchant, a vendor, the Ritual window). Read again only when the title's picture
+/// Which window a title names. The game's ornate lettering reads badly ("UILD STASH",
+/// "IJII-D STASH", "GUILD Sl ASH"), so the guild stash is told from the stash by the word
+/// in front, not by its spelling.
+fn title_place(text: &str) -> u8 {
+    if !text.contains("ASH") {
+        return IN_OTHER;
+    }
+    if text.chars().filter(|c| c.is_alphanumeric()).count() >= 8 { IN_GUILD_STASH } else { IN_STASH }
+}
+
 /// changes. 0 when it cannot be read: nothing is hidden on a guess.
 fn left_window(ocr: Option<&sigil_overlay_win::ocr::Ocr>, frame: &sigil_overlay_win::Frame, last: &mut (u64, u8)) -> u8 {
     let Some(ocr) = ocr else { return 0 };
@@ -360,14 +370,8 @@ fn left_window(ocr: Option<&sigil_overlay_win::ocr::Ocr>, frame: &sigil_overlay_
     let hash = region_hash(frame, x, y, w, h);
     if hash != last.0 {
         let text: String = ocr.read(&crop(frame, x, y, w, h), w as u32, h as u32).iter().map(|l| l.text.to_uppercase()).collect::<Vec<_>>().join(" ");
-        // The ornate first letter is often lost ("UILD STASH").
-        let place = if text.contains("UILD") {
-            IN_GUILD_STASH
-        } else if text.contains("STASH") {
-            IN_STASH
-        } else {
-            IN_OTHER
-        };
+        tracing::debug!(%text, "left window title");
+        let place = title_place(&text);
         *last = (hash, place);
     }
     last.1
@@ -1557,6 +1561,17 @@ fn paint_label(label: &Label, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::{PriceUnit, Rates, format_value};
+
+    #[test]
+    fn a_badly_read_title_still_names_its_window() {
+        use super::{IN_GUILD_STASH, IN_OTHER, IN_STASH, title_place};
+        for guild in ["GUILD STASH", "UILD STASH", "IJII-D STASH", "GUILD Sl ASH"] {
+            assert_eq!(title_place(guild), IN_GUILD_STASH, "{guild}");
+        }
+        assert_eq!(title_place("STASH"), IN_STASH);
+        assert_eq!(title_place("Sl ASH"), IN_STASH);
+        assert_eq!(title_place("MERCHANT"), IN_OTHER);
+    }
 
     /// Reads the cards of a saved capture of the uniques collection tab:
     /// `SIGIL_TEST_PNG=<file> cargo test -p sigil cards_of_a_capture -- --ignored --nocapture`.

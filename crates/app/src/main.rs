@@ -200,6 +200,11 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
         }
     };
     tracing::info!(base = %item.base, name = ?item.name, rarity = ?item.rarity, class = %item.class, quest = item.is_quest(), "price check: parsed item");
+    if item.is_quest()
+        && let Some((x, y)) = sigil_overlay_win::cursor_pos()
+    {
+        overlay::mark_quest_at(x, y);
+    }
     // The tooltip is where the cursor is; the popup goes beside it.
     let anchor = Anchor::capture();
     // One popup window, reused: the new item replaces the old one and the window is raised

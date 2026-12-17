@@ -54,6 +54,8 @@ struct Pin {
     /// Coarse picture of the slot (4×4 mean brightness, inside the slot frame), taken once the
     /// mouse is off it; the price stays while the slot still looks like that.
     look: Option<[u8; 16]>,
+    /// A quest item found by a price check: the slot gets no label at all.
+    quest: bool,
 }
 
 /// A tablet or waystone tooltip on screen: its title bar (physical pixels in the game's client
@@ -254,6 +256,15 @@ pub fn start(cx: &mut App, services: Services) {
     .detach();
 }
 
+/// Screen points where a price check found a quest item, for the scan loop to pick up.
+static QUEST_AT: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// A price check found a quest item under the mouse at screen `(x, y)`: no label on that slot
+/// while the item stays there.
+pub fn mark_quest_at(x: i32, y: i32) {
+    QUEST_AT.lock().unwrap_or_else(|e| e.into_inner()).push((x, y));
+}
+
 /// The price layer's window, to change its capture visibility while it is open.
 static LAYER: AtomicIsize = AtomicIsize::new(0);
 /// Labels visible to screen sharing (and the game read from its own window).
@@ -319,6 +330,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last_hash = 0u64;
     let mut showing = false;
     let mut last: Vec<Seen> = Vec::new();
+    // What was seen the last time the mouse was on no item: the reference while it is on one.
+    let mut calm: Vec<Seen> = Vec::new();
     let ocr = sigil_overlay_win::ocr::Ocr::new();
     if ocr.is_none() {
         tracing::warn!("Windows has no OCR language installed: no tablet or waystone prices");
@@ -366,10 +379,6 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 for hit in sigil_vision::recognise(&img, &grid, &catalog) {
                     let mut item = seen_item(&grid, &hit, &catalog);
-                    // Quest items are never traded: no price, no border.
-                    if quest_backdrop(&img, item.rect, grid.cell) {
-                        continue;
-                    }
                     item.rect = snap_to_lines(&img, item.rect);
                     seen.push(item);
                 }
@@ -418,6 +427,14 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             let cursor = cursor_screen.map(|(mx, my)| ((mx - game.x) as f32, (my - game.y) as f32));
             let under = |r: &(f32, f32, f32, f32)| cursor.is_some_and(|(mx, my)| mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3);
             let mut tip_box = None;
+            // The mouse is on an item: the game draws its tooltip and a key-hint box beside it,
+            // over neighbouring slots.
+            let on_item = cursor.is_some_and(|(mx, my)| {
+                grids.iter().any(|g| {
+                    let (c, r) = (((mx - g.x) / g.cell).floor(), ((my - g.y) / g.cell).floor());
+                    c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32 && !g.is_empty(&img, c as u32, r as u32)
+                })
+            });
             let tooltip = 'tip: { match sigil_vision::find_tooltip(&img) {
                 Some(panel) => {
                     let title_h = img.height * 6 / 100;
@@ -448,11 +465,34 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             {
                 let key = tip.query.key();
                 pins.retain(|p| p.rect != slot.0);
-                pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None });
+                pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None, quest: false });
                 pins.truncate(64);
+            }
+            // Slots a price check found to hold a quest item (it shares its picture with a
+            // tradeable item, so only the copied text tells them apart).
+            for (sx, sy) in std::mem::take(&mut *QUEST_AT.lock().unwrap_or_else(|e| e.into_inner())) {
+                let (mx, my) = ((sx - game.x) as f32, (sy - game.y) as f32);
+                if let Some((rect, cell)) = grids.iter().find_map(|g| {
+                    let (c, r) = (((mx - g.x) / g.cell).floor(), ((my - g.y) / g.cell).floor());
+                    (c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32).then(|| (g.rect(c as u32, r as u32, 1, 1), g.cell))
+                }) {
+                    pins.retain(|p| p.rect != rect);
+                    pins.push(Pin { rect, cell, key: String::new(), look: None, quest: true });
+                }
             }
             let fw = frame.width as usize;
             let fh = frame.height as usize;
+            let hovering = on_item || tip_box.is_some();
+            // Text of the tooltip or the hint box over items can look like a big item: while
+            // hovering, a multi-cell item counts only if it was there before.
+            if hovering {
+                seen.retain(|s| {
+                    let big = s.rect.2 > s.cell * 1.5 || s.rect.3 > s.cell * 1.5;
+                    !big || calm.iter().any(|c| (c.rect.0 - s.rect.0).abs() < 3.0 && (c.rect.1 - s.rect.1).abs() < 3.0 && (c.rect.2 - s.rect.2).abs() < 3.0 && (c.rect.3 - s.rect.3).abs() < 3.0)
+                });
+            } else {
+                calm = seen.clone();
+            }
             pins.retain_mut(|p| {
                 let (x, y, w, h) = p.rect;
                 // Only while a grid still covers the slot.
@@ -460,6 +500,18 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     return false;
                 }
                 if under(&p.rect) {
+                    return true;
+                }
+                // The item left the slot (moved with the mouse still on it).
+                if grids.iter().any(|g| {
+                    let (c, r) = (((x + w / 2.0 - g.x) / g.cell).floor(), ((y + h / 2.0 - g.y) / g.cell).floor());
+                    c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32 && g.is_empty(&img, c as u32, r as u32)
+                }) {
+                    return false;
+                }
+                // The hint box of a hovered neighbour may lie over this slot: judge its look
+                // only while the mouse is on no item.
+                if hovering {
                     return true;
                 }
                 // Inside the slot frame (the hover highlight is drawn on it), with some tolerance
@@ -473,11 +525,16 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 let moved = then.iter().zip(&now).filter(|(a, b)| a.abs_diff(**b) > 24).count();
                 moved <= 2
             });
+            for q in pins.iter().filter(|p| p.quest) {
+                let (cx, cy) = (q.rect.0 + q.rect.2 / 2.0, q.rect.1 + q.rect.3 / 2.0);
+                seen.retain(|s| !(cx >= s.rect.0 && cx < s.rect.0 + s.rect.2 && cy >= s.rect.1 && cy < s.rect.1 + s.rect.3));
+            }
             let overlaps_tip = |r: &(f32, f32, f32, f32)| {
                 tip_box.is_some_and(|(x, y, w, h)| r.0 < x + w && r.0 + r.2 > x && r.1 < y + h && r.1 + r.3 > y)
             };
             let pinned: Vec<_> = pins
                 .iter()
+                .filter(|p| !p.quest)
                 .filter(|p| !overlaps_tip(&p.rect) && !seen.iter().any(|s| s.rect.0 <= p.rect.0 + 1.0 && s.rect.1 <= p.rect.1 + 1.0 && s.rect.0 + s.rect.2 >= p.rect.0 + p.rect.2 - 1.0 && s.rect.1 + s.rect.3 >= p.rect.1 + p.rect.3 - 1.0))
                 .map(|p| (p.rect, p.cell, p.key.clone()))
                 .collect();
@@ -716,28 +773,6 @@ fn seen_item(grid: &Grid, hit: &sigil_vision::Hit, catalog: &Catalog) -> Seen {
         items.push(ItemId(hit.item));
     }
     Seen { rect, cell: grid.cell, items }
-}
-
-/// The game draws a quest item's cells on a green backdrop (≈ 1, 29, 1) instead of the usual
-/// blue (≈ 1, 1, 29). Read at the corners of the item's top-left cell, where art rarely is.
-fn quest_backdrop(img: &Image, (x, y, _, _): (f32, f32, f32, f32), cell: f32) -> bool {
-    let green = |px: f32, py: f32| {
-        let mut votes = 0;
-        for dy in 0..3 {
-            for dx in 0..3 {
-                let (qx, qy) = ((px as usize) + dx, (py as usize) + dy);
-                if qx < img.width && qy < img.height {
-                    let [r, g, b] = img.rgb(qx, qy);
-                    if g >= 16 && r <= 10 && b <= 10 {
-                        votes += 1;
-                    }
-                }
-            }
-        }
-        votes >= 5
-    };
-    let (near, far) = (3.0, cell - 6.0);
-    [(near, near), (far, near), (near, far), (far, far)].iter().filter(|(dx, dy)| green(x + dx, y + dy)).count() >= 3
 }
 
 /// Move each edge of an item's rectangle onto the pixel its grid line is actually drawn on

@@ -925,8 +925,8 @@ fn glyph(c: char) -> [u8; 7] {
         'E' => [15, 8, 8, 14, 8, 8, 15],
         'D' => [14, 9, 9, 9, 9, 9, 14],
         'C' => [7, 8, 8, 8, 8, 8, 7],
-        // Five columns wide: an even 5×5 cross, centred on the digits' middle row.
-        '+' => [0, 4, 4, 31, 4, 4, 0],
+        // As tall as the letters: a 5×7 cross, centred on the digits' middle row.
+        '+' => [4, 4, 4, 31, 4, 4, 4],
         '<' => [1, 2, 4, 8, 4, 2, 1],
         '?' => [6, 9, 1, 2, 4, 0, 4],
         _ => [0; 7],

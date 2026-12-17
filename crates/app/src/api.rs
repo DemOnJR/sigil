@@ -48,6 +48,33 @@ pub struct SharedCheck {
     pub reports: usize,
 }
 
+/// What players' searches of similar items found in the last day (the API's `similar`).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Similar {
+    pub low_ex: f64,
+    pub estimate_ex: f64,
+    pub high_ex: f64,
+    pub reports: usize,
+    #[serde(default)]
+    pub empty: usize,
+    pub newest: u64,
+    #[serde(default)]
+    pub oldest: u64,
+}
+
+impl Similar {
+    /// Worth showing as an estimate: at least two players' searches, within 3× of each
+    /// other, and no more searches that found nothing than ones that found a price.
+    pub fn agrees(&self) -> bool {
+        self.reports >= 2 && self.low_ex > 0.0 && self.high_ex <= self.low_ex * 3.0 && self.empty <= self.reports
+    }
+
+    pub fn hours_ago(&self) -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        now.saturating_sub(self.newest) / 3600
+    }
+}
+
 impl SharedCheck {
     pub fn minutes_ago(&self) -> u64 {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -125,6 +152,24 @@ impl PriceApi {
             return None;
         }
         resp.json::<SharedCheck>().await.ok()
+    }
+
+    /// Searches of similar items from the last day (`key`: `sigil_trade::band_key`).
+    pub async fn similar(&self, league: &str, key: &str) -> Option<Similar> {
+        let path = format!("/v1/{}/similar/{key}", encode(league));
+        let resp = self.http.get(format!("{}{path}", self.base)).timeout(Duration::from_secs(3)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Similar>().await.ok()
+    }
+
+    /// File a live search under its band of similar items. Best effort.
+    pub async fn report_similar(&self, league: &str, key: &str, report: &CheckReport) {
+        let url = format!("{}/v1/{}/similar/{key}", self.base, encode(league));
+        if let Err(err) = self.http.post(url).json(report).send().await {
+            tracing::debug!(%err, "could not share a similar check");
+        }
     }
 
     /// Share the summary of a live search (prices and a count only). Best effort.

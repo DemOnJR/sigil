@@ -225,6 +225,12 @@ pub struct Panel {
     trade: Load<TradeView>,
     /// Another Sigil user's search for the same item, from the API (shown until a live search).
     shared: Option<(crate::api::SharedCheck, Option<f64>)>,
+    /// What players' searches of similar items found (shown instead of searching), with
+    /// the exalted value of a Divine.
+    similar: Option<(crate::api::Similar, Option<f64>)>,
+    /// The mods ticked when the popup opened: only a search of exactly those, at the
+    /// item's own values, is filed as a price of items like this one.
+    default_chosen: Vec<bool>,
     /// Filters changed since the last search.
     dirty: bool,
     /// Size last applied to the window (`None` = resize and place on the next frame).
@@ -335,7 +341,7 @@ impl Panel {
             .collect();
         // Rares (and other mod-priced items) start with every explicit mod; uniques search by name.
         let by_mods = !item.priced_by_name();
-        let chosen = search
+        let chosen: Vec<bool> = search
             .mods
             .iter()
             .zip(&searchable)
@@ -422,7 +428,7 @@ impl Panel {
             anchor,
             price: Load::Loading,
             history: None,
-            chosen,
+            chosen: chosen.clone(),
             searchable,
             mode,
             mins,
@@ -447,6 +453,8 @@ impl Panel {
             _price_task: price_task,
             _search_task: None,
             shared: None,
+            similar: None,
+            default_chosen: chosen,
             more_task: None,
             sort: (SortKey::Price, false),
             row_note: None,
@@ -523,6 +531,26 @@ impl Panel {
         Some(sigil_trade::check_key(&self.league, &query))
     }
 
+    /// The band of similar items this popup may read or add to: the mods it opened with,
+    /// still ticked, on an item priced by its mods.
+    fn band_key(&self) -> Option<String> {
+        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || self.chosen != self.default_chosen {
+            return None;
+        }
+        let stats = self.services.stats.get()?;
+        let chosen: Vec<usize> = self.chosen.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
+        sigil_trade::band_key(&self.league, &self.search, stats, &chosen)
+    }
+
+    /// Whether the search about to run prices this item itself: the opening mods at Exact or
+    /// −10% of their values, no Max typed. Only then is its result filed for similar items.
+    fn band_to_report(&self) -> Option<String> {
+        let tight = matches!(self.mode, Mode::Exact | Mode::Minus10)
+            && self.mins == prefill_mins(&self.search, self.mode)
+            && self.maxs.iter().all(|m| m.trim().is_empty());
+        if tight { self.band_key() } else { None }
+    }
+
     /// Show another user's search from the API if there is one from the last hour; otherwise
     /// search live. Never touches the trade site on a hit.
     fn search_shared_first(&mut self, cx: &mut Context<Self>) {
@@ -540,10 +568,12 @@ impl Panel {
             return;
         }
         let (league, s) = (self.league.clone(), self.services.clone());
+        let band = self.band_key();
         self.trade = Load::Loading;
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let api = s.api.clone();
             let client = s.trade.clone();
+            let (api2, league2) = (api.clone(), league.clone());
             let found = s
                 .run(async move {
                     let hit = api.shared_check(&league, &key).await?;
@@ -552,6 +582,28 @@ impl Panel {
                 })
                 .await
                 .flatten();
+            // No one ran this very search: what did searches of similar items find? Shown
+            // only when they agree; the trade site is then left for the Search button.
+            let alike = match (&found, band) {
+                (None, Some(band)) => s
+                    .run(async move {
+                        let hit = api2.similar(&league2, &band).await.filter(crate::api::Similar::agrees)?;
+                        let divine = api2.price(&league2, item_id("Divine Orb")).await.ok().flatten().map(|p| f64::from(p.exalted));
+                        Some((hit, divine))
+                    })
+                    .await
+                    .flatten(),
+                _ => None,
+            };
+            if alike.is_some() {
+                this.update(cx, |p, cx| {
+                    p.similar = alike;
+                    p.trade = Load::Skipped;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
             // With under half of the trade site's allowance left, opening the popup no
             // longer searches by itself: the rest is kept for the Search button.
             let budget = match (&found, client) {
@@ -602,6 +654,8 @@ impl Panel {
         let chosen = self.chosen_filters();
         let key = sigil_trade::check_key(&self.league, &sigil_trade::build_query(&self.search, &stats, &chosen, self.status));
         self.held = None;
+        self.similar = None;
+        let band = self.band_to_report();
         // The same search from the last few minutes is still here; Search on the one
         // already on screen is a request for fresh listings.
         if self.shown_key.as_deref() != Some(key.as_str()) && let Some((check, rates)) = recent(&key) {
@@ -651,7 +705,12 @@ impl Panel {
                             let prices: Vec<f64> = view.exalted.iter().flatten().copied().collect();
                             let report = crate::api::CheckReport::of(view.estimate.map(|e| e.value), view.check.total, &prices);
                             let (api, league) = (p.services.api.clone(), p.league.clone());
-                            p.services.rt.spawn(async move { api.report_check(&league, &key, &report).await });
+                            p.services.rt.spawn(async move {
+                                api.report_check(&league, &key, &report).await;
+                                if let Some(band) = band {
+                                    api.report_similar(&league, &band, &report).await;
+                                }
+                            });
                         }
                         Load::Ready(view)
                     }
@@ -1905,6 +1964,28 @@ impl Panel {
         match &self.trade {
             Load::Skipped => match &self.shared {
                 Some((shared, divine)) => self.render_shared(shared, *divine, cx),
+                None if self.similar.is_some() => {
+                    let (alike, divine) = self.similar.as_ref().unwrap();
+                    let e = Estimate {
+                        value: alike.estimate_ex,
+                        low: alike.low_ex,
+                        high: alike.high_ex,
+                        reliability: if alike.reports >= 4 { sigil_trade::Reliability::Medium } else { sigil_trade::Reliability::Low },
+                    };
+                    let ago = match alike.hours_ago() {
+                        0 => "under an hour ago".to_owned(),
+                        h => format!("{h} h ago"),
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(estimate_box(&e, *divine))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "From {} players' searches of similar items, newest {ago}. Not this exact item: press Search for live listings.",
+                            alike.reports
+                        )))
+                }
                 None => match self.held {
                     Some(b) => div().text_xs().text_color(rgb(MUTED)).child(format!(
                         "Not searched yet: {} of {} trade-site searches left for the next {}. Press Search to use one.",

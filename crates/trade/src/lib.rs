@@ -553,6 +553,34 @@ pub fn check_key(league: &str, body: &Value) -> String {
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The key similar items share: the item's kind and its ticked mods, each value in a band
+/// about 20% wide, so two rings with 85% and 89% total resistance and the same other mods
+/// are one band. 32 hex digits; `None` with fewer than two known mods ticked (one mod says
+/// too little about a price). Jewellery is banded by class (its implicit is among the mods
+/// or folded into a total); everything else by base type, whose defences or damage differ.
+pub fn band_key(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut mods: Vec<String> = chosen
+        .iter()
+        .filter_map(|i| {
+            let m = item.mods.get(*i)?;
+            let id = stats.lookup(m.kind, &m.template())?;
+            let band = m.average().filter(|v| *v > 0.0).map_or(0, |v| (v.ln() / 1.2f64.ln()).floor() as i64);
+            Some(format!("{id}:{band}"))
+        })
+        .collect();
+    if mods.len() < 2 {
+        return None;
+    }
+    mods.sort();
+    let kind = match item.class.as_str() {
+        "Rings" | "Amulets" | "Belts" => item.class.as_str(),
+        _ => item.base.as_str(),
+    };
+    let text = format!("{league}\n{kind}\n{}\n{}", item.corrupted, mods.join(","));
+    Some(Sha256::digest(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// JSON text with object keys sorted and arrays (filter lists) sorted by their own canonical
 /// text, so neither field order nor the order mods were ticked in changes the key. (Sorted by
 /// hand: another crate in the workspace turns on serde_json's `preserve_order`.)
@@ -687,6 +715,20 @@ mod tests {
         let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
         assert_eq!(filters[0]["id"], "pseudo.pseudo_total_life");
         assert_eq!(filters[0]["value"]["min"], 208.0);
+    }
+
+    #[test]
+    fn similar_rolls_share_a_band() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        let ring = |life: u32, fire: u32| {
+            let text = RARE.replace("+32 to maximum Life", &format!("+{life} to maximum Life")).replace("+15% to Fire", &format!("+{fire}% to Fire"));
+            sigil_item::parse(&text).unwrap()
+        };
+        let key = |life, fire| band_key("L", &ring(life, fire), &stats, &[1, 2]);
+        assert!(key(32, 16).is_some());
+        assert_eq!(key(32, 16), key(34, 17), "close rolls: one band");
+        assert_ne!(key(32, 16), key(64, 16), "twice the life: another band");
+        assert_eq!(band_key("L", &ring(32, 15), &stats, &[1]), None, "one mod is not enough");
     }
 
     #[test]

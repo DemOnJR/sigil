@@ -242,7 +242,6 @@ impl SettingsView {
                     "auto-update" => crate::updater::set_auto(cx.global::<Settings>().0.auto_update),
                     "start-windows" => crate::updater::set_autostart(cx.global::<Settings>().0.start_with_windows),
                     "screen-share" => crate::overlay::set_visible_on_screen_share(cx.global::<Settings>().0.visible_on_screen_share),
-                    id if id.starts_with("labels-") => crate::overlay::set_label_places(&cx.global::<Settings>().0),
                     _ => {}
                 }
             }))
@@ -507,32 +506,47 @@ impl SettingsView {
             .into_any_element(),
             Self::row(
                 "In the inventory",
-                "Labels on the items you carry.",
-                Self::toggle("labels-inventory", config.labels_inventory, cx, |c| c.labels_inventory = !c.labels_inventory),
+                "Labels on the items you carry. Hover: only on the item under the mouse.",
+                div().id("labels-inventory").child(self.segmented(&crate::config::Show::ALL, config.labels_inventory, cx, |c, v| {
+                    c.labels_inventory = v;
+                    crate::overlay::set_label_places(c);
+                })),
             )
             .into_any_element(),
             Self::row(
                 "On equipped items",
                 "The price of your last price check on each piece of gear you wear.",
-                Self::toggle("labels-equipment", config.labels_equipment, cx, |c| c.labels_equipment = !c.labels_equipment),
+                div().id("labels-equipment").child(self.segmented(&crate::config::Show::ALL, config.labels_equipment, cx, |c, v| {
+                    c.labels_equipment = v;
+                    crate::overlay::set_label_places(c);
+                })),
             )
             .into_any_element(),
             Self::row(
                 "In the stash",
                 "Labels in your own stash tabs.",
-                Self::toggle("labels-stash", config.labels_stash, cx, |c| c.labels_stash = !c.labels_stash),
+                div().id("labels-stash").child(self.segmented(&crate::config::Show::ALL, config.labels_stash, cx, |c, v| {
+                    c.labels_stash = v;
+                    crate::overlay::set_label_places(c);
+                })),
             )
             .into_any_element(),
             Self::row(
                 "In the guild stash",
                 "Labels in your guild's stash tabs.",
-                Self::toggle("labels-guild", config.labels_guild_stash, cx, |c| c.labels_guild_stash = !c.labels_guild_stash),
+                div().id("labels-guild").child(self.segmented(&crate::config::Show::ALL, config.labels_guild_stash, cx, |c, v| {
+                    c.labels_guild_stash = v;
+                    crate::overlay::set_label_places(c);
+                })),
             )
             .into_any_element(),
             Self::row(
                 "At merchants and other windows",
                 "Labels in merchant and vendor windows, the Ritual window and any other window with items.",
-                Self::toggle("labels-other", config.labels_other, cx, |c| c.labels_other = !c.labels_other),
+                div().id("labels-other").child(self.segmented(&crate::config::Show::ALL, config.labels_other, cx, |c, v| {
+                    c.labels_other = v;
+                    crate::overlay::set_label_places(c);
+                })),
             )
             .into_any_element(),
             Self::row(

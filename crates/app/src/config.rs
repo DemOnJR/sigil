@@ -37,13 +37,13 @@ pub struct Config {
     pub share_checks: bool,
     /// Show prices on items in the Ritual window, inventory and stash (screen recognition).
     pub screen_prices: bool,
-    /// Where those labels are drawn: each place can be turned off on its own.
-    pub labels_inventory: bool,
-    pub labels_equipment: bool,
-    pub labels_stash: bool,
-    pub labels_guild_stash: bool,
+    /// Where those labels are drawn: each place is always on, only under the mouse, or off.
+    pub labels_inventory: Show,
+    pub labels_equipment: Show,
+    pub labels_stash: Show,
+    pub labels_guild_stash: Show,
     /// Merchants, vendors, the Ritual window and every other window with items.
-    pub labels_other: bool,
+    pub labels_other: Show,
     /// Let screen sharing and recordings (Discord, OBS) see Sigil's labels. The game is then
     /// read from its own window instead of the screen, so the labels never get in the way.
     pub visible_on_screen_share: bool,
@@ -77,11 +77,11 @@ impl Default for Config {
             tooltip_prices: true,
             share_checks: true,
             screen_prices: true,
-            labels_inventory: true,
-            labels_equipment: true,
-            labels_stash: true,
-            labels_guild_stash: true,
-            labels_other: true,
+            labels_inventory: Show::Always,
+            labels_equipment: Show::Always,
+            labels_stash: Show::Always,
+            labels_guild_stash: Show::Always,
+            labels_other: Show::Always,
             price_unit: PriceUnit::Auto,
             visible_on_screen_share: true,
             auto_update: true,
@@ -91,6 +91,39 @@ impl Default for Config {
             contact: "https://poe2.pbcv.dev".to_owned(),
             first_run: false,
         }
+    }
+}
+
+/// When the labels of one place are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Show {
+    #[default]
+    Always,
+    /// Only on the item under the mouse.
+    Hover,
+    Off,
+}
+
+impl Show {
+    pub const ALL: [(Show, &'static str); 3] = [(Show::Always, "On"), (Show::Hover, "Hover"), (Show::Off, "Off")];
+}
+
+/// These settings were on/off switches first: `true` and `false` still read.
+impl<'de> Deserialize<'de> for Show {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Switch(bool),
+            Text(String),
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Switch(false) => Show::Off,
+            Raw::Text(t) if t == "off" => Show::Off,
+            Raw::Text(t) if t == "hover" => Show::Hover,
+            _ => Show::Always,
+        })
     }
 }
 
@@ -203,5 +236,18 @@ impl Config {
 
     pub fn user_agent(&self) -> String {
         format!("Sigil/{} (contact: {})", env!("CARGO_PKG_VERSION"), self.contact)
+    }
+}
+
+#[cfg(test)]
+mod show_tests {
+    use super::{Config, Show};
+
+    #[test]
+    fn old_switches_still_read() {
+        let c: Config = toml::from_str("labels_inventory = false\nlabels_stash = true\nlabels_other = \"hover\"").unwrap();
+        assert_eq!((c.labels_inventory, c.labels_stash, c.labels_other, c.labels_equipment), (Show::Off, Show::Always, Show::Hover, Show::Always));
+        let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!((back.labels_inventory, back.labels_other), (Show::Off, Show::Hover));
     }
 }

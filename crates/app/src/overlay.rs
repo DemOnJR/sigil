@@ -31,6 +31,8 @@ struct Seen {
     cell: f32,
     /// The item, and every item drawn with the same picture (Greater/Perfect variants).
     items: Vec<ItemId>,
+    /// Where it is (`IN_INVENTORY`…), 0 when that was not worked out.
+    place: u8,
 }
 
 /// What the scanner found in one frame.
@@ -46,7 +48,7 @@ struct Scene {
     /// Items a price check priced: (rect, cell, exalted value, in an equipment slot).
     equipped: Vec<((f32, f32, f32, f32), f32, f64, bool)>,
     /// Cards of the uniques collection tab: (picture area, cell, the title as read).
-    cards: Vec<((f32, f32, f32, f32), f32, String)>,
+    cards: Vec<((f32, f32, f32, f32), f32, String, u8)>,
 }
 
 /// An equipped item priced by a price check. Its mods set its price, and only the copied text
@@ -217,9 +219,9 @@ pub fn start(cx: &mut App, services: Services) {
                             }
                         }
                         if let Some((_, names)) = &uniques {
-                            for (rect, cell, title) in std::mem::take(&mut scene.cards) {
+                            for (rect, cell, title, place) in std::mem::take(&mut scene.cards) {
                                 if let Some(id) = match_name(&title, names) {
-                                    scene.seen.push(Seen { rect, cell, items: vec![id] });
+                                    scene.seen.push(Seen { rect, cell, items: vec![id], place });
                                 }
                             }
                         }
@@ -328,6 +330,8 @@ pub fn start(cx: &mut App, services: Services) {
 
 /// Places whose labels the player turned off in Settings (a set bit hides that place).
 static HIDDEN: AtomicU8 = AtomicU8::new(0);
+/// Places whose labels are drawn only on the item under the mouse.
+static HOVERED: AtomicU8 = AtomicU8::new(0);
 const IN_INVENTORY: u8 = 1;
 const IN_EQUIPMENT: u8 = 2;
 const IN_STASH: u8 = 4;
@@ -336,15 +340,17 @@ const IN_OTHER: u8 = 16;
 
 /// Apply the "labels in …" switches of the settings.
 pub fn set_label_places(c: &crate::config::Config) {
-    let bit = |on: bool, b: u8| if on { 0 } else { b };
-    HIDDEN.store(
-        bit(c.labels_inventory, IN_INVENTORY)
-            | bit(c.labels_equipment, IN_EQUIPMENT)
-            | bit(c.labels_stash, IN_STASH)
-            | bit(c.labels_guild_stash, IN_GUILD_STASH)
-            | bit(c.labels_other, IN_OTHER),
-        Ordering::Relaxed,
-    );
+    use crate::config::Show;
+    let places = [
+        (c.labels_inventory, IN_INVENTORY),
+        (c.labels_equipment, IN_EQUIPMENT),
+        (c.labels_stash, IN_STASH),
+        (c.labels_guild_stash, IN_GUILD_STASH),
+        (c.labels_other, IN_OTHER),
+    ];
+    let bits = |mode: Show| places.iter().filter(|(m, _)| *m == mode).fold(0, |acc, (_, b)| acc | b);
+    HIDDEN.store(bits(Show::Off), Ordering::Relaxed);
+    HOVERED.store(bits(Show::Hover), Ordering::Relaxed);
 }
 
 /// Which window is open on the left, from its title: the stash, the guild stash, or anything
@@ -690,7 +696,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut pins: Vec<Pin> = Vec::new();
     let mut last_title: (u64, u8) = (0, 0);
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
-    let mut last_hidden = HIDDEN.load(Ordering::Relaxed);
+    let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
+    let mut last_cursor = None;
     // Items in a grid priced by a price check: (rect, cell, exalted, look). The check knows
     // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
     let mut checks: Vec<((f32, f32, f32, f32), f32, f64, Option<[u8; 16]>)> = Vec::new();
@@ -721,8 +728,14 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             last_hash = 0;
         }
         let hidden = HIDDEN.load(Ordering::Relaxed);
-        if hidden != last_hidden {
-            last_hidden = hidden;
+        let hovered = HOVERED.load(Ordering::Relaxed);
+        if (hidden, hovered) != last_hidden {
+            last_hidden = (hidden, hovered);
+            last_hash = 0;
+        }
+        // Hover-only labels follow the mouse even where the game's picture does not change.
+        if hovered != 0 && cursor_screen != last_cursor {
+            last_cursor = cursor_screen;
             last_hash = 0;
         }
         if hash != last_hash {
@@ -734,7 +747,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             // inside its area are only its slot frames lining up, never a real grid.
             let stash = sigil_vision::read_stash(&img, &layouts, &catalog);
             // The window on the left is only read when one of its switches is off.
-            let left = if hidden & (IN_STASH | IN_GUILD_STASH | IN_OTHER) != 0 { left_window(ocr.as_ref(), &frame, &mut last_title) } else { 0 };
+            let left = if (hidden | hovered) & (IN_STASH | IN_GUILD_STASH | IN_OTHER) != 0 { left_window(ocr.as_ref(), &frame, &mut last_title) } else { 0 };
             let half = img.width as f32 / 2.0;
             let mut found = sigil_vision::find_grids(&img);
             // The gem tab: rows of 12 smaller cells under headings, found by their own lines.
@@ -755,7 +768,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     }
                 }
                 let inventory = grid.cols == 12 && grid.rows == 5 && grid.x > img.width as f32 / 2.0;
-                if hidden & (if inventory { IN_INVENTORY } else { left }) != 0 {
+                let place = if inventory { IN_INVENTORY } else { left };
+                if hidden & place != 0 {
                     grids.push(grid);
                     continue;
                 }
@@ -765,6 +779,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         taken[(r * grid.cols + c) as usize] = true;
                     }
                     let mut item = seen_item(&grid, &hit, &catalog);
+                    item.place = place;
                     // Uncut gems share one picture: the numeral on it is the level.
                     if hit.w == 1 && hit.h == 1 && let Some(kind) = item.items.iter().find_map(|i| uncut().get(i)) && let Some(level) = gem_level(&frame, item.rect) {
                         item.items = vec![item_id(&format!("{} (Level {level})", UNCUT[*kind]))];
@@ -788,7 +803,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         && let Some(kind) = uncut().get(&ItemId(item))
                     {
                         let items = vec![item_id(&format!("{} (Level {level})", UNCUT[*kind]))];
-                        seen.push(Seen { rect: snap_to_lines(&img, rect), cell: grid.cell, items });
+                        seen.push(Seen { rect: snap_to_lines(&img, rect), cell: grid.cell, items, place });
                     }
                 }
                 grids.push(grid);
@@ -807,7 +822,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     let e = img.height as f32 / 1440.0 * 3.0;
                     let (x, y, w, h) = hit.rect;
                     let rect = (x - e, y - e, w + 2.0 * e, h + 2.0 * e);
-                    seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)] });
+                    seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)], place: left });
                 }
             }
             // The uniques collection tab has no slots: cards with the unique's name on top.
@@ -816,7 +831,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 let place = left_window(Some(ocr), &frame, &mut last_title);
                 if place & (IN_STASH | IN_GUILD_STASH) != 0 && hidden & place == 0 {
                     let cell = img.height as f32 * 0.0487;
-                    cards = find_cards(ocr, &frame, &mut last_cards).into_iter().map(|(rect, title)| (rect, cell, title)).collect();
+                    cards = find_cards(ocr, &frame, &mut last_cards).into_iter().map(|(rect, title)| (rect, cell, title, place)).collect();
                 }
             }
             // The game paints the hovered item's slot green, so it may not match while the mouse
@@ -1063,6 +1078,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 .map(|p| (p.rect, p.cell, p.key.clone()))
                 .collect();
             last = seen.clone();
+            // Places set to "hover": only the item under the mouse keeps its label.
+            if hovered != 0 {
+                let under = |r: &(f32, f32, f32, f32)| cursor.is_some_and(|(mx, my)| mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3);
+                seen.retain(|s| hovered & s.place == 0 || under(&s.rect));
+                cards.retain(|c| hovered & c.3 == 0 || under(&c.0));
+                if hovered & IN_EQUIPMENT != 0 {
+                    equipped.retain(|e| !e.3 || under(&e.0));
+                }
+            }
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
             showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty() || !cards.is_empty();
             if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards })).is_err() {
@@ -1321,7 +1345,7 @@ fn seen_item(grid: &Grid, hit: &sigil_vision::Hit, catalog: &Catalog) -> Seen {
     if items.is_empty() {
         items.push(ItemId(hit.item));
     }
-    Seen { rect, cell: grid.cell, items }
+    Seen { rect, cell: grid.cell, items, place: 0 }
 }
 
 /// Move each edge of an item's rectangle onto the pixel its grid line is actually drawn on

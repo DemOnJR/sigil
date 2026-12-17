@@ -194,6 +194,9 @@ const BELT_MAX: f32 = 0.33;
 /// Largest distance for a one-cell match in the half-size cells of a quad tab.
 const QUAD_SMALL_MAX: f32 = 0.33;
 const GREY_SATURATION: f32 = 0.035;
+/// Below this mean colourfulness an empty-looking cell is a bare slot (grey, ~0.0), not an
+/// item's tinted backdrop (blue, green or red, ~0.08–0.1).
+const BARE_COLOUR: f32 = 0.03;
 /// A box with less than this share of its art's colourfulness is the art greyed out.
 const GREYED_SHARE: f32 = 0.45;
 
@@ -310,6 +313,16 @@ pub fn recognise(img: &Image, grid: &Grid, catalog: &Catalog) -> Vec<Hit> {
             let (x, y, w, h) = grid.rect((i % cols) as u32, (i / cols) as u32, 1, 1);
             sample_rect(img, x + 1.0, y + 1.0, w - 1.0, h - 1.0, LARGE_CELL, LARGE_CELL, &mut cells[i * per..(i + 1) * per]);
         }
+        // A dark cell may still be part of an item (its art does not reach it) when it carries
+        // the item's tinted backdrop; a bare slot is plain grey and never belongs to one.
+        let bare: Vec<bool> = (0..rows * cols)
+            .map(|i| {
+                let px = &cells[i * per..(i + 1) * per];
+                let colour: f32 = px.chunks(3).map(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])).sum::<f32>()
+                    / (LARGE_CELL * LARGE_CELL) as f32;
+                !filled[i] && colour < BARE_COLOUR
+            })
+            .collect();
         // Per top-left cell and size: the best icon, if it clearly beats different-looking ones.
         let mut sizes: Vec<(u8, u8)> = catalog.large.iter().map(|p| (p.w, p.h)).collect();
         sizes.sort_unstable();
@@ -327,7 +340,10 @@ pub fn recognise(img: &Image, grid: &Grid, catalog: &Catalog) -> Vec<Hit> {
                     // (checked per icon below); most of the block must look filled.
                     let empty: Vec<usize> =
                         (0..iw * ih).filter(|&k| !filled[(r + k / iw) * cols + c + k % iw]).collect();
-                    if empty.len() * 4 > iw * ih || !filled[r * cols + c] {
+                    if empty.len() * 4 > iw * ih
+                        || !filled[r * cols + c]
+                        || empty.iter().any(|&k| bare[(r + k / iw) * cols + c + k % iw])
+                    {
                         continue;
                     }
                     let pw = iw * LARGE_CELL;

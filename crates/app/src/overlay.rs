@@ -9,13 +9,13 @@
 //! sees its own labels.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, Hsla, IntoElement, Pixels, Render, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, Window, canvas, div, fill, point, prelude::*, px, rgba, size,
 };
 use sigil_proto::{ItemId, Price, Tier, item_id};
 
@@ -43,8 +43,8 @@ struct Scene {
     tooltip: Option<TipSeen>,
     /// Tablets and waystones priced while hovered, still in their slot: (rect, cell, search key).
     pinned: Vec<((f32, f32, f32, f32), f32, String)>,
-    /// Items a price check priced, equipped or in a grid: (rect, cell, exalted value).
-    equipped: Vec<((f32, f32, f32, f32), f32, f64)>,
+    /// Items a price check priced: (rect, cell, exalted value, in an equipment slot).
+    equipped: Vec<((f32, f32, f32, f32), f32, f64, bool)>,
 }
 
 /// An equipped item priced by a price check. Its mods set its price, and only the copied text
@@ -136,6 +136,8 @@ struct Label {
     text: String,
     color: u32,
     border: Option<u32>,
+    /// Opacity of the whole label (1 = the usual look).
+    alpha: f32,
 }
 
 pub struct Layer {
@@ -302,6 +304,53 @@ pub fn start(cx: &mut App, services: Services) {
     .detach();
 }
 
+/// Places whose labels the player turned off in Settings (a set bit hides that place).
+static HIDDEN: AtomicU8 = AtomicU8::new(0);
+const IN_INVENTORY: u8 = 1;
+const IN_EQUIPMENT: u8 = 2;
+const IN_STASH: u8 = 4;
+const IN_GUILD_STASH: u8 = 8;
+const IN_OTHER: u8 = 16;
+
+/// Apply the "labels in …" switches of the settings.
+pub fn set_label_places(c: &crate::config::Config) {
+    let bit = |on: bool, b: u8| if on { 0 } else { b };
+    HIDDEN.store(
+        bit(c.labels_inventory, IN_INVENTORY)
+            | bit(c.labels_equipment, IN_EQUIPMENT)
+            | bit(c.labels_stash, IN_STASH)
+            | bit(c.labels_guild_stash, IN_GUILD_STASH)
+            | bit(c.labels_other, IN_OTHER),
+        Ordering::Relaxed,
+    );
+}
+
+/// Which window is open on the left, from its title: the stash, the guild stash, or anything
+/// else (a merchant, a vendor, the Ritual window). Read again only when the title's picture
+/// changes. 0 when it cannot be read: nothing is hidden on a guess.
+fn left_window(ocr: Option<&sigil_overlay_win::ocr::Ocr>, frame: &sigil_overlay_win::Frame, last: &mut (u64, u8)) -> u8 {
+    let Some(ocr) = ocr else { return 0 };
+    let fh = frame.height as usize;
+    let (x, y, w, h) = (fh * 6 / 100, fh * 25 / 1000, fh * 49 / 100, fh * 5 / 100);
+    if x + w > frame.width as usize || w == 0 || h == 0 {
+        return 0;
+    }
+    let hash = region_hash(frame, x, y, w, h);
+    if hash != last.0 {
+        let text: String = ocr.read(&crop(frame, x, y, w, h), w as u32, h as u32).iter().map(|l| l.text.to_uppercase()).collect::<Vec<_>>().join(" ");
+        // The ornate first letter is often lost ("UILD STASH").
+        let place = if text.contains("UILD") {
+            IN_GUILD_STASH
+        } else if text.contains("STASH") {
+            IN_STASH
+        } else {
+            IN_OTHER
+        };
+        *last = (hash, place);
+    }
+    last.1
+}
+
 /// Screen points where a price check found a quest item, for the scan loop to pick up.
 static QUEST_AT: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
 
@@ -386,6 +435,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     // The last tooltip read: its picture's hash and what it was.
     let mut last_tip: (u64, Option<TipSeen>) = (0, None);
     let mut pins: Vec<Pin> = Vec::new();
+    let mut last_title: (u64, u8) = (0, 0);
+    let mut last_hidden = HIDDEN.load(Ordering::Relaxed);
     // Items in a grid priced by a price check: (rect, cell, exalted, look). The check knows
     // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
     let mut checks: Vec<((f32, f32, f32, f32), f32, f64, Option<[u8; 16]>)> = Vec::new();
@@ -415,6 +466,11 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
         if !CHECKED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             last_hash = 0;
         }
+        let hidden = HIDDEN.load(Ordering::Relaxed);
+        if hidden != last_hidden {
+            last_hidden = hidden;
+            last_hash = 0;
+        }
         if hash != last_hash {
             last_hash = hash;
             let img = Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
@@ -423,6 +479,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             // A special stash tab: slots at fixed places, read against the table. Grids found
             // inside its area are only its slot frames lining up, never a real grid.
             let stash = sigil_vision::read_stash(&img, &layouts, &catalog);
+            // The window on the left is only read when one of its switches is off.
+            let left = if hidden & (IN_STASH | IN_GUILD_STASH | IN_OTHER) != 0 { left_window(ocr.as_ref(), &frame, &mut last_title) } else { 0 };
             for grid in sigil_vision::find_grids(&img) {
                 if let Some(read) = &stash {
                     let (gx, gy, gw, gh) = (grid.x, grid.y, grid.cell * grid.cols as f32, grid.cell * grid.rows as f32);
@@ -430,6 +488,11 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     if gx < ax + aw && gx + gw > ax && gy < ay + ah && gy + gh > ay {
                         continue;
                     }
+                }
+                let inventory = grid.cols == 12 && grid.rows == 5 && grid.x > img.width as f32 / 2.0;
+                if hidden & (if inventory { IN_INVENTORY } else { left }) != 0 {
+                    grids.push(grid);
+                    continue;
                 }
                 for hit in sigil_vision::recognise(&img, &grid, &catalog) {
                     let mut item = seen_item(&grid, &hit, &catalog);
@@ -445,7 +508,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     brightness = ?read.hits.iter().map(|h| (h.brightness * 100.0).round() as i32).collect::<Vec<_>>(),
                     "stash slots"
                 );
-                for hit in read.hits.iter().filter(|h| h.brightness >= sigil_vision::FILLED_BRIGHTNESS) {
+                for hit in read.hits.iter().filter(|h| hidden & left == 0 && h.brightness >= sigil_vision::FILLED_BRIGHTNESS) {
                     // The slot names its item: no look-alike variants to hedge for.
                     // The table's slot is the picture's area; the game's gold frame sits 3 px
                     // (at 1440p) outside it, and the tier border belongs on that frame.
@@ -643,7 +706,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 equipped = equip
                     .iter()
-                    .map(|e| (snap_to_lines(&img, slot_rect(e.slot)), inv.cell, e.exalted))
+                    .filter(|_| hidden & IN_EQUIPMENT == 0)
+                    .map(|e| (snap_to_lines(&img, slot_rect(e.slot)), inv.cell, e.exalted, true))
                     .filter(|(r, ..)| !overlaps_tip(r))
                     .collect();
             }
@@ -688,7 +752,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
                 seen.retain(|s| !at(&s.rect, cx, cy));
                 if !overlaps_tip(rect) {
-                    equipped.push((*rect, *cell, *exalted));
+                    equipped.push((*rect, *cell, *exalted, false));
                 }
             }
             let pinned: Vec<_> = pins
@@ -860,6 +924,7 @@ fn tooltip_label(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<It
         text,
         color,
         border: None,
+        alpha: 1.0,
     })
 }
 
@@ -880,6 +945,7 @@ fn pinned_labels(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<It
                 text: format_value(ex, unit, rates),
                 color: tier_text(tier),
                 border: (tier >= Tier::Mid).then(|| tier.color()),
+                alpha: 1.0,
             })
         })
         .collect()
@@ -892,7 +958,7 @@ fn equipped_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUn
     scene
         .equipped
         .iter()
-        .map(|((x, y, w, h), cell, ex)| {
+        .map(|((x, y, w, h), cell, ex, slot)| {
             let ex = *ex as f32;
             let tier = Tier::of(ex, rates.divine.map_or(0.0, |d| ex / d));
             Label {
@@ -901,6 +967,8 @@ fn equipped_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUn
                 text: format_value(ex, unit, rates),
                 color: tier_text(tier),
                 border: (tier >= Tier::Mid).then(|| tier.color()),
+                // Equipped gear sits over the character art: a quieter label.
+                alpha: if *slot { 0.75 } else { 1.0 },
             }
         })
         .collect()
@@ -1061,6 +1129,7 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
                 text,
                 color: tier_text(tier),
                 border: (tier >= Tier::Mid).then(|| tier.color()),
+                alpha: 1.0,
             })
         })
         .collect()
@@ -1146,7 +1215,7 @@ fn paint_label(label: &Label, window: &mut Window) {
     // Tier border over the game's own cell lines: the screen pixel each line is drawn on (a
     // line at 283.5 is the pixel row 283), both edges included, half transparent.
     if let Some(color) = label.border {
-        let c: Hsla = rgba((color << 8) | 0x80).into();
+        let c: Hsla = rgba((color << 8) | (128.0 * label.alpha) as u32).into();
         let t = dot;
         let floor = |v: Pixels| px((f32::from(v) * scale).floor() / scale);
         let one = px(1.0 / scale);
@@ -1168,8 +1237,8 @@ fn paint_label(label: &Label, window: &mut Window) {
         point(snap(r.right() - tw - pad * 2.0 - dot * 2.0), snap(r.origin.y + dot * 2.0)),
         size(tw + pad * 2.0, th + pad * 2.0),
     );
-    window.paint_quad(fill(plate, rgba(0x000000d9)));
-    let color: Hsla = rgb(label.color).into();
+    window.paint_quad(fill(plate, rgba((217.0 * label.alpha) as u32)));
+    let color: Hsla = rgba((label.color << 8) | (255.0 * label.alpha) as u32).into();
     let mut x = plate.origin.x + pad;
     let y = plate.origin.y + pad;
     for c in chars {

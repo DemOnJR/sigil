@@ -37,6 +37,13 @@ pub struct Config {
     pub share_checks: bool,
     /// Show prices on items in the Ritual window, inventory and stash (screen recognition).
     pub screen_prices: bool,
+    /// Where those labels are drawn: each place can be turned off on its own.
+    pub labels_inventory: bool,
+    pub labels_equipment: bool,
+    pub labels_stash: bool,
+    pub labels_guild_stash: bool,
+    /// Merchants, vendors, the Ritual window and every other window with items.
+    pub labels_other: bool,
     /// Let screen sharing and recordings (Discord, OBS) see Sigil's labels. The game is then
     /// read from its own window instead of the screen, so the labels never get in the way.
     pub visible_on_screen_share: bool,
@@ -70,6 +77,11 @@ impl Default for Config {
             tooltip_prices: true,
             share_checks: true,
             screen_prices: true,
+            labels_inventory: true,
+            labels_equipment: true,
+            labels_stash: true,
+            labels_guild_stash: true,
+            labels_other: true,
             price_unit: PriceUnit::Auto,
             visible_on_screen_share: true,
             auto_update: true,

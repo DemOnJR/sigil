@@ -268,6 +268,7 @@ fn main() {
     updater::sync_autostart(config.start_with_windows);
     updater::set_auto(config.auto_update);
     overlay::set_visible_on_screen_share(config.visible_on_screen_share);
+    overlay::set_label_places(&config);
     // One background thread for all networking: requests are rare and tiny.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

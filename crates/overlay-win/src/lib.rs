@@ -123,6 +123,27 @@ mod imp {
         unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
+    /// Put a window's client area (where it draws) exactly at screen `(x, y)`. GPUI's frameless
+    /// pop-ups keep an invisible frame at the bottom only and split it over top and bottom, so
+    /// the drawing area lands a few pixels above where it was asked to be.
+    pub fn place_client(hwnd: RawHwnd, x: i32, y: i32) {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOZORDER};
+        let hwnd = hwnd as HWND;
+        let mut win = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: geometry queries and a position change on a window we own.
+        unsafe {
+            if GetWindowRect(hwnd, &mut win) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return;
+            }
+            let (dx, dy) = (x - origin.x, y - origin.y);
+            if dx != 0 || dy != 0 {
+                SetWindowPos(hwnd, std::ptr::null_mut(), win.left + dx, win.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
     /// Move one of Sigil's windows with the mouse until the left button is released (GPUI has
     /// no window dragging on Windows). Runs on its own short-lived thread, ~120 moves a second.
     pub fn drag_window(hwnd: RawHwnd) {
@@ -474,6 +495,7 @@ mod imp {
     pub fn game_rect() -> Option<Rect> { None }
     pub fn cursor_pos() -> Option<(i32, i32)> { None }
     pub fn move_window(_: RawHwnd, _: i32, _: i32) {}
+    pub fn place_client(_: RawHwnd, _: i32, _: i32) {}
     pub fn drag_window(_: RawHwnd) {}
     pub fn track_drag(_: impl Fn(i32, i32) + Send + 'static, on_end: impl FnOnce() + Send + 'static) { on_end() }
     pub fn hide_window(_: RawHwnd) {}

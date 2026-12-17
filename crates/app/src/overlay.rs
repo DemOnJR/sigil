@@ -270,10 +270,14 @@ fn open_layer(cx: &mut App, scene: &Scene) -> gpui::Task<anyhow::Result<WindowHa
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
         if let Some(h) = crate::hwnd(window) {
             sigil_overlay_win::style_overlay(h, true);
-            sigil_overlay_win::exclude_from_capture(h);
+            sigil_overlay_win::place_client(h, r.x, r.y);
+            // SIGIL_CAPTURABLE=1 leaves the labels in screen captures, to check their placement.
+            if std::env::var_os("SIGIL_CAPTURABLE").is_none() {
+                sigil_overlay_win::exclude_from_capture(h);
+            }
         }
         cx.new(|_| Layer { labels: Vec::new() })
     })

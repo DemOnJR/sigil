@@ -32,6 +32,7 @@ pub enum Rarity {
     Currency,
     Gem,
     DivinationCard,
+    Quest,
     Other,
 }
 
@@ -45,6 +46,7 @@ impl Rarity {
             "Currency" => Self::Currency,
             "Gem" => Self::Gem,
             "Divination Card" => Self::DivinationCard,
+            "Quest" => Self::Quest,
             _ => Self::Other,
         }
     }
@@ -306,6 +308,11 @@ impl Item {
 
     /// Whether the cached price API is the right source (currency-like, priced by name),
     /// as opposed to a trade search (rares and other items priced by their mods).
+    /// A quest item: bound to the character, never traded, so it has no price.
+    pub fn is_quest(&self) -> bool {
+        self.rarity == Some(Rarity::Quest) || self.class.starts_with("Quest")
+    }
+
     pub fn priced_by_name(&self) -> bool {
         matches!(
             self.rarity,
@@ -577,6 +584,13 @@ mod tests {
     use super::*;
 
     const RARE: &str = "Item Class: Rings\r\nRarity: Rare\r\nGloom Loop\r\nSapphire Ring\r\n--------\r\nRequires: Level 40\r\n--------\r\nItem Level: 75\r\n--------\r\n+20% to Cold Resistance (implicit)\r\n--------\r\n+32 to maximum Life\r\n+15% to Fire Resistance\r\nAdds 3 to 7 Physical Damage to Attacks\r\n--------\r\nCorrupted\r\n";
+
+    #[test]
+    fn quest_items() {
+        let quest = parse("Item Class: Quest Items\nRarity: Quest\nAncient Crisis Fragment\n--------\nA carved piece of something older than the Vaal.\n").unwrap();
+        assert!(quest.is_quest());
+        assert!(!parse(CURRENCY).unwrap().is_quest());
+    }
 
     const CURRENCY: &str = "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 3/20\n--------\nAugments a Rare item with a new random modifier\n--------\nRight click this item then left click a rare item to apply it.\n";
 

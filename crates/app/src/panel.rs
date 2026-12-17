@@ -310,7 +310,17 @@ impl Panel {
 
         // Cached price + history from the Sigil API (one tiny request each).
         let (s, l) = (services.clone(), league.clone());
+        let quest = item.is_quest();
         let price_task = cx.spawn(async move |this, cx| {
+            // A quest item is never traded: nothing to look up.
+            if quest {
+                this.update(cx, |p, cx| {
+                    p.price = Load::Skipped;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
             let api = s.api.clone();
             let lg = l.clone();
             let price = s.run(async move { api.price(&lg, id).await }).await;
@@ -437,7 +447,7 @@ impl Panel {
 
     /// Items the exchange can't price: rares and magic items by their mods, uniques by name.
     fn wants_trade(&self) -> bool {
-        !self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique)
+        !self.item.is_quest() && !self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique)
     }
 
     /// The mods ticked, with their Min/Max fields.
@@ -1170,6 +1180,14 @@ impl Render for Panel {
             .when(card, |d| d.rounded_r_xl())
             .when(!card, |d| d.rounded_xl())
             .child(self.render_header(cx))
+            .when(self.item.is_quest(), |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("Quest item: it can't be traded or sold, so it has no price."),
+                )
+            })
             .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price()))
             .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
             .when(self.wants_trade() && !self.item.mods.is_empty(), |d| d.child(self.render_mods(cx)))

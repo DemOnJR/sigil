@@ -1,4 +1,4 @@
-//! Grab the game's picture once through window capture and save it: `grab <out.png>`.
+//! Grab the game window picture once and save it: `grab <out.png>`.
 fn main() {
     let out = std::env::args().nth(1).expect("grab <out.png>");
     sigil_overlay_win::set_window_capture(true);

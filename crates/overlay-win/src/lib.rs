@@ -424,7 +424,7 @@ mod imp {
     }
 
     pub fn window_capture_supported() -> bool {
-        crate::wgc::supported()
+        true
     }
 
     static WINDOW_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -440,12 +440,19 @@ mod imp {
     /// to the screen then, which would contain Sigil's visible labels), else from the screen.
     pub fn capture_game() -> Option<Frame> {
         if WINDOW_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
-            return crate::wgc::capture_window(game_window()?);
+            return capture(true);
         }
-        capture_screen()
+        capture(false)
     }
 
-    fn capture_screen() -> Option<Frame> {
+    /// Copy the game's client area: from the game window itself (`PrintWindow` with full
+    /// content, which the compositor renders without any window above it, ~15 ms, no GPU
+    /// device of our own) or from the screen (`BitBlt`, everything shown there).
+    fn capture(from_window: bool) -> Option<Frame> {
+        use windows_sys::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        const PW_CLIENTONLY: PRINT_WINDOW_FLAGS = 1;
+        const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = 2;
+        let hwnd = game_window()? as HWND;
         use windows_sys::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
@@ -460,7 +467,11 @@ mod imp {
             let mem = CreateCompatibleDC(screen);
             let bmp = CreateCompatibleBitmap(screen, r.width, r.height);
             let old = SelectObject(mem, bmp);
-            let ok = BitBlt(mem, 0, 0, r.width, r.height, screen, r.x, r.y, SRCCOPY) != 0;
+            let ok = if from_window {
+                PrintWindow(hwnd, mem, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
+            } else {
+                BitBlt(mem, 0, 0, r.width, r.height, screen, r.x, r.y, SRCCOPY) != 0
+            };
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader = BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -551,5 +562,4 @@ mod imp {
 pub use imp::*;
 
 pub mod ocr;
-#[cfg(windows)]
-mod wgc;
+

@@ -251,7 +251,25 @@ pub fn start(cx: &mut App, services: Services) {
                     let c = &cx.global::<crate::settings::Settings>().0;
                     (c.tooltip_prices, c.share_checks)
                 });
-                if stale && enabled && let Some(trade) = services.trade.clone() {
+                if stale && enabled && let Some(rare) = tip.query.rare.clone() {
+                    // A rare: no search, only what players' searches of similar items found.
+                    tips.insert(key.clone(), Tip::Pending);
+                    let (services, tx) = (services.clone(), priced_tx.clone());
+                    services.clone().rt.spawn(async move {
+                        const AGAIN: Duration = Duration::from_secs(10 * 60);
+                        let league = services.league();
+                        let band = services.stats.get().and_then(|stats| rare.band(&league, stats));
+                        let found = match &band {
+                            Some(band) => services.api.similar(&league, band).await.filter(crate::api::Similar::agrees),
+                            None => None,
+                        };
+                        tracing::info!(base = %rare.base, ?band, found = found.is_some(), "rare tooltip estimate");
+                        let _ = match found {
+                            Some(alike) => tx.send(Msg::Priced(key, Some(alike.estimate_ex), None)),
+                            None => tx.send(Msg::Priced(key, None, Some(AGAIN))),
+                        };
+                    });
+                } else if stale && enabled && let Some(trade) = services.trade.clone() {
                     tips.insert(key.clone(), Tip::Pending);
                     let (services, tx, body) = (services.clone(), priced_tx.clone(), tip.query.body(cx.update(|cx| cx.global::<crate::settings::Settings>().0.trade_status)));
                     tracing::info!(kind = %tip.query.kind, mods = tip.query.filters.len(), "tooltip price search");
@@ -753,6 +771,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let layouts = stash_layouts();
     // The last tooltip read: its picture's hash and what it was.
     let mut last_tip: (u64, Option<TipSeen>) = (0, None);
+    let mut last_rare: (u64, Option<(TipSeen, (f32, f32, f32, f32))>) = (0, None);
     let mut pins: Vec<Pin> = Vec::new();
     let mut last_title: (u64, u8) = (0, 0);
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
@@ -968,6 +987,28 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 None => None,
             } };
+            // A rare item's tooltip is see-through, so it is found by its title instead.
+            // Only with an item window open: nothing to hover otherwise.
+            // The mouse on an item, or over what is above a grid (the worn items).
+            let by_items = on_item
+                || cursor.is_some_and(|(mx, my)| grids.iter().any(|g| mx >= g.x && mx < g.x + g.cell * g.cols as f32 && my < g.y));
+            let tooltip = match (tooltip, &ocr) {
+                (None, Some(ocr)) if by_items => match rare_mask(&frame) {
+                    Some(found) => {
+                        if found.hash != last_rare.0 {
+                            last_rare = (found.hash, read_rare_mask(ocr, &frame, &found));
+                        }
+                        if let Some((_, area)) = &last_rare.1 {
+                            let (x, y, w, h) = *area;
+                            seen.retain(|s| !(s.rect.0 < x + w && s.rect.0 + s.rect.2 > x && s.rect.1 < y + h && s.rect.1 + s.rect.3 > y));
+                            tip_box = Some(*area);
+                        }
+                        last_rare.1.as_ref().map(|(tip, _)| tip.clone())
+                    }
+                    None => None,
+                },
+                (tip, _) => tip,
+            };
             // The hovered slot of a priced tooltip keeps that price after the mouse moves on.
             if let Some(tip) = &tooltip
                 && let Some(slot) = grids.iter().find_map(|g| {
@@ -1200,6 +1241,9 @@ fn read_tooltip(
     let t = Instant::now();
     let title = ocr.read(&crop(frame, x, top, w, title_h), w as u32, title_h as u32);
     let header: Vec<String> = title.iter().map(|l| l.text.clone()).collect();
+    let first = title.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min);
+    let title_top = top as f32 + (first - title_h as f32 * 0.25).max(0.0);
+    let bar = (x as f32, title_top, w as f32, top as f32 + title_h as f32 - title_top);
     if !crate::tooltip::is_map_item(&header) {
         return None;
     }
@@ -1208,10 +1252,181 @@ fn read_tooltip(
     lines.extend(body.iter().map(|l| l.text.clone()));
     let query = crate::tooltip::parse(&lines)?;
     tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
-    // The title bar: from just above its first text line down to the body.
-    let first = title.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min);
-    let title_top = top as f32 + (first - title_h as f32 * 0.25).max(0.0);
-    Some(TipSeen { title: (x as f32, title_top, w as f32, top as f32 + title_h as f32 - title_top), query })
+    Some(TipSeen { title: bar, query })
+}
+
+/// A rare item's tooltip, found by its yellow two-line title: the title bar and the area
+/// of its body. The body is see-through over the game world, so it is no black panel.
+fn find_rare_tip(frame: &sigil_overlay_win::Frame) -> Option<((usize, usize, usize, usize), (usize, usize, usize, usize))> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let yellow = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        let (b, g, r) = (i32::from(frame.bgra[i]), i32::from(frame.bgra[i + 1]), i32::from(frame.bgra[i + 2]));
+        // A rare's name: (240, 224, 80) and close to it.
+        r > 205 && g > 180 && (0..=45).contains(&(r - g)) && (40..120).contains(&b)
+    };
+    // Title-yellow pixels counted in coarse cells; a title is a connected patch of them
+    // (words and its two lines are less than two cells apart).
+    let cell = (fh / 68).max(8);
+    let (gw, gh) = (fw / cell, fh / cell);
+    let mut count = vec![0u16; gw * gh];
+    for y in (0..gh * cell).step_by(2) {
+        for x in (0..gw * cell).step_by(2) {
+            if yellow(x, y) {
+                count[(y / cell) * gw + x / cell] += 1;
+            }
+        }
+    }
+    let (min_h, max_h) = (fh * 30 / 1000, fh * 80 / 1000);
+    let mut seen = vec![false; gw * gh];
+    let mut best: Option<(usize, usize, usize, usize, usize)> = None;
+    for start in 0..gw * gh {
+        if seen[start] || count[start] < 2 {
+            continue;
+        }
+        let (mut stack, mut cells) = (vec![start], Vec::new());
+        seen[start] = true;
+        while let Some(c) = stack.pop() {
+            cells.push(c);
+            let (cx, cy) = ((c % gw) as isize, (c / gw) as isize);
+            for dy in -1..=1isize {
+                for dx in -2..=2isize {
+                    let (nx, ny) = (cx + dx, cy + dy);
+                    if nx < 0 || ny < 0 || nx >= gw as isize || ny >= gh as isize {
+                        continue;
+                    }
+                    let n = ny as usize * gw + nx as usize;
+                    if !seen[n] && count[n] >= 2 {
+                        seen[n] = true;
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        // The patch's exact box, from its pixels.
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (fw, fh, 0, 0, 0);
+        for c in &cells {
+            let (cx, cy) = ((c % gw) * cell, (c / gw) * cell);
+            for y in (cy..cy + cell).step_by(2) {
+                for x in (cx..cx + cell).step_by(2) {
+                    if yellow(x, y) {
+                        (x0, y0, x1, y1, n) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y), n + 1);
+                    }
+                }
+            }
+        }
+        if n < 150 {
+            continue;
+        }
+        let (w, h) = (x1 - x0, y1 + 1 - y0);
+        if (min_h..=max_h).contains(&h) && w >= fh * 60 / 1000 && w <= fh * 700 / 1000 && best.is_none_or(|b| n > b.4) {
+            best = Some((x0, y0, w, h, n));
+        }
+    }
+    let (tx, ty, tw, th, _) = best?;
+    // The title bar is opaque and dark: it runs out from the text to the frame's ornaments.
+    let mid = ty + th / 2;
+    let dark = |x: usize| {
+        let i = (mid * fw + x) * 4;
+        frame.bgra[i].max(frame.bgra[i + 1]).max(frame.bgra[i + 2]) < 48 || yellow(x, mid)
+    };
+    let mut left = tx;
+    while left > 0 && dark(left - 1) {
+        left -= 1;
+    }
+    let mut right = tx + tw;
+    while right + 1 < fw && dark(right + 1) {
+        right += 1;
+    }
+    let pad = th / 3;
+    let title = (left, ty.saturating_sub(pad), right - left, (th + 2 * pad).min(fh - ty.saturating_sub(pad)));
+    let body_top = ty + th + pad;
+    let body_h = (fh * 55 / 100).min(fh.saturating_sub(body_top));
+    (body_h > th && right - left > th * 3).then_some((title, (left, body_top, right - left, body_h)))
+}
+
+/// Read a rare item's tooltip. The body is read from its mod text alone (the game's
+/// mod blue, white on black for the reader): whatever shows through the tooltip from the
+/// world behind it is left out. `None` when there is no such tooltip.
+fn read_rare_tip(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame) -> Option<(TipSeen, (f32, f32, f32, f32))> {
+    read_rare_mask(ocr, frame, &rare_mask(frame)?)
+}
+
+/// A rare tooltip's place and its text alone, white on black.
+struct RareMask {
+    title: (usize, usize, usize, usize),
+    body: (usize, usize, usize, usize),
+    mask: Vec<u8>,
+    red_mask: Vec<u8>,
+    red: usize,
+    /// Of the title and the text: the world moving behind the tooltip does not change it.
+    hash: u64,
+}
+
+fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
+    let (title, body) = find_rare_tip(frame)?;
+    let (bx, by, bw, bh) = body;
+    let fw = frame.width as usize;
+    let mut mask = vec![0u8; bw * bh * 4];
+    let mut red_mask = vec![0u8; bw * bh * 4];
+    let mut red = 0usize;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ ((title.0 as u64) << 40 | (title.1 as u64) << 20 | title.2 as u64);
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = ((by + y) * fw + bx + x) * 4;
+            let (b, g, r) = (i32::from(frame.bgra[i]), i32::from(frame.bgra[i + 1]), i32::from(frame.bgra[i + 2]));
+            // Mod text is (136, 136, 255), its edges the same hue, darker.
+            let blue = b > 120 && (r - g).abs() < 16 && r * 100 > b * 40 && r * 100 < b * 66;
+            // Mods of socketed runes are a paler blue: (184, 216, 240).
+            let pale = b > 140 && g * 100 > b * 84 && g * 100 < b * 96 && r * 100 > b * 68 && r * 100 < b * 84;
+            let is_red = r > 170 && g < 60 && b < 60;
+            red += usize::from(is_red);
+            // Only firmly lit pixels count for the hash: edges flicker with the world behind.
+            let lit = (blue || pale) && b > 200;
+            if lit || is_red {
+                hash = (hash ^ ((y * bw + x) as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+            let v = if blue || pale { (b + 40).min(255) as u8 } else { 0 };
+            let o = (y * bw + x) * 4;
+            mask[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            let v = if is_red { 255 } else { 0 };
+            red_mask[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    Some(RareMask { title, body, mask, red_mask, red, hash })
+}
+
+fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, found: &RareMask) -> Option<(TipSeen, (f32, f32, f32, f32))> {
+    let t = Instant::now();
+    let ((tx, ty, tw, th), (_, by, bw, bh)) = (found.title, found.body);
+    let (mask, red_mask, red) = (&found.mask, &found.red_mask, found.red);
+    let title = ocr.read(&crop(frame, tx, ty, tw, th), tw as u32, th as u32);
+    let mut header: Vec<(f32, String)> = title.iter().map(|l| (l.rect.1, l.text.trim().to_owned())).filter(|(_, l)| l.len() >= 3).collect();
+    header.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Name and base type: a rare's two title lines.
+    if header.len() != 2 {
+        return None;
+    }
+    let base = header[1].1.clone();
+    let mut lines: Vec<(String, f32)> = ocr.read(mask, bw as u32, bh as u32).into_iter().map(|l| (l.text, l.rect.1)).collect();
+    lines.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Lines far below the last one are not the tooltip's (blue text of the world).
+    let mut gaps: Vec<f32> = lines.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    gaps.sort_by(f32::total_cmp);
+    if let Some(usual) = gaps.get(gaps.len() / 2).copied() {
+        let cut = lines.windows(2).position(|w| w[1].1 - w[0].1 > usual * 6.0).map(|i| i + 1);
+        lines.truncate(cut.unwrap_or(lines.len()));
+    }
+    // "Corrupted" is written in red under the mods (other red may be anything).
+    if red > 60 && ocr.read(red_mask, bw as u32, bh as u32).iter().any(|l| l.text.to_ascii_lowercase().contains("corrupt")) {
+        lines.push(("Corrupted".to_owned(), lines.last().map_or(0.0, |l| l.1 + 1.0)));
+    }
+    tracing::debug!(%base, ?lines, took = ?t.elapsed(), "rare tooltip read");
+    let bottom = lines.last().map_or(by as f32, |l| by as f32 + l.1 + th as f32);
+    let rare = crate::tooltip::RareTip { base: base.clone(), lines };
+    let bar = (tx as f32, ty as f32, tw as f32, th as f32);
+    let area = (tx as f32, ty as f32, tw as f32, bottom - ty as f32);
+    Some((TipSeen { title: bar, query: crate::tooltip::Query { kind: base, filters: Vec::new(), rare: Some(rare) } }, area))
 }
 
 fn crop(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
@@ -1322,7 +1537,8 @@ fn tooltip_label(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<It
         Some(ex) => {
             let ex = *ex as f32;
             let tier = Tier::of(ex, rates.divine.map_or(0.0, |d| ex / d));
-            (format_value(ex, unit, rates), tier_text(tier))
+            let about = if tip.query.rare.is_some() { "~" } else { "" };
+            (format!("{about}{}", format_value(ex, unit, rates)), tier_text(tier))
         }
         None => ("?".to_owned(), 0x8a8f9c),
     };
@@ -1356,9 +1572,10 @@ fn pinned_labels(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<It
             Some(Label {
                 rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
                 dot: (cell / 36.0).round().max(1.0) / s,
-                text: format_value(ex, unit, rates),
+                // An estimate from similar items: marked "about", and no tier border.
+                text: format!("{}{}", if key.starts_with("rare|") { "~" } else { "" }, format_value(ex, unit, rates)),
                 color: tier_text(tier),
-                border: (tier >= Tier::Mid).then(|| tier.color()),
+                border: (tier >= Tier::Mid && !key.starts_with("rare|")).then(|| tier.color()),
                 alpha: 1.0,
             })
         })
@@ -1610,6 +1827,8 @@ fn glyph(c: char) -> [u8; 7] {
         '^' => [0, 0, 4, 10, 17, 0, 0],
         'v' => [0, 0, 17, 10, 4, 0, 0],
         '?' => [6, 9, 1, 2, 4, 0, 4],
+        // "About": in front of an estimate from similar items.
+        '~' => [0, 0, 5, 10, 0, 0, 0],
         _ => [0; 7],
     }
 }
@@ -1709,6 +1928,33 @@ mod tests {
         let bgra: Vec<u8> = buf[..info.buffer_size()].chunks_exact(ch).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let frame = sigil_overlay_win::Frame { width: info.width, height: info.height, bgra };
         let ocr = sigil_overlay_win::ocr::Ocr::new().expect("text recognition");
+        // A rare's tooltip: its lines, the mods they give, and its band (SIGIL_TEST_STATS:
+        // the trade site's stat list).
+        {
+            let img = sigil_vision::Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
+            {
+                println!("rare tip at {:?}", super::find_rare_tip(&frame));
+                let tip = super::read_rare_tip(&ocr, &frame).map(|(t, _)| t);
+                let _ = &img;
+                if let Some(rare) = tip.and_then(|t| t.query.rare) {
+                    println!("rare base {:?}", rare.base);
+                    for (l, y) in &rare.lines {
+                        println!("  {y:6.1} {l}");
+                    }
+                    if let Some(stats) = std::env::var("SIGIL_TEST_STATS").ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| sigil_trade::StatIndex::from_json(&b).ok()) {
+                        match rare.item(&stats) {
+                            Some(item) => {
+                                for m in &item.mods {
+                                    println!("  mod {:?} {}", m.kind, m.text);
+                                }
+                                println!("  band {:?}", rare.band("L", &stats));
+                            }
+                            None => println!("  not read for certain: no estimate"),
+                        }
+                    }
+                }
+            }
+        }
         let mut title = (0, 0);
         println!("left window: {}", super::left_window(Some(&ocr), &frame, &mut title));
         for grid in super::gem_rows(&frame) {

@@ -45,11 +45,153 @@ pub struct Query {
     pub kind: String,
     /// Stat filters: trade id and the value read from the tooltip.
     pub filters: Vec<(String, f64)>,
+    /// A rare item's tooltip: not searched, only looked up among similar items.
+    pub rare: Option<RareTip>,
+}
+
+/// A rare item's tooltip as read: its base type (the title's last line) and every line of
+/// the body with its top edge, to tell the blocks the game separates with rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RareTip {
+    pub base: String,
+    pub lines: Vec<(String, f32)>,
+}
+
+impl RareTip {
+    /// The item the tooltip describes, as a search sees it, or `None` when any line of its
+    /// explicit mods could not be read for certain: a guessed number would be a wrong price.
+    ///
+    /// The game lists implicit and rune mods in blocks above the explicit ones, so the last
+    /// block with known mods is the explicit one. Resistances, life and attributes of every
+    /// block count towards the totals.
+    pub fn item(&self, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Item> {
+        use sigil_item::{Mod, ModKind};
+        if self.lines.len() < 2 {
+            return None;
+        }
+        let mut gaps: Vec<f32> = self.lines.windows(2).map(|w| w[1].1 - w[0].1).filter(|g| *g > 0.0).collect();
+        gaps.sort_by(f32::total_cmp);
+        let usual = gaps.get(gaps.len() / 2).copied()?;
+        // (block, mod or the unread line's text)
+        let mut read: Vec<(usize, Result<Mod, String>)> = Vec::new();
+        let (mut block, mut i) = (0, 0);
+        while i < self.lines.len() {
+            if i > 0 && self.lines[i].1 - self.lines[i - 1].1 > usual * 1.2 {
+                block += 1;
+            }
+            let one = line_mod(&self.lines[i].0, stats);
+            // A long mod wraps onto the next line of the same block.
+            let wrapped = self.lines.get(i + 1).filter(|next| next.1 - self.lines[i].1 <= usual * 1.2).and_then(|next| {
+                line_mod(&format!("{} {}", self.lines[i].0, next.0), stats)
+            });
+            match (one, wrapped) {
+                (None, Some(m)) => {
+                    read.push((block, Ok(m)));
+                    i += 2;
+                }
+                (one, _) => {
+                    read.push((block, one.ok_or_else(|| self.lines[i].0.clone())));
+                    i += 1;
+                }
+            }
+        }
+        let explicit = read.iter().rev().find(|(_, m)| m.is_ok()).map(|(b, _)| *b)?;
+        let mut mods = Vec::new();
+        for (b, line) in read {
+            match line {
+                Ok(mut m) => {
+                    m.kind = if b == explicit { ModKind::Explicit } else { ModKind::Implicit };
+                    mods.push(m);
+                }
+                // An unread line may be a mod whose number was lost: among the explicit mods
+                // when it has a number or reads like a known mod, and anywhere when it would
+                // count towards a total (a rune's resistance).
+                Err(text) if counted(&text) || (b == explicit && (text.chars().any(|c| c.is_ascii_digit()) || known_mod(&text, stats))) => {
+                    return None;
+                }
+                Err(_) => {}
+            }
+        }
+        let corrupted = self.lines.iter().any(|(l, _)| l.trim().eq_ignore_ascii_case("corrupted"));
+        let item = sigil_item::Item { base: self.base.clone(), rarity: Some(sigil_item::Rarity::Rare), corrupted, mods, ..Default::default() };
+        Some(sigil_trade::combined(&item))
+    }
+
+    /// The band of similar items for this tooltip (`sigil_trade::band_key`).
+    pub fn band(&self, league: &str, stats: &sigil_trade::StatIndex) -> Option<String> {
+        let item = self.item(stats)?;
+        sigil_trade::band_key(league, &item, stats, &sigil_trade::identity(&item, stats))
+    }
+}
+
+/// Does an unread line look like one that counts towards a total (a rune's resistance,
+/// an implicit's life)? Its number is then missing from the sum.
+fn counted(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    ["resist", "life", "strength", "dexterity", "intelligence", "attribute"].iter().any(|w| l.contains(w))
+}
+
+/// Is the line a known mod's words, whatever became of its numbers?
+fn known_mod(line: &str, stats: &sigil_trade::StatIndex) -> bool {
+    let words: String = line.chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).collect();
+    words.split_whitespace().count() >= 3 && stats.closest_words("explicit", &words).is_some()
+}
+
+/// The line without the roll ranges the game adds with Alt held: "24(23-28)%" is "24%".
+fn without_ranges(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0u32;
+    for c in line.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A tooltip line as a mod, when it is a known explicit mod and every number it should
+/// carry was read.
+fn line_mod(line: &str, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Mod> {
+    let line = &without_ranges(line);
+    let known = stats.closest("explicit", &sigil_item::template(line))?;
+    // A digit glued to a letter ("l5%") is a misread number: no guessing.
+    let glued = line.split_whitespace().any(|w| w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic));
+    if glued {
+        return None;
+    }
+    let values = numbers(line);
+    if values.len() != known.matches('#').count() {
+        return None;
+    }
+    let mut text = String::with_capacity(known.len() + 8);
+    let mut next = values.iter();
+    for c in known.chars() {
+        match c {
+            '#' => text.push_str(&next.next()?.to_string()),
+            c => text.push(c),
+        }
+    }
+    Some(sigil_item::Mod {
+        display: text.clone(),
+        text,
+        kind: sigil_item::ModKind::Explicit,
+        values,
+        affix: None,
+        tier: None,
+        source: None,
+    })
 }
 
 impl Query {
     /// Cache key: the same item gives the same key.
     pub fn key(&self) -> String {
+        if let Some(rare) = &self.rare {
+            let lines: Vec<&str> = rare.lines.iter().map(|(l, _)| l.as_str()).collect();
+            return format!("rare|{}|{}", rare.base, lines.join("|"));
+        }
         let mut k = self.kind.clone();
         for (id, v) in &self.filters {
             k.push_str(&format!("|{id}={v}"));
@@ -127,7 +269,7 @@ pub fn parse(lines: &[String]) -> Option<Query> {
             i += 1;
         }
     }
-    Some(Query { kind, filters })
+    Some(Query { kind, filters, rare: None })
 }
 
 /// Best known line for an OCR'd line and its similarity (0–1), if at least 0.82.
@@ -245,6 +387,39 @@ mod tests {
     fn tolerates_ocr_noise() {
         let q = parse(&lines(&["BREACH TABLET", "15% increased Experlence gain in Map"])).unwrap();
         assert_eq!(q.filters.len(), 1);
+    }
+
+    #[test]
+    fn a_rare_tooltip_gives_the_band_of_its_price_check() {
+        let stats = sigil_trade::StatIndex::from_json(
+            r##"{"result":[{"entries":[
+                {"id":"explicit.stat_1","text":"# to maximum Life"},
+                {"id":"explicit.stat_2","text":"#% to Fire Resistance"},
+                {"id":"explicit.stat_3","text":"#% to Cold Resistance"},
+                {"id":"explicit.stat_4","text":"#% increased Fire Damage"},
+                {"id":"explicit.stat_5","text":"# to Stun Threshold"},
+                {"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"},
+                {"id":"pseudo.pseudo_total_elemental_resistance","text":"+#% total Elemental Resistance"}]}]}"##,
+        )
+        .unwrap();
+        let tip = |fire: &str| RareTip {
+            base: "SAPPHIRE RING".into(),
+            lines: [("Ring", 0.0), ("Requires: Level 40", 20.0), ("+20% to Cold Resistance", 50.0), ("+32 to maximum Life", 80.0), (fire, 100.0), ("24% lncreased Fire Damage", 120.0), ("+90 to Stun Threshold", 140.0)]
+                .into_iter()
+                .map(|(l, y)| (l.to_owned(), y))
+                .collect(),
+        };
+        let item = tip("+15% to Fire Resistance").item(&stats).unwrap();
+        let texts: Vec<&str> = item.mods.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["+35% total Elemental Resistance", "+32 total maximum Life", "24% increased fire damage", "90 to stun threshold"]);
+        // The same ring price-checked from its copied text.
+        let copied = sigil_item::parse("Item Class: Rings\nRarity: Rare\nGloom Loop\nSapphire Ring\n--------\nItem Level: 75\n--------\n+20% to Cold Resistance (implicit)\n--------\n+32 to maximum Life\n+15% to Fire Resistance\n24% increased Fire Damage\n+90 to Stun Threshold\n").unwrap();
+        let copied = sigil_trade::combined(&copied);
+        let checked = sigil_trade::band_key("L", &copied, &stats, &sigil_trade::identity(&copied, &stats));
+        assert!(checked.is_some());
+        assert_eq!(tip("+15% to Fire Resistance").band("L", &stats), checked);
+        // A number that did not read as one: no estimate at all.
+        assert_eq!(tip("+l5% to Fire Resistance").band("L", &stats), None);
     }
 
     #[test]

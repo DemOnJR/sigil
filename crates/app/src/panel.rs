@@ -538,8 +538,7 @@ impl Panel {
             return None;
         }
         let stats = self.services.stats.get()?;
-        let chosen: Vec<usize> = self.chosen.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
-        sigil_trade::band_key(&self.league, &self.search, stats, &chosen)
+        sigil_trade::band_key(&self.league, &self.search, stats, &sigil_trade::identity(&self.search, stats))
     }
 
     /// Whether the search about to run prices this item itself: the opening mods at Exact or
@@ -569,6 +568,7 @@ impl Panel {
         }
         let (league, s) = (self.league.clone(), self.services.clone());
         let band = self.band_key();
+        tracing::debug!(base = %self.item.base, ?band, "price check band");
         self.trade = Load::Loading;
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let api = s.api.clone();

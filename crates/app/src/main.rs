@@ -253,9 +253,24 @@ fn tray_icon_image() -> tray_icon::Icon {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    // Sigil has no console: SIGIL_LOG_FILE names a file for the log, and a crash of any
+    // thread is always noted in crash.log beside the config (a dead scan thread would
+    // otherwise only show as prices frozen on screen).
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    match std::env::var_os("SIGIL_LOG_FILE").and_then(|p| std::fs::File::create(p).ok()) {
+        Some(file) => tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        tracing::error!(%info, "panic");
+        let dir = config::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = writeln!(f, "{at} {} {info}", env!("CARGO_PKG_VERSION"));
+        }
+    }));
 
     // One Sigil at a time: a second start exits at once; one started by the updater waits for
     // the old process to leave.

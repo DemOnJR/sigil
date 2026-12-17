@@ -87,6 +87,92 @@ impl StatIndex {
     }
 }
 
+impl StatIndex {
+    /// The known mod text of a group closest to text read off the screen, as the index
+    /// keeps it (`# to maximum life`): the same text, or one within a few misread letters.
+    /// Numbers and punctuation are not compared, only the words and where the numbers go.
+    pub fn closest(&self, group: &str, template: &str) -> Option<&str> {
+        let want = loose(template);
+        if want.len() < 6 {
+            return None;
+        }
+        let mut best: Option<(&str, f32)> = None;
+        for (g, text) in self.by_kind_and_text.keys() {
+            if g != group {
+                continue;
+            }
+            let have = loose(text);
+            if have.len().abs_diff(want.len()) > 3 {
+                continue;
+            }
+            let s = similarity(&want, &have);
+            if s >= 0.9 && best.is_none_or(|(_, b)| s > b) {
+                best = Some((text.as_str(), s));
+            }
+        }
+        best.map(|(t, _)| t)
+    }
+}
+
+impl StatIndex {
+    /// Like [`StatIndex::closest`], comparing the words only: for a line whose numbers
+    /// were not read.
+    pub fn closest_words(&self, group: &str, words: &str) -> Option<&str> {
+        let bare = |t: &str| loose(t).replace('#', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let want = bare(words);
+        if want.len() < 8 {
+            return None;
+        }
+        self.by_kind_and_text
+            .keys()
+            .filter(|(g, _)| g == group)
+            .find(|(_, text)| {
+                let have = bare(text);
+                have.len().abs_diff(want.len()) <= 2 && similarity(&want, &have) >= 0.92
+            })
+            .map(|(_, text)| text.as_str())
+    }
+}
+
+/// Lower-case letters, each number one `#`, anything else one space.
+fn loose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_num = false;
+    for c in text.chars() {
+        let num = c.is_ascii_digit() || c == '#' || (prev_num && c == '.');
+        if num {
+            if !prev_num {
+                out.push('#');
+            }
+        } else if c.is_alphabetic() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+        prev_num = num;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn similarity(a: &str, b: &str) -> f32 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 1.0;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    1.0 - row[b.len()] as f32 / longest as f32
+}
+
 /// The trade site writes `# to maximum Life` where the item says `+32 to maximum Life`.
 fn normalize(template: &str) -> String {
     template.replace("+#", "#").to_ascii_lowercase()
@@ -150,9 +236,28 @@ pub struct ModFilter {
 
 /// The mods a search can do without by default: they rarely decide an item's price.
 pub fn minor(m: &sigil_item::Mod) -> bool {
+    minor_kind(m) || m.tier.is_some_and(|t| t >= 6)
+}
+
+/// A mod that is minor whatever it rolled (a tooltip shows no tiers).
+pub fn minor_kind(m: &sigil_item::Mod) -> bool {
     const MINOR: [&str; 6] =
-        ["Stun Threshold", "Ailment Threshold", "Light Radius", "Attribute Requirements", "total to Attributes", "Thorns"];
-    MINOR.iter().any(|t| m.text.contains(t)) || m.tier.is_some_and(|t| t >= 6)
+        ["stun threshold", "ailment threshold", "light radius", "attribute requirements", "total to attributes", "thorns"];
+    let text = m.text.to_ascii_lowercase();
+    MINOR.iter().any(|t| text.contains(t))
+}
+
+/// The mods that tell similar items apart, as indices into a [`combined`] item: its
+/// explicit mods and totals with a known stat, minor kinds left out.
+pub fn identity(item: &Item, stats: &StatIndex) -> Vec<usize> {
+    use sigil_item::ModKind::{Desecrated, Explicit, Fractured, Pseudo};
+    item.mods
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m.kind, Explicit | Fractured | Desecrated | Pseudo) && !minor_kind(m))
+        .filter(|(_, m)| stats.lookup(m.kind, &m.template()).is_some())
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The item as a search sees it: resistances, life and attributes from every source
@@ -564,7 +669,8 @@ pub fn band_key(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) 
         .iter()
         .filter_map(|i| {
             let m = item.mods.get(*i)?;
-            let id = stats.lookup(m.kind, &m.template())?;
+            // The stat itself, whichever way it got on the item (explicit, fractured…).
+            let id = stats.lookup(m.kind, &m.template())?.rsplit('.').next()?;
             let band = m.average().filter(|v| *v > 0.0).map_or(0, |v| (v.ln() / 1.2f64.ln()).floor() as i64);
             Some(format!("{id}:{band}"))
         })
@@ -573,10 +679,11 @@ pub fn band_key(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) 
         return None;
     }
     mods.sort();
-    let kind = match item.class.as_str() {
-        "Rings" | "Amulets" | "Belts" => item.class.as_str(),
-        _ => item.base.as_str(),
-    };
+    let base = item.base.to_ascii_lowercase();
+    let kind = ["ring", "amulet", "belt"]
+        .into_iter()
+        .find(|j| base.split_whitespace().any(|w| w == *j))
+        .map_or_else(|| base.chars().filter(char::is_ascii_alphabetic).collect::<String>(), str::to_owned);
     let text = format!("{league}\n{kind}\n{}\n{}", item.corrupted, mods.join(","));
     Some(Sha256::digest(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect())
 }

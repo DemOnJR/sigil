@@ -1,0 +1,9 @@
+[package]
+name = "sigil-item"
+description = "Parser for Path of Exile 2 item text copied with Ctrl+C"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sigil-proto.workspace = true

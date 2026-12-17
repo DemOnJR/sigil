@@ -1,0 +1,39 @@
+[package]
+name = "sigil"
+description = "Sigil: a fast, clean overlay for Path of Exile 2 built with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sigil"
+path = "src/main.rs"
+
+[dependencies]
+sigil-proto.workspace = true
+sigil-item.workspace = true
+sigil-trade.workspace = true
+sigil-overlay-win.workspace = true
+sigil-vision.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+gpui = "0.3"
+gpui_platform = "0.3"
+raw-window-handle = "0.6"
+global-hotkey = "0.7"
+tray-icon = "0.25"
+toml = "0.9"
+png = "0.18"
+directories = "6"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security"] }
+
+[build-dependencies]
+embed-resource = "3"

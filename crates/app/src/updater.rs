@@ -1,0 +1,453 @@
+//! Self-update and start-with-Windows.
+//!
+//! Every push to main is built by GitHub Actions (`.github/workflows/release.yml`) and published
+//! as a GitHub release `build-<version>` holding `sigil.exe` and `latest.json`
+//! (`{version, sha256, size, published_at, commit, notes}`). Release files are public, so no token
+//! is ever shipped.
+//! The app asks for `latest.json` at startup and every 30 minutes (one conditional request, ETag),
+//! downloads a newer build next to the exe, checks its size and sha256, swaps the files and
+//! restarts itself. Any failure keeps the running exe; the next check tries again.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+
+/// The build this exe was made from: `<git short sha>-<UTC yyyymmddHHMM>`, set by CI.
+pub const BUILD: &str = match option_env!("SIGIL_BUILD") {
+    Some(b) => b,
+    None => "dev",
+};
+
+/// The releases of the public repository; `SIGIL_UPDATE_URL` overrides it (for testing).
+const DEFAULT_BASE: &str = "https://github.com/DemOnJR/sigil/releases";
+const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Idle,
+    Checking,
+    UpToDate,
+    /// A newer build exists but automatic updates are off.
+    Available(String),
+    Downloading,
+    Restarting,
+    Failed(String),
+    /// A local build without `SIGIL_BUILD`: never replaced.
+    DevBuild,
+}
+
+struct State {
+    status: Status,
+    last_check: Option<SystemTime>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { status: Status::Idle, last_check: None });
+static AUTO: AtomicBool = AtomicBool::new(true);
+static MANUAL: AtomicBool = AtomicBool::new(false);
+static WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
+
+pub fn status() -> Status {
+    STATE.lock().unwrap().status.clone()
+}
+
+pub fn last_check() -> Option<SystemTime> {
+    STATE.lock().unwrap().last_check
+}
+
+/// True while a check or download is under way (the settings window polls until it ends).
+pub fn busy() -> bool {
+    matches!(status(), Status::Checking | Status::Downloading | Status::Restarting)
+}
+
+fn set_status(status: Status) {
+    STATE.lock().unwrap().status = status;
+}
+
+pub fn set_auto(on: bool) {
+    AUTO.store(on, Ordering::Relaxed);
+}
+
+/// The "Check for updates" button: check now and, if there is a newer build, install it even
+/// when automatic updates are off.
+pub fn check_now() {
+    if busy() {
+        return;
+    }
+    MANUAL.store(true, Ordering::Relaxed);
+    set_status(Status::Checking);
+    if let Some(wake) = WAKE.get() {
+        wake.notify_one();
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Latest {
+    version: String,
+    sha256: String,
+    size: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    published_at: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    notes: Vec<String>,
+}
+
+/// The time part of a version (`abc1234-202612171530` → 202612171530), to never go backwards.
+fn stamp(version: &str) -> Option<u64> {
+    version.rsplit('-').next()?.parse().ok()
+}
+
+fn newer(remote: &str, local: &str) -> bool {
+    if remote == local {
+        return false;
+    }
+    match (stamp(remote), stamp(local)) {
+        (Some(r), Some(l)) => r > l,
+        _ => true,
+    }
+}
+
+/// Start the update loop on the network runtime. `on_ready` is called with the verified new exe
+/// when it should be swapped in; the caller picks the moment (idle) and calls [`install`].
+pub fn start(rt: &tokio::runtime::Handle, on_ready: impl Fn(PathBuf) + Send + Sync + 'static) {
+    let wake = WAKE.get_or_init(|| Arc::new(Notify::new())).clone();
+    rt.spawn(async move {
+        let client = match reqwest::Client::builder()
+            .user_agent(format!("Sigil/{BUILD}"))
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(%err, "updater: no http client");
+                return;
+            }
+        };
+        let base = std::env::var("SIGIL_UPDATE_URL").unwrap_or_else(|_| DEFAULT_BASE.to_owned());
+        let mut etag: Option<String> = None;
+        let mut latest: Option<Latest> = None;
+        tracing::info!(build = BUILD, %base, "updater: started");
+        let mut wait = FIRST_CHECK_AFTER;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = wake.notified() => {}
+            }
+            wait = CHECK_EVERY;
+            let manual = MANUAL.swap(false, Ordering::Relaxed);
+            if BUILD == "dev" {
+                set_status(Status::DevBuild);
+                continue;
+            }
+            set_status(Status::Checking);
+            let outcome = cycle(&client, &base, &mut etag, &mut latest, manual).await;
+            STATE.lock().unwrap().last_check = Some(SystemTime::now());
+            match outcome {
+                Ok(Some(path)) => {
+                    set_status(Status::Restarting);
+                    on_ready(path);
+                }
+                Ok(None) => {
+                    let pending = latest.as_ref().filter(|l| newer(&l.version, BUILD));
+                    set_status(match pending {
+                        Some(l) => Status::Available(l.version.clone()),
+                        None => Status::UpToDate,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "updater: failed, keeping the running build; will retry");
+                    set_status(Status::Failed(err.to_string()));
+                }
+            }
+        }
+    });
+}
+
+/// One check: fetch latest.json, and if it names a newer build (and updating is allowed) download
+/// and verify it. `Ok(Some(path))` = a verified exe is ready to swap in.
+async fn cycle(
+    client: &reqwest::Client,
+    base: &str,
+    etag: &mut Option<String>,
+    latest: &mut Option<Latest>,
+    manual: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    let url = format!("{base}/latest/download/latest.json");
+    let mut req = client.get(&url);
+    if let (Some(tag), true) = (etag.as_deref(), latest.is_some()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    let resp = req.send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        tracing::info!("updater: latest.json not modified");
+    } else {
+        let resp = resp.error_for_status()?;
+        *etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let body = resp.text().await?;
+        *latest = Some(serde_json::from_str(&body)?);
+    }
+    let Some(remote) = latest.clone() else { return Ok(None) };
+    tracing::info!(current = BUILD, latest = %remote.version, "updater: checked");
+    if !newer(&remote.version, BUILD) {
+        return Ok(None);
+    }
+    if !AUTO.load(Ordering::Relaxed) && !manual {
+        tracing::info!(latest = %remote.version, "updater: newer build available, automatic updates are off");
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        !remote.version.is_empty() && remote.version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+        "unexpected version string"
+    );
+    set_status(Status::Downloading);
+    let target = staged_path()?;
+    download(client, &format!("{base}/download/build-{}/sigil.exe", remote.version), &target, &remote).await.inspect_err(|_| {
+        std::fs::remove_file(&target).ok();
+    })?;
+    Ok(Some(target))
+}
+
+fn staged_path() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(sibling(&exe, ".new"))
+}
+
+/// `sigil.exe` → `sigil.exe.<suffix>` in the same folder (same volume, so renames are atomic).
+fn sibling(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = exe.file_name().unwrap_or_default().to_owned();
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+async fn download(client: &reqwest::Client, url: &str, target: &Path, expect: &Latest) -> anyhow::Result<()> {
+    use std::io::Write;
+    tracing::info!(%url, size = expect.size, "updater: downloading");
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let mut file = std::fs::File::create(target)?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    while let Some(chunk) = resp.chunk().await? {
+        written += chunk.len() as u64;
+        anyhow::ensure!(written <= expect.size, "download is larger than announced");
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+    }
+    file.flush()?;
+    drop(file);
+    anyhow::ensure!(written == expect.size, "size mismatch: got {written}, expected {}", expect.size);
+    let digest = hex(&hasher.finalize());
+    anyhow::ensure!(digest.eq_ignore_ascii_case(&expect.sha256), "sha256 mismatch: got {digest}");
+    let mut magic = [0u8; 2];
+    std::io::Read::read_exact(&mut std::fs::File::open(target)?, &mut magic)?;
+    anyhow::ensure!(&magic == b"MZ", "not a Windows executable");
+    tracing::info!(%digest, "updater: download verified");
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Swap the verified exe in, start it with the same arguments and return; the caller then exits.
+/// On failure the old exe is back in place.
+pub fn install(staged: &Path) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let old = sibling(&exe, ".old");
+    tracing::info!(exe = %exe.display(), "updater: installing");
+    std::fs::remove_file(&old).ok();
+    std::fs::rename(&exe, &old).map_err(|e| anyhow::anyhow!("could not move the running exe aside: {e}"))?;
+    if let Err(err) = std::fs::rename(staged, &exe) {
+        std::fs::rename(&old, &exe).ok();
+        anyhow::bail!("could not move the new exe into place: {err}");
+    }
+    let spawned = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .env("SIGIL_RESTARTED", "1")
+        .spawn();
+    if let Err(err) = spawned {
+        // Put the working build back.
+        std::fs::remove_file(&exe).ok();
+        std::fs::rename(&old, &exe).ok();
+        anyhow::bail!("could not start the new exe: {err}");
+    }
+    tracing::info!("updater: new build started, exiting");
+    Ok(())
+}
+
+/// Called after a failed [`install`] so the settings window shows why.
+pub fn install_failed(err: &anyhow::Error) {
+    tracing::warn!(%err, "updater: install failed, keeping the running build");
+    set_status(Status::Failed(err.to_string()));
+}
+
+/// First thing at startup: the leftovers of an update.
+pub fn clean_leftovers() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    for suffix in [".old", ".new"] {
+        let path = sibling(&exe, suffix);
+        if path.exists() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "updater: removed leftover"),
+                Err(err) => tracing::warn!(path = %path.display(), %err, "updater: could not remove leftover"),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One instance at a time, and Start with Windows (HKCU\...\Run).
+
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Own the "one Sigil" mutex for the life of the process. A freshly updated process waits
+    /// for its predecessor to exit; any other second start gives up.
+    pub fn single_instance(wait: bool) -> bool {
+        let name = wide("Local\\SigilOverlaySingleInstance");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if wait { 20 } else { 0 });
+        loop {
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !handle.is_null() && !exists {
+                // Deliberately never closed: the mutex lives as long as the process.
+                return true;
+            }
+            if !handle.is_null() {
+                unsafe { CloseHandle(handle) };
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE: &str = "Sigil";
+
+    fn open(access: u32) -> Option<HKEY> {
+        let mut key: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, access, &mut key) };
+        (rc == ERROR_SUCCESS).then_some(key)
+    }
+
+    pub fn autostart_get() -> Option<String> {
+        let key = open(KEY_QUERY_VALUE)?;
+        let name = wide(VALUE);
+        let mut kind = 0u32;
+        let mut len = 0u32;
+        let probe = unsafe {
+            RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut len)
+        };
+        let mut out = None;
+        if probe == ERROR_SUCCESS && kind == REG_SZ && len >= 2 {
+            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            let mut bytes = len;
+            let rc = unsafe {
+                RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), &mut kind, buf.as_mut_ptr().cast(), &mut bytes)
+            };
+            if rc == ERROR_SUCCESS {
+                let units = (bytes as usize / 2).min(buf.len());
+                out = Some(String::from_utf16_lossy(&buf[..units]).trim_end_matches('\0').to_owned());
+            }
+        }
+        unsafe { RegCloseKey(key) };
+        out
+    }
+
+    pub fn autostart_set(command: Option<&str>) -> bool {
+        let Some(key) = open(KEY_SET_VALUE) else { return false };
+        let name = wide(VALUE);
+        let rc = match command {
+            Some(cmd) => {
+                let data = wide(cmd);
+                unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) }
+            }
+            None => unsafe { RegDeleteValueW(key, name.as_ptr()) },
+        };
+        unsafe { RegCloseKey(key) };
+        // Deleting a value that is not there is fine.
+        rc == ERROR_SUCCESS || (command.is_none() && rc == 2)
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    pub fn single_instance(_: bool) -> bool {
+        true
+    }
+    pub fn autostart_get() -> Option<String> {
+        None
+    }
+    pub fn autostart_set(_: Option<&str>) -> bool {
+        false
+    }
+}
+
+/// Take the single-instance lock; false = another Sigil is running, so this one should exit.
+/// A process started by the updater waits for the old one to go.
+pub fn single_instance() -> bool {
+    win::single_instance(std::env::var_os("SIGIL_RESTARTED").is_some())
+}
+
+fn run_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\"", exe.display()))
+}
+
+/// Add or remove the Run entry.
+pub fn set_autostart(on: bool) {
+    let ok = if on { run_command().is_some_and(|cmd| win::autostart_set(Some(&cmd))) } else { win::autostart_set(None) };
+    tracing::info!(on, ok, "start with Windows");
+}
+
+/// At startup, when Start with Windows is on: make the entry point at this exe (it moved, or it
+/// was never written). When it is off nothing is touched.
+pub fn sync_autostart(wanted: bool) {
+    if !wanted {
+        return;
+    }
+    let Some(cmd) = run_command() else { return };
+    if win::autostart_get().as_deref() != Some(cmd.as_str()) {
+        let ok = win::autostart_set(Some(&cmd));
+        tracing::info!(%cmd, ok, "start with Windows: entry written");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_never_goes_backwards() {
+        assert!(newer("abc1234-202612171530", "def5678-202612171500"));
+        assert!(!newer("abc1234-202612171400", "def5678-202612171500"));
+        assert!(!newer("abc1234-202612171530", "abc1234-202612171530"));
+        assert!(newer("abc1234", "dev"));
+    }
+
+    #[test]
+    fn sibling_keeps_the_folder() {
+        let p = sibling(Path::new("C:\\a\\sigil.exe"), ".old");
+        assert_eq!(p, PathBuf::from("C:\\a\\sigil.exe.old"));
+    }
+}

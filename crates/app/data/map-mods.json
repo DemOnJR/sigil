@@ -1,0 +1,735 @@
+{
+ "source": "Mod lines and trade ids from poe2pricer by saxe78 (MIT, https://github.com/saxe78/poe2pricer: data/tablets/mods.json, data/waystones/mods.json), which takes them from the game files and the trade site. Game text is material of Grinding Gear Games.",
+ "tablets": [
+  "Abyss Tablet",
+  "Breach Tablet",
+  "Delirium Tablet",
+  "Expedition Tablet",
+  "Irradiated Tablet",
+  "Overseer Tablet",
+  "Ritual Tablet",
+  "Temple Tablet"
+ ],
+ "lines": [
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "#% increased Experience gain in Map",
+   "trade": "explicit.stat_57434274"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "#% increased Gold found in Map",
+   "trade": "explicit.stat_1133965702"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "#% increased Pack Size in Map",
+   "trade": "explicit.stat_2017682521"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "#% increased Rarity of Items found in Map",
+   "trade": "explicit.stat_2306002879"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains # additional Azmeri Spirit",
+   "trade": "explicit.stat_358129101"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains # additional Rare Chests",
+   "trade": "explicit.stat_231864447"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains an additional Essence",
+   "trade": "explicit.stat_395808938"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains an additional Summoning Circle",
+   "trade": "explicit.stat_2839545956"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased Magic Monsters",
+   "trade": "explicit.stat_3873704640"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased Monster Rarity",
+   "trade": "explicit.stat_4142653832"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased number of Rare Monsters",
+   "trade": "explicit.stat_3793155082"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map is inhabited by # additional Rogue Exile",
+   "trade": "explicit.stat_3550168289"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Monsters have #% increased Effectiveness",
+   "trade": "explicit.stat_2065500219"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "#% increased Quantity of Waystones found in Map",
+   "trade": "explicit.stat_2777224821"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains an additional Shrine",
+   "trade": "explicit.stat_1468737867"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map contains an additional Strongbox",
+   "trade": "explicit.stat_3240183538"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has # additional random Modifier",
+   "trade": "explicit.stat_588512487"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain a Summoning Circle",
+   "trade": "explicit.stat_267210597"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain Azmeri Spirits",
+   "trade": "explicit.stat_3815617979"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain Essences",
+   "trade": "explicit.stat_1825943485"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain Rogue Exiles",
+   "trade": "explicit.stat_1352729973"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain Shrines",
+   "trade": "explicit.stat_689816330"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Map has #% increased chance to contain Strongboxes",
+   "trade": "explicit.stat_4279535856"
+  },
+  {
+   "kind": "tablet",
+   "tablet": null,
+   "text": "Unique Monsters have # additional Rare Modifier",
+   "trade": "explicit.stat_3371085671"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "# additional Rare Monsters are spawned from Abysses in Map",
+   "trade": "explicit.stat_243380454"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "#% increased chance for Abyssal monsters in Map to have Abyssal Modifiers",
+   "trade": "explicit.stat_2789248444"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "#% increased chance for Desecrated Currency from Abysses in Map",
+   "trade": "explicit.stat_1710200734"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Abyss Pits in Map are twice as likely to have Rewards",
+   "trade": "explicit.stat_4256531808"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Abyssal Monsters have #% increased Effectiveness for each closed Pit, up to 100%",
+   "trade": "explicit.stat_664606484"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Abysses in Map have #% increased chance to lead to an Abyssal Depths",
+   "trade": "explicit.stat_2722831300"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Abysses in Map spawn #% increased Monsters",
+   "trade": "explicit.stat_944630113"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Map contains an additional Abyss",
+   "trade": "explicit.stat_1070816711"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Abyss Tablet",
+   "text": "Map has #% chance to contain four additional Abysses",
+   "trade": "explicit.stat_2890355696"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "#% increased Effectiveness of Rare Breach Monsters in Map",
+   "trade": "explicit.stat_2895378479"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "#% increased Quantity of Hiveblood found in Map",
+   "trade": "explicit.stat_2778285247"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "#% increased Quantity of Wombgifts found in Map",
+   "trade": "explicit.stat_472809816"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "Breaches in Map have #% increased Pack Size",
+   "trade": "explicit.stat_1210760818"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "Unstable Breaches in Map have #% increased chance to contain Vruun, Marshal of Xesht",
+   "trade": "explicit.stat_2433436306"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "Unstable Breaches in Map spawn # additional Rare Monsters when Stabilised",
+   "trade": "explicit.stat_3762913035"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Breach Tablet",
+   "text": "Wombgifts have #% chance to drop one Level higher in Map",
+   "trade": "explicit.stat_2889272422"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "#% increased Stack size of Simulacrum Splinters found in Map",
+   "trade": "explicit.stat_3836551197"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Encounters in Map are #% more likely to spawn Unique Bosses",
+   "trade": "explicit.stat_3962960008"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Fog in Map applies #% increased Deliriousness to Players",
+   "trade": "explicit.stat_1769611692"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Fog in Map dissipates #% slower",
+   "trade": "explicit.stat_3350944114"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Fog in Map lasts # additional seconds before dissipating",
+   "trade": "explicit.stat_3226351972"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Fog in Map spawns #% increased Fracturing Mirrors",
+   "trade": "explicit.stat_551040294"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Fog in Map spawns #% increased Mirror Shards",
+   "trade": "explicit.stat_900933517"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Delirium Monsters in Map have #% increased Pack Size",
+   "trade": "explicit.stat_3465791711"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Delirium Tablet",
+   "text": "Slaying Rare Monsters in Map pauses the Delirium Mirror Timer for # seconds",
+   "trade": "explicit.stat_2323782229"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "#% increased Expedition Explosive Area of Effect in Map",
+   "trade": "explicit.stat_3039133122"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "#% increased Expedition Monster Rarity in Map",
+   "trade": "explicit.stat_2905096233"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "#% increased Quantity of Expedition Logbooks dropped by Runic Monsters in Map",
+   "trade": "explicit.stat_1083387327"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions contain # Additional Bosses encased in ice in Map",
+   "trade": "explicit.stat_1183698646"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions contain # Additional Verisium Sentries in Map",
+   "trade": "explicit.stat_1109460697"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions contain # buried Strongboxes in Map",
+   "trade": "explicit.stat_181823691"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions contain # Vaal Relics in Map",
+   "trade": "explicit.stat_2852112245"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions have +#% Surpassing chance to contain an additional Verisium Remnant",
+   "trade": "explicit.stat_3653794255"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Expeditions have +#% Surpassing chance to Duplicate Runic Monsters in Map",
+   "trade": "explicit.stat_779964546"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Map contains #% increased number of Runic Monster Markers",
+   "trade": "explicit.stat_1640965354"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Monsters from Verisium Remnants drop #% increased Verisium",
+   "trade": "explicit.stat_3520418269"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "The first # unearthed Runic Monsters will be Rare Monsters in Map",
+   "trade": "explicit.stat_3963944561"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Expedition Tablet",
+   "text": "Verisium Remnants have +#% chance to add an additional Runic Modifier in Map",
+   "trade": "explicit.stat_3871299443"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "#% increased Quantity of Items dropped by Map Bosses",
+   "trade": "explicit.stat_3119172063"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "#% increased Quantity of Waystones dropped by Map Bosses",
+   "trade": "explicit.stat_1457896329"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "#% increased Rarity of Items dropped by Map Bosses",
+   "trade": "explicit.stat_4255069232"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "Map Bosses grant #% increased Experience",
+   "trade": "explicit.stat_3860150265"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "Map contains # additional Azmeri Spirits",
+   "trade": "explicit.stat_775597083"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "Map contains # additional Essences",
+   "trade": "explicit.stat_2162684861"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "Map contains # additional Shrines",
+   "trade": "explicit.stat_3042527515"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Overseer Tablet",
+   "text": "Map contains # additional Strongboxes",
+   "trade": "explicit.stat_3040603554"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Deferring Favours at Ritual Altars in Map costs #% reduced Tribute",
+   "trade": "explicit.stat_1345835998"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Favours Deferred at Ritual Altars in Map reappear #% sooner",
+   "trade": "explicit.stat_28208665"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Favours Rerolled at Ritual Altars in Map have #% chance to cost no Tribute",
+   "trade": "explicit.stat_937291386"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Monsters Sacrificed at Ritual Altars in Map grant #% increased Tribute",
+   "trade": "explicit.stat_159726667"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Rerolling Favours at Ritual Altars in Map costs #% reduced Tribute",
+   "trade": "explicit.stat_2282052746"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Revived Monsters from Ritual Altars in Map have #% increased chance to be Magic",
+   "trade": "explicit.stat_1031644647"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Revived Monsters from Ritual Altars in Map have #% increased chance to be Rare",
+   "trade": "explicit.stat_3979184174"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Ritual Altars in Map allow rerolling Favours # additional times",
+   "trade": "explicit.stat_120737942"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Ritual Tablet",
+   "text": "Ritual Favours in Map have #% increased chance to be Omens",
+   "trade": "explicit.stat_4219853180"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "# extra pack of Monsters around Vaal Beacons in Map",
+   "trade": "explicit.stat_3294218801"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% chance for an extra packs of Monsters around Vaal Beacons in Map",
+   "trade": "explicit.stat_1359775981"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% chance to add a Vaal Beacon Unique Monster to the Map",
+   "trade": "explicit.stat_3937291366"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% chance to gain an additional Crystal from Vaal Beacons in Map",
+   "trade": "explicit.stat_1940774881"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% increased chance Vaal Beacon Chests are Rare in Map",
+   "trade": "explicit.stat_2514439422"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% increased chance Vaal Beacons summon additional Monsters in Map",
+   "trade": "explicit.stat_632698321"
+  },
+  {
+   "kind": "tablet",
+   "tablet": "Temple Tablet",
+   "text": "#% increased Pack Size for Monsters around Vaal Beacons in Map",
+   "trade": "explicit.stat_890040946"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "#% increased Monster Damage",
+   "trade": "explicit.stat_1890519597"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "#% more Monster Life",
+   "trade": "explicit.stat_95249895"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monster Damage Penetrates #% Elemental Resistances",
+   "trade": "explicit.stat_1898978455"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters Break Armour equal to #% of Physical Damage dealt",
+   "trade": "explicit.stat_1879340377"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters deal #% of Damage as Extra Chaos",
+   "trade": "explicit.stat_2200661314"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters deal #% of Damage as Extra Cold",
+   "trade": "explicit.stat_211727"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters deal #% of Damage as Extra Fire",
+   "trade": "explicit.stat_92381065"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters deal #% of Damage as Extra Lightning",
+   "trade": "explicit.stat_512071314"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% chance to inflict Bleeding on Hit",
+   "trade": "explicit.stat_2506820610"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% chance to Poison on Hit",
+   "trade": "explicit.stat_95221307"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Accuracy Rating",
+   "trade": "explicit.stat_1588049749"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Attack, Cast and Movement Speed",
+   "trade": "explicit.stat_3909654181"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Critical Hit Chance",
+   "trade": "explicit.stat_2753083623"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have +#% Critical Damage Bonus",
+   "trade": "explicit.stat_57326096"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Stun Buildup",
+   "trade": "explicit.stat_115425161"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "#% less effect of Curses on Monsters",
+   "trade": "explicit.stat_3796523155"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "+#% Monster Elemental Resistances",
+   "trade": "explicit.stat_1054098949"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "-#% maximum Player Resistances",
+   "trade": "explicit.stat_3376488707"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Area has patches of Chilled Ground",
+   "trade": "explicit.stat_349586058"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Area has patches of Ignited Ground",
+   "trade": "explicit.stat_133340941"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Area has patches of Shocked Ground",
+   "trade": "explicit.stat_3477720557"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monster have #% increased Elemental Ailment Application",
+   "trade": "explicit.stat_3877264671"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters are Armoured",
+   "trade": "explicit.stat_2539290279"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters are Evasive",
+   "trade": "explicit.stat_2570249991"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters gain #% of maximum Life as Extra maximum Energy Shield",
+   "trade": "explicit.stat_2887760183"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Stun Threshold",
+   "trade": "explicit.stat_4101943684"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters have #% increased Ailment Threshold",
+   "trade": "explicit.stat_1994551050"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Monsters take #% reduced Extra Damage from Critical Hits",
+   "trade": "explicit.stat_337935900"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players are periodically Cursed with Elemental Weakness",
+   "trade": "explicit.stat_554690751"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players are periodically Cursed with Enfeeble",
+   "trade": "explicit.stat_2029171424"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players are periodically Cursed with Temporal Chains",
+   "trade": "explicit.stat_1629357380"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players gain #% reduced Flask Charges",
+   "trade": "explicit.stat_2549889921"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players have #% less Cooldown Recovery Rate",
+   "trade": "explicit.stat_941368244"
+  },
+  {
+   "kind": "waystone",
+   "tablet": null,
+   "text": "Players have #% less Recovery Rate of Life and Energy Shield",
+   "trade": "explicit.stat_4181072906"
+  }
+ ]
+}

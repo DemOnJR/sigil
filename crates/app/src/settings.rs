@@ -1,0 +1,859 @@
+//! Settings window: a sidebar of sections (General, Trade, Overlay, Shortcuts, About) and a
+//! pane of rows (label and hint on the left, control on the right). Every change is saved to
+//! config.toml at once; shortcuts are re-registered at once (click one, press the keys).
+
+use gpui::{
+    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, PathBuilder, Pixels,
+    Render, SharedString, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px,
+    rgb, size,
+};
+
+use crate::Services;
+use crate::config::{Config, PopupMode, PriceUnit};
+use crate::hotkeys::{self, Action, Hotkeys};
+
+/// The live configuration, shared by everything on the UI thread.
+pub struct Settings(pub Config);
+
+impl Global for Settings {}
+
+const BG: u32 = 0x0b0b0f;
+const SURFACE: u32 = 0x131318;
+const BORDER: u32 = 0x27272a;
+const TEXT: u32 = 0xfafafa;
+const MUTED: u32 = 0xa1a1aa;
+const ACCENT: u32 = 0xf2c14e;
+const DANGER: u32 = 0xe5484d;
+
+pub struct SettingsView {
+    focus: FocusHandle,
+    recording: Option<Action>,
+    notice: Option<(SharedString, bool)>,
+    services: Services,
+    league_open: bool,
+    status_open: bool,
+    section: Section,
+}
+
+/// The sidebar's sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    General,
+    Trade,
+    Overlay,
+    Shortcuts,
+    About,
+}
+
+impl Section {
+    const ALL: [Section; 5] = [Section::General, Section::Trade, Section::Overlay, Section::Shortcuts, Section::About];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Trade => "Trade",
+            Section::Overlay => "Overlay",
+            Section::Shortcuts => "Shortcuts",
+            Section::About => "About",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Section::General => "League and how prices are written.",
+            Section::Trade => "The live trade search behind the price popup.",
+            Section::Overlay => "Prices drawn on top of the game.",
+            Section::Shortcuts => "Click a shortcut, then press the new keys.",
+            Section::About => "Sigil is free and open source (MIT).",
+        }
+    }
+}
+
+/// Open the settings window, or bring the open one to the front.
+pub fn open(
+    cx: &mut App,
+    existing: Option<WindowHandle<SettingsView>>,
+    services: Services,
+) -> Option<gpui::Task<anyhow::Result<WindowHandle<SettingsView>>>> {
+    if let Some(handle) = existing {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return None;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(720.), px(520.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(640.), px(440.))),
+        is_resizable: true,
+        is_minimizable: true,
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        window.set_window_title("Sigil settings");
+        // Never leave the shortcuts released if the window closes mid-recording.
+        window.on_window_should_close(cx, |_, cx| {
+            reapply(cx);
+            true
+        });
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            SettingsView {
+                focus,
+                recording: None,
+                notice: None,
+                services,
+                league_open: false,
+                status_open: false,
+                section: Section::General,
+            }
+        })
+    });
+    Some(opened)
+}
+
+/// Register the shortcuts from the current settings; returns the problems found.
+pub fn reapply(cx: &mut App) -> Vec<String> {
+    let config = cx.global::<Settings>().0.clone();
+    sigil_overlay_win::set_alt_click_enabled(config.price_check_alt_click);
+    cx.update_global::<Hotkeys, _>(|hotkeys, _| hotkeys.apply(&config))
+}
+
+impl SettingsView {
+    fn start_recording(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Release every shortcut so the keys reach this window instead of triggering actions.
+        cx.update_global::<Hotkeys, _>(|hotkeys, _| hotkeys.suspend());
+        self.recording = Some(action);
+        self.notice = Some(("Press the new key combination · Esc cancels · Backspace clears".into(), false));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.recording else { return };
+        let ks = &event.keystroke;
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift && !ks.modifiers.platform;
+        let new_spec = match ks.key.as_str() {
+            "escape" if plain => None,
+            "backspace" | "delete" if plain => Some(String::new()),
+            "control" | "alt" | "shift" | "platform" | "super" | "win" | "function" => return,
+            _ => match hotkeys::spec_from_keystroke(ks) {
+                Some(spec) => Some(spec),
+                None => {
+                    self.notice = Some((format!("“{}” can't be used as a global shortcut, try another key", ks.key).into(), true));
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.recording = None;
+        if let Some(spec) = new_spec {
+            cx.update_global::<Settings, _>(|s, _| {
+                *action.spec_mut(&mut s.0) = spec.clone();
+                s.0.save();
+            });
+            let hint = if !spec.is_empty() && !spec.contains('+') && !spec.starts_with('F') {
+                " · Note: a single key without Ctrl/Alt/Shift is taken from the game while Sigil runs."
+            } else {
+                ""
+            };
+            self.notice = Some((format!("{} → {}{hint}", action.label(), hotkeys::display(&spec)).into(), false));
+        } else {
+            self.notice = None;
+        }
+        let problems = reapply(cx);
+        if !problems.is_empty() {
+            self.notice = Some((problems.join("\n").into(), true));
+        }
+        cx.notify();
+    }
+
+    fn choose_league(&mut self, choice: String, cx: &mut Context<Self>) {
+        cx.update_global::<Settings, _>(|s, _| {
+            s.0.league = choice.clone();
+            s.0.save();
+        });
+        self.services.set_league(&choice);
+        self.league_open = false;
+        self.notice = Some((format!("League → {}", self.services.league()).into(), false));
+        cx.notify();
+    }
+}
+
+impl SettingsView {
+    fn update(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Config)) {
+        cx.update_global::<Settings, _>(|s, _| {
+            f(&mut s.0);
+            s.0.save();
+        });
+        cx.notify();
+    }
+
+    // ----- building blocks -------------------------------------------------------------
+
+    /// One setting: label and a one-line hint on the left, the control on the right.
+    fn row(label: &str, hint: impl Into<SharedString>, control: impl IntoElement) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .min_h(px(56.))
+            .py_2()
+            .px_4()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .child(div().text_sm().text_color(rgb(TEXT)).child(label.to_owned()))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(hint.into())),
+            )
+            .child(div().flex_shrink_0().child(control))
+    }
+
+    /// A card holding rows, like a shadcn card.
+    fn card(rows: Vec<AnyElement>) -> gpui::Div {
+        div().flex().flex_col().rounded_lg().border_1().border_color(rgb(BORDER)).bg(rgb(SURFACE)).overflow_hidden().children(rows)
+    }
+
+    fn toggle(id: &'static str, on: bool, cx: &mut Context<Self>, flip: fn(&mut Config)) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(36.))
+            .h(px(20.))
+            .rounded_full()
+            .p(px(2.))
+            .flex()
+            .cursor_pointer()
+            .when(on, |d| d.justify_end())
+            .bg(rgb(if on { ACCENT } else { BORDER }))
+            .child(div().size(px(16.)).rounded_full().bg(rgb(if on { BG } else { MUTED })))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update(cx, flip);
+                match id {
+                    "alt-click" => {
+                        reapply(cx);
+                    }
+                    "auto-update" => crate::updater::set_auto(cx.global::<Settings>().0.auto_update),
+                    "start-windows" => crate::updater::set_autostart(cx.global::<Settings>().0.start_with_windows),
+                    _ => {}
+                }
+            }))
+    }
+
+    /// Segmented control: one chip per option, the chosen one in gold.
+    fn segmented<T: Copy + PartialEq + 'static>(
+        &self,
+        options: &[(T, &'static str)],
+        current: T,
+        cx: &mut Context<Self>,
+        set: fn(&mut Config, T),
+    ) -> impl IntoElement {
+        div().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(rgb(BG)).border_1().border_color(rgb(BORDER)).children(
+            options.iter().map(|&(value, label)| {
+                let on = value == current;
+                div()
+                    .id(label)
+                    .px_2p5()
+                    .py(px(3.))
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(rgb(if on { BG } else { MUTED }))
+                    .when(on, |d| d.bg(rgb(ACCENT)))
+                    .when(!on, |d| d.hover(|s| s.text_color(rgb(TEXT))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |c| set(c, value))))
+                    .child(label)
+            }),
+        )
+    }
+
+    /// A dropdown button; its options open as a list under the row.
+    fn dropdown_button(id: &'static str, label: String, open: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .min_w(px(220.))
+            .px_3()
+            .py(px(6.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if open { ACCENT } else { BORDER }))
+            .bg(rgb(BG))
+            .text_sm()
+            .text_color(rgb(TEXT))
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(MUTED)))
+            .child(label)
+            .child(chevron(open))
+    }
+
+    fn dropdown_list(items: Vec<AnyElement>) -> gpui::Div {
+        div()
+            .mx_4()
+            .my_2()
+            .flex()
+            .flex_col()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(BG))
+            .children(items)
+    }
+
+    fn option(id: impl Into<gpui::ElementId>, text: String, selected: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .px_3()
+            .py(px(5.))
+            .text_sm()
+            .text_color(rgb(if selected { ACCENT } else { TEXT }))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(SURFACE)))
+            .child(text)
+    }
+
+    // ----- sections --------------------------------------------------------------------
+
+    fn general(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = cx.global::<Settings>().0.clone();
+        let leagues = self.services.leagues.read().unwrap().clone();
+        let current = crate::current_league(&leagues);
+        let label = if config.league.is_empty() {
+            format!("Current · {}", current.clone().unwrap_or_else(|| "loading…".into()))
+        } else {
+            config.league.clone()
+        };
+        let open = self.league_open;
+        let league = Self::dropdown_button("league", label, open).on_click(cx.listener(|this, _, _, cx| {
+            this.league_open = !this.league_open;
+            cx.notify();
+        }));
+        let mut rows = vec![Self::row("League", "Prices and trade searches use this league.", league).into_any_element()];
+        if open {
+            let mut options: Vec<(String, String)> =
+                vec![(String::new(), format!("Current league (automatic){}", current.map(|c| format!(" · {c}")).unwrap_or_default()))];
+            options.extend(leagues.into_iter().map(|l| (l.clone(), l)));
+            let items = options
+                .into_iter()
+                .enumerate()
+                .map(|(i, (value, text))| {
+                    let selected = value == config.league;
+                    Self::option(("league-option", i), text, selected)
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_league(value.clone(), cx)))
+                        .into_any_element()
+                })
+                .collect();
+            rows.push(Self::dropdown_list(items).into_any_element());
+        }
+        let units: Vec<(PriceUnit, &'static str)> = PriceUnit::ALL.iter().map(|u| (*u, u.label())).collect();
+        let hint = match config.price_unit {
+            PriceUnit::Auto => "Exalted below 1 divine, divine above: 75E, 2.7D",
+            PriceUnit::Divine => "Everything in divine: .12D, 2.7D",
+            PriceUnit::Exalted => "Everything in exalted: 75E, 580E",
+            PriceUnit::Chaos => "Everything in chaos: 12C, 900C",
+        };
+        rows.push(
+            Self::row("Prices on items in", hint, self.segmented(&units, config.price_unit, cx, |c, u| c.price_unit = u))
+                .into_any_element(),
+        );
+        rows.push(
+            Self::row(
+                "Start with Windows",
+                "Starts Sigil in the tray when you sign in.",
+                Self::toggle("start-windows", config.start_with_windows, cx, |c| c.start_with_windows = !c.start_with_windows),
+            )
+            .into_any_element(),
+        );
+        rows.push(
+            Self::row(
+                "Update automatically",
+                "Installs new builds and restarts Sigil, never while a price popup is open.",
+                Self::toggle("auto-update", config.auto_update, cx, |c| c.auto_update = !c.auto_update),
+            )
+            .into_any_element(),
+        );
+        rows.push(self.update_row(cx).into_any_element());
+        rows
+    }
+
+    /// "Check for updates": the button, and under it what happened last.
+    fn update_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::updater::{self, Status};
+        let busy = updater::busy();
+        let status = updater::status();
+        let (text, bad) = match &status {
+            Status::Idle => ("Checks at startup and every 30 minutes.".to_owned(), false),
+            Status::Checking => ("Checking…".to_owned(), false),
+            Status::UpToDate => ("Up to date".to_owned(), false),
+            Status::Available(v) => (format!("A newer build is available ({})", pretty_build(v)), false),
+            Status::Downloading => ("Downloading…".to_owned(), false),
+            Status::Restarting => ("Restarting…".to_owned(), false),
+            Status::Failed(err) => (format!("Update failed: {err}"), true),
+            Status::DevBuild => ("This is a local development build; it is never replaced.".to_owned(), false),
+        };
+        let checked = updater::last_check().map(|t| format!(" · last checked {}", ago(t))).unwrap_or_default();
+        let button = div()
+            .id("check-updates")
+            .px_3()
+            .py(px(6.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(BG))
+            .text_sm()
+            .text_color(rgb(if busy { MUTED } else { TEXT }))
+            .when(!busy, |d| d.cursor_pointer().hover(|s| s.border_color(rgb(MUTED))))
+            .child(if busy { "Working…" } else { "Check for updates" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this;
+                if updater::busy() {
+                    return;
+                }
+                updater::check_now();
+                // Redraw while the check runs.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                        let more = this.update(cx, |_, cx| {
+                            cx.notify();
+                            updater::busy()
+                        });
+                        if !more.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                cx.notify();
+            }));
+        let hint: SharedString = format!("{text}{checked}").into();
+        let mut row = Self::row("Check for updates", hint, button);
+        if bad {
+            row = row.text_color(rgb(DANGER));
+        }
+        row
+    }
+
+    fn trade(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = cx.global::<Settings>().0.clone();
+        let open = self.status_open;
+        let status = Self::dropdown_button("status", config.trade_status.label().to_owned(), open).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.status_open = !this.status_open;
+                cx.notify();
+            },
+        ));
+        let mut rows = vec![
+            Self::row("Live trade search", "Searches the official trade site from your PC. Applies after a restart.", {
+                Self::toggle("trade-search", config.trade_search, cx, |c| c.trade_search = !c.trade_search)
+            })
+            .into_any_element(),
+            Self::row("Listings to show", "The default; the popup can change it per search.", status).into_any_element(),
+        ];
+        if open {
+            let items = sigil_trade::TradeStatus::ALL
+                .iter()
+                .map(|&s| {
+                    Self::option(s.id(), s.label().to_owned(), s == config.trade_status)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.status_open = false;
+                            this.update(cx, |c| c.trade_status = s);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            rows.push(Self::dropdown_list(items).into_any_element());
+        }
+        rows.push(
+            Self::row(
+                "Share price checks with other Sigil users",
+                "Only prices and counts are shared, never your account",
+                Self::toggle("share-checks", config.share_checks, cx, |c| c.share_checks = !c.share_checks),
+            )
+            .into_any_element(),
+        );
+        let modes: Vec<(PopupMode, &'static str)> = PopupMode::ALL.iter().map(|m| (*m, m.label())).collect();
+        rows.push(
+            Self::row(
+                "Mod values",
+                "How each mod's Min is prefilled: 90% or 50% of the roll, or just present.",
+                self.segmented(&modes, config.popup_mode, cx, |c, m| c.popup_mode = m),
+            )
+            .into_any_element(),
+        );
+        rows
+    }
+
+    fn overlay(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = cx.global::<Settings>().0.clone();
+        vec![
+            Self::row(
+                "Prices on items",
+                "Labels on items in your inventory, stash and the Ritual window. Applies after a restart.",
+                Self::toggle("screen-prices", config.screen_prices, cx, |c| c.screen_prices = !c.screen_prices),
+            )
+            .into_any_element(),
+            Self::row(
+                "Tablet and waystone prices",
+                "Prices a tablet or waystone from its tooltip: one trade search per item.",
+                Self::toggle("tooltip-prices", config.tooltip_prices, cx, |c| c.tooltip_prices = !c.tooltip_prices),
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn shortcuts(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = cx.global::<Settings>().0.clone();
+        let mut rows: Vec<AnyElement> = Action::ALL
+            .iter()
+            .map(|&action| {
+                let spec = action.spec(&config).to_owned();
+                let recording = self.recording == Some(action);
+                let chip = if recording {
+                    key_chip_row(vec!["Press keys…".to_owned()], true)
+                } else if spec.is_empty() {
+                    key_chip_row(vec!["Not set".to_owned()], false).opacity(0.6)
+                } else {
+                    key_chip_row(hotkeys::display(&spec).split(" + ").map(str::to_owned).collect(), false)
+                };
+                let control = div()
+                    .id(action.label())
+                    .cursor_pointer()
+                    .rounded_md()
+                    .p_1()
+                    .hover(|s| s.bg(rgb(BG)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.start_recording(action, window, cx)))
+                    .child(chip);
+                Self::row(action.label(), action_hint(action), control).into_any_element()
+            })
+            .collect();
+        rows.push(
+            Self::row(
+                "Also price check with Alt + left click",
+                "The click itself is kept from the game, so the item isn't picked up.",
+                Self::toggle("alt-click", config.price_check_alt_click, cx, |c| c.price_check_alt_click = !c.price_check_alt_click),
+            )
+            .into_any_element(),
+        );
+        rows
+    }
+
+    fn about(&mut self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let link = |id: &'static str, text: &'static str, url: &'static str| {
+            div()
+                .id(id)
+                .text_sm()
+                .text_color(rgb(ACCENT))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(text)
+                .on_click(move |_, _, cx: &mut App| cx.open_url(url))
+        };
+        let config_path = crate::config::dir().join("config.toml");
+        vec![
+            Self::row("Version", format!("Sigil {} · build {}", env!("CARGO_PKG_VERSION"), pretty_build(crate::updater::BUILD)), div())
+                .into_any_element(),
+            Self::row(
+                "Links",
+                "Website and source code.",
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(link("site", "poe2.pbcv.dev", "https://poe2.pbcv.dev"))
+                    .child(link("source", "GitHub", "https://github.com/DemOnJR/sigil")),
+            )
+            .into_any_element(),
+            Self::row(
+                "Credits",
+                "Prices from GGG's Currency Exchange and poe.ninja; feature ideas from poe2pricer and PoE Overlay II.",
+                div().flex().gap_4().child(link("ninja", "poe.ninja", "https://poe.ninja/poe2")),
+            )
+            .into_any_element(),
+            Self::row("Settings file", config_path.display().to_string(), div()).into_any_element(),
+            div()
+                .px_4()
+                .py_3()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(
+                    "Sigil isn't affiliated with or endorsed by Grinding Gear Games. Path of Exile is a trademark of \
+                     Grinding Gear Games. Sigil never reads or changes game memory and sends one action per key press.",
+                )
+                .into_any_element(),
+        ]
+    }
+
+    fn nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let on = self.section == section;
+        div()
+            .id(section.label())
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .px_3()
+            .py(px(7.))
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .text_color(rgb(if on { TEXT } else { MUTED }))
+            .when(on, |d| d.bg(rgb(SURFACE)))
+            .hover(|s| s.text_color(rgb(TEXT)))
+            .child(section_icon(section, on))
+            .child(section.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.section = section;
+                this.league_open = false;
+                this.status_open = false;
+                cx.notify();
+            }))
+    }
+}
+
+/// `abc1234-202612171530` → `abc1234 · 2026-12-17 15:30 UTC`; a local build is just "local".
+fn pretty_build(build: &str) -> String {
+    match build.split_once('-') {
+        Some((sha, t)) if t.len() == 12 && t.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{sha} · {}-{}-{} {}:{} UTC", &t[0..4], &t[4..6], &t[6..8], &t[8..10], &t[10..12])
+        }
+        _ if build == "dev" => "local".to_owned(),
+        _ => build.to_owned(),
+    }
+}
+
+fn ago(t: std::time::SystemTime) -> String {
+    let secs = t.elapsed().unwrap_or_default().as_secs();
+    match secs {
+        0..=59 => "just now".to_owned(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        _ => format!("{} h ago", secs / 3600),
+    }
+}
+
+fn action_hint(action: Action) -> &'static str {
+    match action {
+        Action::PriceCheck => "Hover an item in the game and press it.",
+        Action::PriceCheckAdvanced => "Same, with the advanced copy (mod tiers and ranges).",
+        Action::Hideout => "Types /hideout in chat: one key press, one command.",
+        Action::Snapshot => "Saves the game picture to the diagnostics folder.",
+    }
+}
+
+/// Keys as small keycaps: `Alt` `E`.
+fn key_chip_row(keys: Vec<String>, active: bool) -> gpui::Div {
+    div().flex().items_center().gap_1().children(keys.into_iter().map(move |k| {
+        div()
+            .min_w(px(24.))
+            .px_2()
+            .py(px(2.))
+            .flex()
+            .justify_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_b_2()
+            .border_color(rgb(if active { ACCENT } else { BORDER }))
+            .bg(rgb(BG))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if active { ACCENT } else { TEXT }))
+            .child(k)
+    }))
+}
+
+fn chevron(open: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let (a, m) = if open { (0.65, 0.35) } else { (0.35, 0.65) };
+            let mut v = PathBuilder::stroke(px(1.4));
+            v.move_to(at(0.15, a));
+            v.line_to(at(0.5, m));
+            v.line_to(at(0.85, a));
+            if let Ok(path) = v.build() {
+                window.paint_path(path, rgb(MUTED));
+            }
+        },
+    )
+    .size(px(10.))
+}
+
+/// Small line icons for the sidebar, painted (no icon font).
+fn section_icon(section: Section, on: bool) -> impl IntoElement {
+    let color = rgb(if on { ACCENT } else { MUTED });
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let mut p = PathBuilder::stroke(px(1.3));
+            let mut line = |pts: &[(f32, f32)]| {
+                p.move_to(at(pts[0].0, pts[0].1));
+                for &(x, y) in &pts[1..] {
+                    p.line_to(at(x, y));
+                }
+            };
+            match section {
+                // Sliders.
+                Section::General => {
+                    for (y, k) in [(0.22, 0.32), (0.5, 0.68), (0.78, 0.45)] {
+                        line(&[(0.08, y), (0.92, y)]);
+                        line(&[(k, y - 0.12), (k, y + 0.12)]);
+                    }
+                }
+                // Two opposite arrows.
+                Section::Trade => {
+                    line(&[(0.1, 0.32), (0.9, 0.32), (0.7, 0.14)]);
+                    line(&[(0.9, 0.68), (0.1, 0.68), (0.3, 0.86)]);
+                }
+                // A frame with a price tag in the corner.
+                Section::Overlay => {
+                    line(&[(0.08, 0.12), (0.92, 0.12), (0.92, 0.88), (0.08, 0.88), (0.08, 0.12)]);
+                    line(&[(0.5, 0.88), (0.5, 0.58), (0.92, 0.58)]);
+                }
+                // A keycap.
+                Section::Shortcuts => {
+                    line(&[(0.1, 0.2), (0.9, 0.2), (0.9, 0.8), (0.1, 0.8), (0.1, 0.2)]);
+                    line(&[(0.32, 0.62), (0.68, 0.62)]);
+                }
+                // The Sigil diamond.
+                Section::About => {
+                    line(&[(0.5, 0.06), (0.94, 0.5), (0.5, 0.94), (0.06, 0.5), (0.5, 0.06)]);
+                    line(&[(0.5, 0.36), (0.64, 0.5), (0.5, 0.64), (0.36, 0.5), (0.5, 0.36)]);
+                }
+            }
+            if let Ok(path) = p.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(14.))
+}
+
+/// The Sigil mark (see icon.rs), drawn as vectors for the title row.
+fn sigil_mark(side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let s = b.size.width;
+            let c = point(b.origin.x + s * 0.5, b.origin.y + s * 0.5);
+            window.paint_quad(fill(b, rgb(0x121218)).corner_radii(s * 0.17));
+            let diamond = |r: f32| -> Vec<gpui::Point<Pixels>> {
+                let r = s * 0.5 * r;
+                vec![point(c.x, c.y - r), point(c.x + r, c.y), point(c.x, c.y + r), point(c.x - r, c.y)]
+            };
+            let fill_poly = |pts: Vec<gpui::Point<Pixels>>, color: gpui::Rgba, window: &mut Window| {
+                let mut p = PathBuilder::fill();
+                p.move_to(pts[0]);
+                for q in &pts[1..] {
+                    p.line_to(*q);
+                }
+                p.close();
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            fill_poly(diamond(0.80), rgb(ACCENT), window);
+            fill_poly(diamond(0.58), rgb(0x121218), window);
+            fill_poly(diamond(0.22), rgb(ACCENT), window);
+            for (y0, y1) in [(-0.58, -0.30), (0.30, 0.58)] {
+                let top = c.y + s * 0.5 * y0;
+                let h = s * 0.5 * (y1 - y0);
+                window.paint_quad(fill(Bounds::new(point(c.x - s * 0.025, top), size(s * 0.05, h)), rgb(ACCENT)));
+            }
+        },
+    )
+    .size(px(side))
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = self.section;
+        let rows = match section {
+            Section::General => self.general(cx),
+            Section::Trade => self.trade(cx),
+            Section::Overlay => self.overlay(cx),
+            Section::Shortcuts => self.shortcuts(cx),
+            Section::About => self.about(cx),
+        };
+        let sidebar = div()
+            .w(px(184.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_3()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .children({
+                let mut items = Vec::new();
+                for s in Section::ALL {
+                    items.push(self.nav_item(s, cx));
+                }
+                items
+            });
+        let pane = div()
+            .id("pane")
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(section.label()))
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(section.blurb())),
+            )
+            .child(Self::card(rows))
+            .children(self.notice.clone().map(|(text, bad)| {
+                div().text_xs().text_color(rgb(if bad { DANGER } else { MUTED })).child(text)
+            }));
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .font_family("Segoe UI")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(sigil_mark(22.))
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("Sigil"))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("v{} · {}", env!("CARGO_PKG_VERSION"), pretty_build(crate::updater::BUILD).split(" · ").next().unwrap_or(""))),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Settings")),
+            )
+            .child(div().flex_1().min_h(px(0.)).flex().child(sidebar).child(pane))
+    }
+}

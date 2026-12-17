@@ -1,0 +1,494 @@
+//! The only game-facing code in Sigil. It is deliberately tiny so it is easy to audit.
+//!
+//! What it does:
+//! * finds the Path of Exile 2 window by its class/title and reads its position on screen;
+//! * styles Sigil's own windows (always on top, not in Alt-Tab, optionally click-through);
+//! * watches for the player's Alt+left click over the game (a passive mouse hook);
+//! * on a player key press or Alt+click, sends exactly one Ctrl+C (the game copies the hovered item's text)
+//!   or one chat command — one key press, one action.
+//!
+//! What it never does: read or write game memory, inject code, hook DirectX, read network
+//! traffic, or send input on its own.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// A captured image of the game's client area, 4 bytes per pixel (blue, green, red, unused).
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// A native window handle (`HWND` on Windows), as an integer so callers need no FFI types.
+pub type RawHwnd = isize;
+
+#[cfg(windows)]
+mod imp {
+    use super::{Frame, RawHwnd, Rect};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
+        VK_MENU, VK_RETURN,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW,
+        HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
+    };
+
+    const GAME_CLASS: &str = "POEWindowClass";
+    const GAME_TITLE: &str = "Path of Exile 2";
+    const VK_C: VIRTUAL_KEY = 0x43;
+    const VK_V: VIRTUAL_KEY = 0x56;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: buffer and length match; hwnd may be stale, in which case 0 is returned.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    pub fn game_window() -> Option<RawHwnd> {
+        let class = wide(GAME_CLASS);
+        let name = wide(GAME_TITLE);
+        // SAFETY: both strings are NUL-terminated UTF-16 and outlive the calls.
+        let by_class = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if !by_class.is_null() && title(by_class).starts_with(GAME_TITLE) {
+            return Some(by_class as RawHwnd);
+        }
+        let by_title = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
+        (!by_title.is_null()).then_some(by_title as RawHwnd)
+    }
+
+    pub fn is_game_foreground() -> bool {
+        // SAFETY: no arguments.
+        let fg = unsafe { GetForegroundWindow() };
+        !fg.is_null() && game_window() == Some(fg as RawHwnd)
+    }
+
+    /// Display scale of the game window (1.0 = 96 DPI), to convert its physical pixels
+    /// into the logical pixels GPUI uses.
+    pub fn game_scale() -> f32 {
+        let Some(hwnd) = game_window() else { return 1.0 };
+        // SAFETY: a stale hwnd returns 0, handled below.
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) };
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+    }
+
+    pub fn foreground_window() -> RawHwnd {
+        // SAFETY: no arguments.
+        unsafe { GetForegroundWindow() as RawHwnd }
+    }
+
+    /// Mouse position on screen, in physical pixels.
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: valid out-pointer.
+        (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+    }
+
+    /// Hide one of Sigil's own windows without closing it (`raise_overlay` shows it again).
+    /// Bring a window to the front with keyboard focus: one of Sigil's own (right after the
+    /// player clicked it, so they can type in it) or the game (to hand the keyboard back).
+    pub fn focus_window(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        // SAFETY: plain activation request; Windows refuses it unless the player's last input
+        // went to this process, which is the case right after a click on our window.
+        unsafe { SetForegroundWindow(hwnd as HWND) };
+    }
+
+    pub fn hide_window(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        // SAFETY: visibility change on a window we own.
+        unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+    }
+
+    /// Move one of Sigil's own windows (physical pixels), keeping its size and z-order.
+    pub fn move_window(hwnd: RawHwnd, x: i32, y: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+        // SAFETY: position change on a window we own.
+        unsafe { SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    /// Move one of Sigil's windows with the mouse until the left button is released (GPUI has
+    /// no window dragging on Windows). Runs on its own short-lived thread, ~120 moves a second.
+    pub fn drag_window(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        std::thread::spawn(move || {
+            let (mut start, mut rect) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+            // SAFETY: valid out-pointers; a closed window makes the calls fail.
+            if unsafe { GetCursorPos(&mut start) == 0 || GetWindowRect(hwnd as HWND, &mut rect) == 0 } {
+                return;
+            }
+            let mut last = start;
+            // SAFETY: plain state query.
+            while unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000 != 0 {
+                let mut p = POINT { x: 0, y: 0 };
+                // SAFETY: valid out-pointer.
+                if unsafe { GetCursorPos(&mut p) } != 0 && (p.x != last.x || p.y != last.y) {
+                    last = p;
+                    move_window(hwnd, rect.left + p.x - start.x, rect.top + p.y - start.y);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        });
+    }
+
+    /// Follow the mouse while the left button is held (after a press on a resize edge):
+    /// `on_move(dx, dy)` gets the distance from the press in physical pixels, `on_end` runs
+    /// on release. Runs on its own short-lived thread.
+    pub fn track_drag(on_move: impl Fn(i32, i32) + Send + 'static, on_end: impl FnOnce() + Send + 'static) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        std::thread::spawn(move || {
+            let mut start = POINT { x: 0, y: 0 };
+            // SAFETY: valid out-pointer.
+            if unsafe { GetCursorPos(&mut start) } == 0 {
+                on_end();
+                return;
+            }
+            let mut last = start;
+            // SAFETY: plain state query.
+            while unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000 != 0 {
+                let mut p = POINT { x: 0, y: 0 };
+                // SAFETY: valid out-pointer.
+                if unsafe { GetCursorPos(&mut p) } != 0 && (p.x != last.x || p.y != last.y) {
+                    last = p;
+                    on_move(p.x - start.x, p.y - start.y);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            on_end();
+        });
+    }
+
+    pub fn game_rect() -> Option<Rect> {
+        let hwnd = game_window()? as HWND;
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: valid out-pointers; a stale hwnd makes the calls fail and return 0.
+        unsafe {
+            if GetClientRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+        }
+        Some(Rect { x: origin.x, y: origin.y, width: rect.right - rect.left, height: rect.bottom - rect.top })
+    }
+
+    /// Always on top, hidden from Alt-Tab, never steals focus from the game.
+    /// With `click_through`, mouse input passes to the window underneath (the game).
+    pub fn style_overlay(hwnd: RawHwnd, click_through: bool) {
+        let hwnd = hwnd as HWND;
+        // SAFETY: plain style manipulation on a window we own.
+        unsafe {
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            if click_through {
+                ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            } else {
+                ex &= !WS_EX_TRANSPARENT;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+            if ex & WS_EX_LAYERED != 0 {
+                // A layered window must declare its opacity or it is not drawn at all.
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Keep a window out of screen captures (Windows 10 2004+), so the overlay's own labels
+    /// never end up in the pictures it recognises items from.
+    pub fn exclude_from_capture(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+        // SAFETY: display affinity of a window we own.
+        unsafe {
+            SetWindowDisplayAffinity(hwnd as HWND, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+
+    /// Show the window again above the game without taking focus.
+    pub fn raise_overlay(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        let hwnd = hwnd as HWND;
+        // SAFETY: z-order change on a window we own.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
+            },
+        }
+    }
+
+    fn send(inputs: &[INPUT]) {
+        // SAFETY: slice pointer/length and struct size are consistent.
+        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    }
+
+    fn chord(modifiers: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) -> Vec<INPUT> {
+        let mut v: Vec<INPUT> = modifiers.iter().map(|m| key(*m, false)).collect();
+        v.push(key(vk, false));
+        v.push(key(vk, true));
+        v.extend(modifiers.iter().rev().map(|m| key(*m, true)));
+        v
+    }
+
+    /// Ask the game to copy the hovered item (Ctrl+C, or Ctrl+Alt+C for the advanced text)
+    /// and return the text. The player's previous clipboard is restored afterwards.
+    pub fn copy_hovered_item(advanced: bool) -> Option<String> {
+        if !is_game_foreground() {
+            return None;
+        }
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        let previous = clipboard.get_text().ok();
+        clipboard.clear().ok();
+        let modifiers: &[VIRTUAL_KEY] = if advanced { &[VK_CONTROL, VK_MENU] } else { &[VK_CONTROL] };
+        send(&chord(modifiers, VK_C));
+
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut text = None;
+        while Instant::now() < deadline {
+            if let Ok(t) = clipboard.get_text() {
+                if t.starts_with("Item Class:") || t.contains("\nRarity:") {
+                    text = Some(t);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(prev) = previous {
+            clipboard.set_text(prev).ok();
+        }
+        text
+    }
+
+    static ALT_CLICK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+    static SWALLOWED_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ALT_CLICK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// Turn the Alt+click price check on or off without removing the hook.
+    pub fn set_alt_click_enabled(on: bool) {
+        ALT_CLICK_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn mouse_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, WM_LBUTTONDOWN, WM_LBUTTONUP};
+        use std::sync::atomic::Ordering;
+        if code == HC_ACTION as i32 {
+            let msg = wparam as u32;
+            // SAFETY: plain key-state query.
+            let alt_down = unsafe { GetAsyncKeyState(VK_MENU as i32) } as u16 & 0x8000 != 0;
+            if msg == WM_LBUTTONDOWN && alt_down && ALT_CLICK_ON.load(Ordering::Relaxed) && is_game_foreground() {
+                SWALLOWED_DOWN.store(true, Ordering::Relaxed);
+                if let Some(cb) = ALT_CLICK.get() {
+                    cb();
+                }
+                return 1; // the game doesn't get this click, so the item is not picked up
+            }
+            if msg == WM_LBUTTONUP && SWALLOWED_DOWN.swap(false, Ordering::Relaxed) {
+                return 1; // matching release of the click we kept from the game
+            }
+        }
+        // SAFETY: forwarding the event unchanged, as the hook contract requires.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// Call `on_click` whenever the player Alt+left-clicks while the game is in front.
+    /// Only observes the mouse (a passive low-level hook); the click itself is kept from the
+    /// game so the hovered item is not picked up. Runs its own thread; call once.
+    pub fn watch_alt_click(on_click: impl Fn() + Send + Sync + 'static) {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, SetWindowsHookExW, WH_MOUSE_LL};
+        if ALT_CLICK.set(Box::new(on_click)).is_err() {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("sigil-mouse".into())
+            .spawn(|| unsafe {
+                // SAFETY: the hook procedure is a valid `extern "system"` fn for this process;
+                // the thread runs a message loop as low-level hooks require.
+                let module = GetModuleHandleW(std::ptr::null());
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
+                if hook.is_null() {
+                    return;
+                }
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            })
+            .ok();
+    }
+
+    static FOREGROUND: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+    unsafe extern "system" fn foreground_event(
+        _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if let Some(cb) = FOREGROUND.get() {
+            cb();
+        }
+    }
+
+    /// Call `on_change` whenever another window comes to the front (alt-tab, the game being
+    /// minimised or restored, ...). Passive: Windows reports the change through an
+    /// out-of-context WinEvent hook, so nothing is loaded into any other process and no
+    /// polling is needed. Runs its own thread; call once.
+    pub fn watch_foreground(on_change: impl Fn() + Send + Sync + 'static) {
+        use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG,
+            WINEVENT_OUTOFCONTEXT,
+        };
+        if FOREGROUND.set(Box::new(on_change)).is_err() {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("sigil-foreground".into())
+            .spawn(|| unsafe {
+                // SAFETY: the callback is a valid `extern "system"` fn; out-of-context hooks are
+                // delivered through this thread's message loop.
+                let hook = |event| {
+                    SetWinEventHook(event, event, std::ptr::null_mut(), Some(foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT)
+                };
+                if hook(EVENT_SYSTEM_FOREGROUND).is_null() {
+                    return;
+                }
+                // Minimising the game doesn't always move the foreground at once.
+                hook(EVENT_SYSTEM_MINIMIZESTART);
+                hook(EVENT_SYSTEM_MINIMIZEEND);
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            })
+            .ok();
+    }
+
+    /// Copy the game's client area from the screen (what the player sees), as BGRA pixels.
+    /// Passive: the same pixels a screenshot would contain; nothing is read from the game.
+    pub fn capture_game() -> Option<Frame> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+        };
+        let r = game_rect()?;
+        if r.width <= 0 || r.height <= 0 {
+            return None;
+        }
+        // SAFETY: standard GDI capture; every handle created here is released below.
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, r.width, r.height);
+            let old = SelectObject(mem, bmp);
+            let ok = BitBlt(mem, 0, 0, r.width, r.height, screen, r.x, r.y, SRCCOPY) != 0;
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: r.width,
+                biHeight: -r.height, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut pixels = vec![0u8; (r.width * r.height * 4) as usize];
+            let rows = if ok {
+                GetDIBits(mem, bmp, 0, r.height as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS)
+            } else {
+                0
+            };
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            (rows == r.height).then(|| Frame { width: r.width as u32, height: r.height as u32, bgra: pixels })
+        }
+    }
+
+    /// Type one chat command (e.g. `/hideout`) and send it: Enter, paste, Enter.
+    /// Bound to a single hotkey, this is one key press → one server action.
+    pub fn chat_command(command: &str) -> bool {
+        if !is_game_foreground() {
+            return false;
+        }
+        let Ok(mut clipboard) = arboard::Clipboard::new() else { return false };
+        let previous = clipboard.get_text().ok();
+        if clipboard.set_text(command.to_owned()).is_err() {
+            return false;
+        }
+        let mut inputs = chord(&[], VK_RETURN);
+        inputs.extend(chord(&[VK_CONTROL], VK_V));
+        inputs.extend(chord(&[], VK_RETURN));
+        send(&inputs);
+        std::thread::sleep(Duration::from_millis(60));
+        if let Some(prev) = previous {
+            clipboard.set_text(prev).ok();
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    //! Non-Windows stubs so the workspace builds (and the server/tests run) everywhere.
+    use super::{RawHwnd, Rect};
+    pub fn game_window() -> Option<RawHwnd> { None }
+    pub fn is_game_foreground() -> bool { false }
+    /// Display scale of the game window (1.0 = 96 DPI), to convert its physical pixels
+    /// into the logical pixels GPUI uses.
+    pub fn game_scale() -> f32 {
+        let Some(hwnd) = game_window() else { return 1.0 };
+        // SAFETY: a stale hwnd returns 0, handled below.
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) };
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+    }
+
+    pub fn foreground_window() -> RawHwnd { 0 }
+    pub fn game_scale() -> f32 { 1.0 }
+    pub fn game_rect() -> Option<Rect> { None }
+    pub fn cursor_pos() -> Option<(i32, i32)> { None }
+    pub fn move_window(_: RawHwnd, _: i32, _: i32) {}
+    pub fn drag_window(_: RawHwnd) {}
+    pub fn track_drag(_: impl Fn(i32, i32) + Send + 'static, on_end: impl FnOnce() + Send + 'static) { on_end() }
+    pub fn hide_window(_: RawHwnd) {}
+    pub fn focus_window(_: RawHwnd) {}
+    pub fn style_overlay(_: RawHwnd, _: bool) {}
+    pub fn raise_overlay(_: RawHwnd) {}
+    pub fn exclude_from_capture(_: RawHwnd) {}
+    pub fn copy_hovered_item(_: bool) -> Option<String> { None }
+    pub fn watch_alt_click(_: impl Fn() + Send + Sync + 'static) {}
+    pub fn watch_foreground(_: impl Fn() + Send + Sync + 'static) {}
+    pub fn set_alt_click_enabled(_: bool) {}
+    pub fn capture_game() -> Option<super::Frame> { None }
+    pub fn chat_command(_: &str) -> bool { false }
+}
+
+pub use imp::*;
+
+pub mod ocr;

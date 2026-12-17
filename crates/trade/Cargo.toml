@@ -1,0 +1,17 @@
+[package]
+name = "sigil-trade"
+description = "User-initiated, rate-limited trade search client (runs from the user's own IP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sigil-item.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+percent-encoding = "2"
+sha2 = "0.11"

@@ -1,0 +1,703 @@
+//! Trade search client for items that cannot be priced by name (rares, magic items, ...).
+//!
+//! Design rules (see the website's "Playing by the rules" section):
+//! * Every search is started by the player pressing a hotkey. Nothing polls in the background.
+//! * Requests go from the player's own IP, never through the Sigil server, so each player
+//!   gets their own rate-limit budget and GGG sees ordinary, individual usage.
+//! * Every request goes through [`ratelimit::Limiter`], which waits *before* a limit would
+//!   be exceeded and obeys `Retry-After`.
+//! * No login, no `POESESSID` cookie.
+//!
+//! These endpoints belong to the official trade website. They are not part of GGG's
+//! documented developer API, so this crate is isolated and can be disabled in settings.
+
+pub mod ratelimit;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use ratelimit::{Budget, Limiter};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sigil_item::{Item, ModKind, Rarity};
+use tokio::sync::Mutex;
+
+pub const TRADE_ORIGIN: &str = "https://www.pathofexile.com";
+/// The trade site returns at most 10 listings per fetch request.
+const FETCH_CHUNK: usize = 10;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TradeError {
+    #[error("network error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("trade site error {code}: {message}")]
+    Api { code: i64, message: String },
+    #[error("rate limited, retry in {0:?}")]
+    RateLimited(Duration),
+}
+
+/// Maps mod templates (`+# to maximum Life`) to trade stat ids (`explicit.stat_3299347043`).
+#[derive(Debug, Default, Clone)]
+pub struct StatIndex {
+    by_kind_and_text: HashMap<(String, String), String>,
+}
+
+impl StatIndex {
+    /// Build from the body of `GET /api/trade2/data/stats`.
+    pub fn from_json(body: &str) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Root { result: Vec<Group> }
+        #[derive(Deserialize)]
+        struct Group { entries: Vec<Entry> }
+        #[derive(Deserialize)]
+        struct Entry { id: String, text: String }
+
+        let root: Root = serde_json::from_str(body)?;
+        let mut by_kind_and_text = HashMap::new();
+        for entry in root.result.into_iter().flat_map(|g| g.entries) {
+            let Some((group, _)) = entry.id.split_once('.') else { continue };
+            by_kind_and_text
+                .entry((group.to_owned(), normalize(&entry.text)))
+                .or_insert(entry.id);
+        }
+        Ok(Self { by_kind_and_text })
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_kind_and_text.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_kind_and_text.is_empty()
+    }
+
+    pub fn lookup(&self, kind: ModKind, template: &str) -> Option<&str> {
+        let group = match kind {
+            ModKind::Explicit => "explicit",
+            ModKind::Implicit => "implicit",
+            ModKind::Rune => "rune",
+            ModKind::Enchant => "enchant",
+            ModKind::Crafted => "crafted",
+            ModKind::Fractured => "fractured",
+            ModKind::Desecrated => "desecrated",
+        };
+        self.by_kind_and_text.get(&(group.to_owned(), normalize(template))).map(String::as_str)
+    }
+}
+
+/// The trade site writes `# to maximum Life` where the item says `+32 to maximum Life`.
+fn normalize(template: &str) -> String {
+    template.replace("+#", "#").to_ascii_lowercase()
+}
+
+/// Which listings a search returns: the trade site's "status" option. The ids are the
+/// trade API's own (`/api/trade2/data/filters`, `status_filters`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TradeStatus {
+    /// Instant Buyout and In Person.
+    Available,
+    /// Instant Buyout only (the default).
+    #[default]
+    Securable,
+    /// In Person, seller online in the league.
+    OnlineLeague,
+    /// In Person, seller online.
+    Online,
+    Any,
+}
+
+impl TradeStatus {
+    pub const ALL: [TradeStatus; 5] =
+        [TradeStatus::Available, TradeStatus::Securable, TradeStatus::OnlineLeague, TradeStatus::Online, TradeStatus::Any];
+
+    /// The value of `query.status.option`.
+    pub fn id(self) -> &'static str {
+        match self {
+            TradeStatus::Available => "available",
+            TradeStatus::Securable => "securable",
+            TradeStatus::OnlineLeague => "onlineleague",
+            TradeStatus::Online => "online",
+            TradeStatus::Any => "any",
+        }
+    }
+
+    /// The trade site's own wording.
+    pub fn label(self) -> &'static str {
+        match self {
+            TradeStatus::Available => "Instant Buyout and In Person",
+            TradeStatus::Securable => "Instant Buyout",
+            TradeStatus::OnlineLeague => "In Person (Online in League)",
+            TradeStatus::Online => "In Person (Online)",
+            TradeStatus::Any => "Any",
+        }
+    }
+}
+
+/// The default tolerance (−10%): a filter's min is the rolled value lowered by this much.
+pub const BROAD: f64 = 0.1;
+
+/// One mod used as a search filter: an index into `item.mods` and optional bounds
+/// (`None` = no minimum / no maximum: the mod only has to be present).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModFilter {
+    pub index: usize,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// Suggested minimum for a mod: its rolled value lowered by `tolerance` (0.1 = −10%),
+/// rounded down. `None` for mods without numbers.
+pub fn suggested_min(m: &sigil_item::Mod, tolerance: f64) -> Option<f64> {
+    m.average().map(|avg| (avg * (1.0 - tolerance)).floor())
+}
+
+/// Build the trade search body for an item. Each filter whose stat is known becomes a stat
+/// filter with its `min`/`max` (whichever is set); unknown mods are skipped (and reported by
+/// the UI). Uniques are searched by name, plus any chosen mods (to find better rolls).
+pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status: TradeStatus) -> Value {
+    let mut query = json!({ "status": { "option": status.id() } });
+    match (item.rarity, &item.name) {
+        (Some(Rarity::Unique), Some(name)) => {
+            query["name"] = json!(name);
+            query["type"] = json!(item.base);
+        }
+        // A magic item's name around an unknown base ("Sturdy … of the Whale") is no base
+        // type: search its category instead, or the search finds nothing.
+        (Some(Rarity::Magic), _) if !item.magic_base_known => {}
+        _ => query["type"] = json!(item.base),
+    }
+    let filters: Vec<Value> = chosen
+        .iter()
+        .filter_map(|f| {
+            let m = item.mods.get(f.index)?;
+            let id = stats.lookup(m.kind, &m.template())?;
+            let mut filter = json!({ "id": id });
+            let mut value = serde_json::Map::new();
+            if let Some(min) = f.min {
+                value.insert("min".into(), json!(min));
+            }
+            if let Some(max) = f.max {
+                value.insert("max".into(), json!(max));
+            }
+            if !value.is_empty() {
+                filter["value"] = Value::Object(value);
+            }
+            Some(filter)
+        })
+        .collect();
+    if !filters.is_empty() {
+        query["stats"] = json!([{ "type": "and", "filters": filters }]);
+    }
+    query["filters"] = json!({
+        "misc_filters": { "filters": { "corrupted": { "option": item.corrupted.to_string() } } }
+    });
+    if query.get("type").is_none() && let Some(category) = item.trade_category() {
+        query["filters"]["type_filters"] = json!({ "filters": { "category": { "option": category } } });
+    }
+    json!({ "query": query, "sort": { "price": "asc" } })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchResult {
+    pub id: String,
+    pub total: u64,
+    pub result: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    pub amount: f64,
+    pub currency: String,
+    /// Account name of the seller.
+    pub seller: String,
+    /// When the listing was indexed, as the trade site gives it (`2026-12-16T10:20:30Z`).
+    pub indexed: String,
+    /// The ready-to-send trade whisper (`@Character Hi, I would like to buy your ...`),
+    /// filled in the same way the trade website fills it.
+    pub whisper: Option<String>,
+}
+
+impl Listing {
+    /// Unix time of [`Listing::indexed`], for sorting by age.
+    pub fn indexed_at(&self) -> Option<u64> {
+        parse_rfc3339(&self.indexed)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PriceCheck {
+    pub total: u64,
+    pub listings: Vec<Listing>,
+    /// Opens the same search on the official trade website.
+    pub url: String,
+    /// Search id and every result hash it returned (up to 100), for fetching more on request.
+    pub query_id: String,
+    pub hashes: Vec<String>,
+    /// The search body, to open variants of it (e.g. one seller's listings) on the website.
+    pub query: Value,
+    pub league: String,
+}
+
+impl PriceCheck {
+    /// Hashes of the next page of listings not fetched yet (empty when all are in).
+    pub fn next_page(&self) -> &[String] {
+        let from = self.listings.len().min(self.hashes.len());
+        &self.hashes[from..(from + FETCH_CHUNK).min(self.hashes.len())]
+    }
+
+    /// The same search restricted to one seller, as a trade-website link (the website runs
+    /// it, not Sigil). There the player can use "Travel to Hideout" with their own login.
+    pub fn seller_url(&self, account: &str) -> String {
+        let mut query = self.query.clone();
+        query["query"]["filters"]["trade_filters"] = json!({ "filters": { "account": { "input": account } } });
+        format!("{TRADE_ORIGIN}/trade2/search/poe2/{}?q={}", encode(&self.league), encode(&query.to_string()))
+    }
+}
+
+pub struct TradeClient {
+    http: reqwest::Client,
+    search_limit: Mutex<Limiter>,
+    fetch_limit: Mutex<Limiter>,
+    data_limit: Mutex<Limiter>,
+}
+
+impl TradeClient {
+    /// `user_agent` must identify the tool and a contact, as GGG asks of every tool,
+    /// e.g. `Sigil/0.1.0 (contact: maintainers@example.org)`.
+    pub fn new(user_agent: &str) -> Result<Self, TradeError> {
+        let http = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        Ok(Self {
+            http,
+            search_limit: Mutex::new(Limiter::new()),
+            fetch_limit: Mutex::new(Limiter::new()),
+            data_limit: Mutex::new(Limiter::new()),
+        })
+    }
+
+    pub async fn search_budget(&self) -> Option<Budget> {
+        self.search_limit.lock().await.budget(Instant::now())
+    }
+
+    /// `GET /api/trade2/data/stats`, raw body (cache it on disk; refresh daily).
+    pub async fn stats_json(&self) -> Result<String, TradeError> {
+        let resp = self.send(&self.data_limit, self.http.get(format!("{TRADE_ORIGIN}/api/trade2/data/stats"))).await?;
+        Ok(resp.text().await?)
+    }
+
+    pub async fn search(&self, league: &str, body: &Value) -> Result<SearchResult, TradeError> {
+        let url = format!("{TRADE_ORIGIN}/api/trade2/search/poe2/{}", encode(league));
+        let resp = self.send(&self.search_limit, self.http.post(url).json(body)).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn fetch(&self, query_id: &str, hashes: &[String]) -> Result<Vec<Listing>, TradeError> {
+        #[derive(Deserialize)]
+        struct Root { result: Vec<Option<Entry>> }
+        #[derive(Deserialize)]
+        struct Entry { listing: RawListing, item: Option<RawItem> }
+        #[derive(Deserialize)]
+        struct RawListing { indexed: String, price: Option<RawPrice>, account: Account, whisper: Option<String> }
+        #[derive(Deserialize)]
+        struct RawItem {
+            #[serde(default)]
+            name: String,
+            #[serde(rename = "typeLine", default)]
+            type_line: String,
+        }
+        #[derive(Deserialize)]
+        struct RawPrice { amount: f64, currency: String }
+        #[derive(Deserialize)]
+        struct Account { name: String }
+
+        let mut out = Vec::new();
+        for chunk in hashes.chunks(FETCH_CHUNK) {
+            let url = format!("{TRADE_ORIGIN}/api/trade2/fetch/{}?query={}", chunk.join(","), encode(query_id));
+            let root: Root = self.send(&self.fetch_limit, self.http.get(url)).await?.json().await?;
+            out.extend(root.result.into_iter().flatten().filter_map(|e| {
+                let price = e.listing.price?;
+                let item_name = e.item.map(|i| format!("{} {}", i.name, i.type_line).trim().to_owned()).unwrap_or_default();
+                let whisper = e.listing.whisper.map(|w| fill_whisper(&w, &item_name, price.amount, &price.currency));
+                Some(Listing {
+                    amount: price.amount,
+                    currency: price.currency,
+                    seller: e.listing.account.name,
+                    indexed: e.listing.indexed,
+                    whisper,
+                })
+            }));
+        }
+        Ok(out)
+    }
+
+    /// One user action → one search + one fetch of the cheapest 10 listings.
+    pub async fn price_check(
+        &self,
+        league: &str,
+        item: &Item,
+        stats: &StatIndex,
+        chosen: &[ModFilter],
+        status: TradeStatus,
+    ) -> Result<PriceCheck, TradeError> {
+        let query = build_query(item, stats, chosen, status);
+        let search = self.search(league, &query).await?;
+        let first: Vec<String> = search.result.iter().take(FETCH_CHUNK).cloned().collect();
+        let listings = if first.is_empty() { Vec::new() } else { self.fetch(&search.id, &first).await? };
+        Ok(PriceCheck {
+            total: search.total,
+            listings,
+            url: trade_url(league, &search.id),
+            query_id: search.id,
+            hashes: search.result,
+            query,
+            league: league.to_owned(),
+        })
+    }
+
+    /// One click → one fetch of the next 10 listings of an earlier search (no new search).
+    pub async fn fetch_more(&self, check: &PriceCheck) -> Result<Vec<Listing>, TradeError> {
+        let next = check.next_page();
+        if next.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fetch(&check.query_id, next).await
+    }
+
+    async fn send(&self, limiter: &Mutex<Limiter>, req: reqwest::RequestBuilder) -> Result<reqwest::Response, TradeError> {
+        // Hold the limiter for the whole request so concurrent calls queue in order.
+        let mut limiter = limiter.lock().await;
+        let wait = limiter.delay(Instant::now());
+        if wait > Duration::from_secs(5) {
+            return Err(TradeError::RateLimited(wait));
+        }
+        tokio::time::sleep(wait).await;
+        limiter.record(Instant::now());
+        let resp = req.send().await?;
+        let now = Instant::now();
+        let headers = resp.headers().clone();
+        limiter.update(now, |name| headers.get(name).and_then(|v| v.to_str().ok()));
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry = headers
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .map_or(Duration::from_secs(60), Duration::from_secs);
+            limiter.block_for(now, retry);
+            return Err(TradeError::RateLimited(retry));
+        }
+        if !resp.status().is_success() {
+            #[derive(Deserialize)]
+            struct ErrRoot { error: ErrBody }
+            #[derive(Deserialize)]
+            struct ErrBody { code: i64, message: String }
+            let status = resp.status();
+            return Err(match resp.json::<ErrRoot>().await {
+                Ok(e) => TradeError::Api { code: e.error.code, message: e.error.message },
+                Err(_) => TradeError::Api { code: i64::from(status.as_u16()), message: status.to_string() },
+            });
+        }
+        Ok(resp)
+    }
+}
+
+/// Display name of a trade-site currency id (`divine` → `Divine Orb`), so its value can be
+/// looked up on the Sigil price API. `None` for ids Sigil doesn't know.
+pub fn currency_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "exalted" => "Exalted Orb",
+        "divine" => "Divine Orb",
+        "chaos" => "Chaos Orb",
+        "regal" => "Regal Orb",
+        "annul" => "Orb of Annulment",
+        "alch" => "Orb of Alchemy",
+        "vaal" => "Vaal Orb",
+        "aug" => "Orb of Augmentation",
+        "transmute" => "Orb of Transmutation",
+        "chance" => "Orb of Chance",
+        "mirror" => "Mirror of Kalandra",
+        "gcp" => "Gemcutter's Prism",
+        "bauble" => "Glassblower's Bauble",
+        "artificers" => "Artificer's Orb",
+        "wisdom" => "Scroll of Wisdom",
+        _ => return None,
+    })
+}
+
+/// A price estimate from the cheapest listings, all in the same unit (exalted).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Estimate {
+    pub value: f64,
+    pub low: f64,
+    pub high: f64,
+    pub reliability: Reliability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reliability {
+    Low,
+    Medium,
+    High,
+}
+
+impl Reliability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Reliability::Low => "low reliability",
+            Reliability::Medium => "medium reliability",
+            Reliability::High => "high reliability",
+        }
+    }
+}
+
+/// Estimated value from listing prices (any order): the second-cheapest when there are at
+/// least 4 listings (the cheapest is often a price-fixer or mistake), else the cheapest.
+/// Range = cheapest to the median of what was fetched. Reliability grows with the number of
+/// listings on the market (`total`) and shrinks with the spread of the cheapest ones.
+pub fn estimate(prices: &[f64], total: u64) -> Option<Estimate> {
+    estimate_inner(prices, total)
+}
+
+/// The shared-check key of a search: 32 hex digits from the league and the canonical form of
+/// the search body (object keys sorted, filter lists sorted), so the same search from any
+/// player gives the same key. Only the query counts, not the sort.
+pub fn check_key(league: &str, body: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let query = body.get("query").unwrap_or(body);
+    let canonical = canonical(query);
+    let digest = Sha256::digest(format!("{league}\n{canonical}").as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// JSON text with object keys sorted and arrays (filter lists) sorted by their own canonical
+/// text, so neither field order nor the order mods were ticked in changes the key. (Sorted by
+/// hand: another crate in the workspace turns on serde_json's `preserve_order`.)
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut fields: Vec<(&String, String)> = map.iter().map(|(k, v)| (k, canonical(v))).collect();
+            fields.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = fields.into_iter().map(|(k, v)| format!("{}:{v}", Value::String(k.clone()))).collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => {
+            let mut items: Vec<String> = items.iter().map(canonical).collect();
+            items.sort();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn estimate_inner(prices: &[f64], total: u64) -> Option<Estimate> {
+    let mut p: Vec<f64> = prices.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    if p.is_empty() {
+        return None;
+    }
+    p.sort_by(f64::total_cmp);
+    let value = if p.len() >= 4 { p[1] } else { p[0] };
+    let low = p[0];
+    let high = p[(p.len() - 1) / 2].max(value);
+    let spread = if value > 0.0 { p[p.len().min(5) - 1] / value } else { f64::INFINITY };
+    let reliability = match (total, p.len()) {
+        (t, n) if t >= 10 && n >= 5 && spread <= 2.0 => Reliability::High,
+        (t, n) if t >= 4 && n >= 3 => Reliability::Medium,
+        _ => Reliability::Low,
+    };
+    Some(Estimate { value, low, high, reliability })
+}
+
+/// The trade site's whisper is a template: `{0}` is the item, `{1}` the price.
+fn fill_whisper(template: &str, item: &str, amount: f64, currency: &str) -> String {
+    let amount = if amount.fract() == 0.0 { format!("{amount:.0}") } else { amount.to_string() };
+    template.replace("{0}", item).replace("{1}", &format!("{amount} {currency}"))
+}
+
+/// `2026-12-16T10:20:30Z` (or with fractional seconds / `+00:00`) → Unix seconds.
+fn parse_rfc3339(s: &str) -> Option<u64> {
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se).ok()
+}
+
+pub fn trade_url(league: &str, query_id: &str) -> String {
+    format!("{TRADE_ORIGIN}/trade2/search/poe2/{}/{}", encode(league), encode(query_id))
+}
+
+fn encode(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATS: &str = r##"{"result":[
+      {"id":"explicit","label":"Explicit","entries":[
+        {"id":"explicit.stat_3299347043","text":"# to maximum Life","type":"explicit"},
+        {"id":"explicit.stat_3372524247","text":"#% to Fire Resistance","type":"explicit"}]},
+      {"id":"implicit","label":"Implicit","entries":[
+        {"id":"implicit.stat_4220027924","text":"#% to Cold Resistance","type":"implicit"}]}]}"##;
+
+    const RARE: &str = "Item Class: Rings\nRarity: Rare\nGloom Loop\nSapphire Ring\n--------\nItem Level: 75\n--------\n+20% to Cold Resistance (implicit)\n--------\n+32 to maximum Life\n+15% to Fire Resistance\nSome unknown mod 5\n";
+
+    #[test]
+    fn stat_index_matches_item_mods() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        assert_eq!(stats.lookup(ModKind::Explicit, "+# to maximum Life"), Some("explicit.stat_3299347043"));
+        assert_eq!(stats.lookup(ModKind::Implicit, "+#% to Cold Resistance"), Some("implicit.stat_4220027924"));
+        assert_eq!(stats.lookup(ModKind::Explicit, "+#% to Cold Resistance"), None);
+    }
+
+    #[test]
+    fn magic_items_search_their_base_or_their_category() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        let text = "Item Class: Rings\nRarity: Magic\nSturdy Sapphire Ring of the Whale\n--------\n+20% to Cold Resistance (implicit)\n--------\n+30 to maximum Life\n";
+        let mut item = sigil_item::parse(text).unwrap();
+        // Base unknown: no type (the whole name would find nothing), the ring category instead.
+        let q = build_query(&item, &stats, &[], TradeStatus::default());
+        assert!(q["query"].get("type").is_none());
+        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "accessory.ring");
+        assert!(item.resolve_magic_base(["Sapphire Ring", "Ruby Ring"]));
+        let q = build_query(&item, &stats, &[], TradeStatus::default());
+        assert_eq!(q["query"]["type"], "Sapphire Ring");
+        assert!(q["query"]["filters"].get("type_filters").is_none());
+    }
+
+    #[test]
+    fn query_uses_matched_mods_with_tolerance() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        let item = sigil_item::parse(RARE).unwrap();
+        let all: Vec<ModFilter> = item
+            .mods
+            .iter()
+            .enumerate()
+            .map(|(index, m)| ModFilter { index, min: suggested_min(m, 0.1), max: None })
+            .collect();
+        let q = build_query(&item, &stats, &all, TradeStatus::default());
+        assert_eq!(q["query"]["type"], "Sapphire Ring");
+        assert_eq!(q["query"]["status"]["option"], "securable");
+        let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 3);
+        assert_eq!(filters[1]["id"], "explicit.stat_3299347043");
+        assert_eq!(filters[1]["value"]["min"], 28.0);
+    }
+
+    #[test]
+    fn query_uses_only_chosen_mods_and_exact_values() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        let item = sigil_item::parse(RARE).unwrap();
+        let q = build_query(&item, &stats, &[ModFilter { index: 2, min: Some(15.0), max: Some(20.0) }], TradeStatus::Any);
+        let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0]["id"], "explicit.stat_3372524247");
+        assert_eq!(filters[0]["value"]["min"], 15.0);
+        assert_eq!(filters[0]["value"]["max"], 20.0);
+        // "Any": the mod only has to be present.
+        let q = build_query(&item, &stats, &[ModFilter { index: 2, min: None, max: None }], TradeStatus::Any);
+        assert!(q["query"]["stats"][0]["filters"][0].get("value").is_none());
+        assert!(build_query(&item, &stats, &[], TradeStatus::Any)["query"].get("stats").is_none());
+        assert_eq!(suggested_min(&item.mods[1], 0.5), Some(16.0));
+    }
+
+    #[test]
+    fn unique_query_has_name_and_chosen_mods() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        let unique = "Item Class: Rings\nRarity: Unique\nGlowswarm\nSapphire Ring\n--------\nItem Level: 75\n--------\n+32 to maximum Life\n";
+        let item = sigil_item::parse(unique).unwrap();
+        let q = build_query(&item, &stats, &[], TradeStatus::Any);
+        assert_eq!(q["query"]["name"], "Glowswarm");
+        assert!(q["query"].get("stats").is_none());
+        let q = build_query(&item, &stats, &[ModFilter { index: 0, min: Some(28.0), max: None }], TradeStatus::Any);
+        assert_eq!(q["query"]["stats"][0]["filters"][0]["id"], "explicit.stat_3299347043");
+    }
+
+    #[test]
+    fn estimate_skips_the_cheapest_outlier() {
+        let e = estimate(&[1.0, 10.0, 11.0, 12.0, 14.0, 15.0], 40).unwrap();
+        assert_eq!(e.value, 10.0);
+        assert_eq!(e.low, 1.0);
+        assert_eq!(e.high, 11.0);
+        assert_eq!(e.reliability, Reliability::High);
+        let e = estimate(&[5.0, 3.0], 2).unwrap();
+        assert_eq!((e.value, e.reliability), (3.0, Reliability::Low));
+        assert_eq!(estimate(&[], 0), None);
+        assert_eq!(currency_name("divine"), Some("Divine Orb"));
+    }
+
+    #[test]
+    fn trade_status_ids_match_the_trade_api() {
+        let ids: Vec<&str> = TradeStatus::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, ["available", "securable", "onlineleague", "online", "any"]);
+        for s in TradeStatus::ALL {
+            assert_eq!(serde_json::to_value(s).unwrap(), s.id());
+        }
+    }
+
+    #[test]
+    fn whisper_and_dates() {
+        let w = fill_whisper("@Bob Hi, I would like to buy your {0} listed for {1} in Standard", "Doom Loop Sapphire Ring", 3.0, "divine");
+        assert_eq!(w, "@Bob Hi, I would like to buy your Doom Loop Sapphire Ring listed for 3 divine in Standard");
+        assert_eq!(parse_rfc3339("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(parse_rfc3339("2024-03-01T00:00:00.000Z"), Some(1_709_251_200));
+        assert_eq!(parse_rfc3339("garbage"), None);
+    }
+
+    #[test]
+    fn pages_and_seller_link() {
+        let check = PriceCheck {
+            total: 25,
+            listings: vec![],
+            url: String::new(),
+            query_id: "q".into(),
+            hashes: (0..25).map(|i| i.to_string()).collect(),
+            query: json!({ "query": { "type": "Sapphire Ring" } }),
+            league: "Standard".into(),
+        };
+        assert_eq!(check.next_page().len(), 10);
+        let url = check.seller_url("Bob#1234");
+        assert!(url.starts_with("https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B"));
+        assert!(url.contains("Bob%231234"));
+    }
+
+    #[test]
+    fn trade_url_is_encoded() {
+        assert_eq!(
+            trade_url("HC Conquerors of Wraeclast", "abc"),
+            "https://www.pathofexile.com/trade2/search/poe2/HC%20Conquerors%20of%20Wraeclast/abc"
+        );
+    }
+}
+
+#[cfg(test)]
+mod check_key_tests {
+    use super::*;
+
+    #[test]
+    fn same_search_same_key_whatever_the_order() {
+        let a = json!({ "query": { "status": { "option": "securable" }, "type": "Breach Tablet",
+            "stats": [{ "type": "and", "filters": [{ "id": "a", "value": { "min": 5.0 } }, { "id": "b", "value": { "min": 9.0 } }] }] },
+            "sort": { "price": "asc" } });
+        let b = json!({ "sort": { "price": "asc" }, "query": { "type": "Breach Tablet", "status": { "option": "securable" },
+            "stats": [{ "filters": [{ "value": { "min": 9.0 }, "id": "b" }, { "id": "a", "value": { "min": 5.0 } }], "type": "and" }] } });
+        let k = check_key("Standard", &a);
+        assert_eq!(k.len(), 32);
+        assert_eq!(k, check_key("Standard", &b));
+        assert_ne!(k, check_key("Hardcore", &a), "league is part of the key");
+        let mut c = a.clone();
+        c["query"]["status"]["option"] = json!("online");
+        assert_ne!(k, check_key("Standard", &c), "status is part of the key");
+        let mut d = a.clone();
+        d["query"]["stats"][0]["filters"][0]["value"]["min"] = json!(6.0);
+        assert_ne!(k, check_key("Standard", &d), "values are part of the key");
+    }
+}

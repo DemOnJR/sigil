@@ -1,0 +1,887 @@
+//! The screen price layer: a price under every recognised item in the Ritual window, the
+//! inventory and stash tabs, drawn in a click-through window over the game.
+//!
+//! A background thread captures the game's client area (only while the game is in front, about
+//! twice a second, and skips frames where nothing changed), finds the grids and recognises the
+//! items by their icons (`sigil-vision`). The UI thread fetches the prices (one batch request,
+//! cached) and draws them: a tiny pixel-font price in the top-right corner of each item and a
+//! border in its price-tier colour (half transparent, on the game's slot). The layer is excluded from screen captures, so it never
+//! sees its own labels.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, AppContext, AsyncApp, Bounds, Context, Hsla, IntoElement, Pixels, Render, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+};
+use sigil_proto::{ItemId, Price, Tier, item_id};
+
+use crate::config::PriceUnit;
+use sigil_vision::{Catalog, Grid, Icon, Image};
+
+use crate::Services;
+
+/// One recognised item on screen, in physical pixels of the game's client area.
+#[derive(Debug, Clone)]
+struct Seen {
+    rect: (f32, f32, f32, f32),
+    cell: f32,
+    /// The item, and every item drawn with the same picture (Greater/Perfect variants).
+    items: Vec<ItemId>,
+}
+
+/// What the scanner found in one frame.
+#[derive(Clone)]
+struct Scene {
+    game: sigil_overlay_win::Rect,
+    scale: f32,
+    seen: Vec<Seen>,
+    /// An open tablet or waystone tooltip.
+    tooltip: Option<TipSeen>,
+    /// Tablets and waystones priced while hovered, still in their slot: (rect, cell, search key).
+    pinned: Vec<((f32, f32, f32, f32), f32, String)>,
+}
+
+/// A slot whose item was priced from its tooltip. The price stays on it until the slot's
+/// picture changes (`hash` is taken once the mouse has left, since hovering tints the slot).
+struct Pin {
+    rect: (f32, f32, f32, f32),
+    cell: f32,
+    key: String,
+    hash: Option<u64>,
+}
+
+/// A tablet or waystone tooltip on screen: its title bar (physical pixels in the game's client
+/// area) and the search for its price.
+#[derive(Clone)]
+struct TipSeen {
+    title: (f32, f32, f32, f32),
+    query: crate::tooltip::Query,
+}
+
+enum Msg {
+    Scene(Scene),
+    /// A tooltip search finished: key, estimated exalted value (`None`: no listings or failed),
+    /// and when it failed, how soon to try again.
+    Priced(String, Option<f64>, Option<Duration>),
+}
+
+enum Tip {
+    Pending,
+    Done { exalted: Option<f64>, failed: bool, retry: Duration, at: Instant },
+}
+
+/// Tooltip prices are kept this long; failed searches are retried after a minute.
+const TIP_FRESH: Duration = Duration::from_secs(15 * 60);
+/// Searches of the trade site's window kept for Alt+E price checks.
+const TIP_RESERVE: u32 = 4;
+const TIP_RETRY: Duration = Duration::from_secs(60);
+
+/// A label ready to draw, in logical pixels relative to the layer window.
+#[derive(Clone)]
+struct Label {
+    rect: Bounds<Pixels>,
+    dot: f32,
+    text: String,
+    color: u32,
+    border: Option<u32>,
+}
+
+pub struct Layer {
+    labels: Vec<Label>,
+}
+
+impl Render for Layer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let labels = self.labels.clone();
+        div().size_full().child(
+            canvas(|_, _, _| (), move |_, _, window, _| {
+                for label in &labels {
+                    paint_label(label, window);
+                }
+            })
+            .size_full(),
+        )
+    }
+}
+
+/// Start the scanner thread and the UI task that turns its scenes into labels.
+pub fn start(cx: &mut App, services: Services) {
+    let (scene_tx, scene_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+    let priced_tx = scene_tx.clone();
+    let (catalog_tx, catalog_rx) = mpsc::channel::<(Catalog, usize)>();
+
+    // Icons: from the price API, cached on disk.
+    {
+        let services = services.clone();
+        let dir = crate::config::dir();
+        services.clone().rt.spawn(async move {
+            match services.api.icons(&dir).await {
+                Ok(set) => {
+                    let icons: Vec<Icon> =
+                        set.icons.into_iter().map(|p| Icon { item: p.item.0, w: p.w, h: p.h, px: p.px }).collect();
+                    tracing::info!(icons = icons.len(), "icon fingerprints loaded");
+                    let n = icons.len();
+                    catalog_tx.send((Catalog::new(&icons), n)).ok();
+                }
+                Err(err) => tracing::warn!(%err, "no icon fingerprints: prices on items are off"),
+            }
+        });
+    }
+
+    std::thread::Builder::new()
+        .name("sigil-vision".into())
+        .spawn(move || scan_loop(catalog_rx, scene_tx))
+        .expect("vision thread");
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut scenes = scene_rx;
+        let mut layer: Option<(WindowHandle<Layer>, sigil_overlay_win::Rect)> = None;
+        let mut tips: HashMap<String, Tip> = HashMap::new();
+        let mut tip_ctx: Option<(String, &'static str)> = None;
+        let mut last: Option<(Scene, HashMap<ItemId, Price>)> = None;
+        while let Some(msg) = scenes.recv().await {
+            let (scene, fresh_prices) = match msg {
+                Msg::Scene(scene) => {
+                    // Prices are per league and listing status: a change makes them all stale.
+                    let now_ctx = cx.update(|cx| (services.league(), cx.global::<crate::settings::Settings>().0.trade_status.id()));
+                    if tip_ctx.as_ref() != Some(&now_ctx) {
+                        tips.clear();
+                        tip_ctx = Some(now_ctx);
+                    }
+                    (scene, None)
+                }
+                Msg::Priced(key, exalted, retry) => {
+                    let failed = retry.is_some();
+                    tips.insert(key, Tip::Done { exalted, failed, retry: retry.unwrap_or(TIP_FRESH), at: Instant::now() });
+                    match &last {
+                        Some((scene, prices)) => (scene.clone(), Some(prices.clone())),
+                        None => continue,
+                    }
+                }
+            };
+            // Start the search for a tooltip that has no (fresh) price yet: one per item.
+            if let Some(tip) = &scene.tooltip {
+                let key = tip.query.key();
+                let stale = match tips.get(&key) {
+                    None => true,
+                    Some(Tip::Pending) => false,
+                    Some(Tip::Done { retry, at, .. }) => at.elapsed() > *retry,
+                };
+                let (enabled, share) = cx.update(|cx| {
+                    let c = &cx.global::<crate::settings::Settings>().0;
+                    (c.tooltip_prices, c.share_checks)
+                });
+                if stale && enabled && let Some(trade) = services.trade.clone() {
+                    tips.insert(key.clone(), Tip::Pending);
+                    let (services, tx, body) = (services.clone(), priced_tx.clone(), tip.query.body(cx.update(|cx| cx.global::<crate::settings::Settings>().0.trade_status)));
+                    tracing::info!(kind = %tip.query.kind, mods = tip.query.filters.len(), "tooltip price search");
+                    services.clone().rt.spawn(async move {
+                        let out = price_tooltip(&services, &trade, &body, share).await;
+                        if let Err(err) = &out {
+                            tracing::warn!(%err, "tooltip price search failed");
+                        }
+                        // Held back by the trade site's limit: try again once it allows; other
+                        // failures after a minute.
+                        let retry = match &out {
+                            Ok(_) => None,
+                            Err(sigil_trade::TradeError::RateLimited(d)) => Some((*d).clamp(Duration::from_secs(2), TIP_RETRY)),
+                            Err(_) => Some(TIP_RETRY),
+                        };
+                        tx.send(Msg::Priced(key, out.ok().flatten(), retry)).ok();
+                    });
+                }
+            }
+            let has_any = !scene.seen.is_empty() || scene.tooltip.is_some() || !scene.pinned.is_empty();
+            // Window over the game's client area, recreated when the game moves or resizes.
+            if has_any && layer.as_ref().is_none_or(|(_, r)| *r != scene.game) {
+                if let Some((old, _)) = layer.take() {
+                    let _ = old.update(cx, |_, window, _| window.remove_window());
+                }
+                let opening = cx.update(|cx| open_layer(cx, &scene));
+                match opening.await {
+                    Ok(handle) => layer = Some((handle, scene.game)),
+                    Err(err) => tracing::warn!(%err, "could not open the price layer"),
+                }
+            }
+            let Some((handle, _)) = &layer else { continue };
+
+            let labels = if !has_any {
+                // A tooltip search finishing later must not bring back labels of this old scene.
+                last = None;
+                Vec::new()
+            } else if let Some(prices) = fresh_prices {
+                let unit = cx.update(|cx| cx.global::<crate::settings::Settings>().0.price_unit);
+                let mut labels = build_labels(&scene, &prices, unit);
+                labels.extend(tooltip_label(&scene, &tips, &prices, unit));
+                labels.extend(pinned_labels(&scene, &tips, &prices, unit));
+                labels
+            } else {
+                let mut ids: Vec<ItemId> = scene.seen.iter().flat_map(|s| s.items.iter().copied()).collect();
+                // Rates for the label's currency.
+                ids.extend([item_id("Divine Orb"), item_id("Chaos Orb")]);
+                ids.sort_unstable_by_key(|i| i.0);
+                ids.dedup();
+                let league = services.league();
+                let api = services.api.clone();
+                let prices = services.run(async move { api.batch(&league, &ids).await }).await;
+                let prices = match prices {
+                    Some(Ok(p)) => p,
+                    Some(Err(err)) => {
+                        tracing::warn!(%err, "price batch failed");
+                        HashMap::new()
+                    }
+                    None => HashMap::new(),
+                };
+                let unit = cx.update(|cx| cx.global::<crate::settings::Settings>().0.price_unit);
+                let mut labels = build_labels(&scene, &prices, unit);
+                labels.extend(tooltip_label(&scene, &tips, &prices, unit));
+                labels.extend(pinned_labels(&scene, &tips, &prices, unit));
+                last = Some((scene, prices));
+                labels
+            };
+            let _ = handle.update(cx, |layer, _, cx| {
+                layer.labels = labels;
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+fn open_layer(cx: &mut App, scene: &Scene) -> gpui::Task<anyhow::Result<WindowHandle<Layer>>> {
+    let s = scene.scale;
+    let r = scene.game;
+    let bounds = Bounds::new(
+        point(px(r.x as f32 / s), px(r.y as f32 / s)),
+        size(px(r.width as f32 / s), px(r.height as f32 / s)),
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        if let Some(h) = crate::hwnd(window) {
+            sigil_overlay_win::style_overlay(h, true);
+            sigil_overlay_win::exclude_from_capture(h);
+        }
+        cx.new(|_| Layer { labels: Vec::new() })
+    })
+}
+
+/// Scanner thread: capture → (skip if unchanged) → grids → items → scene.
+fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc::UnboundedSender<Msg>) {
+    let Ok((catalog, n)) = catalog_rx.recv() else { return };
+    tracing::info!(icons = n, "price layer ready");
+    let mut last_hash = 0u64;
+    let mut showing = false;
+    let mut last: Vec<Seen> = Vec::new();
+    let ocr = sigil_overlay_win::ocr::Ocr::new();
+    if ocr.is_none() {
+        tracing::warn!("Windows has no OCR language installed: no tablet or waystone prices");
+    }
+    let layouts = stash_layouts();
+    // The last tooltip read: its picture's hash and what it was.
+    let mut last_tip: (u64, Option<TipSeen>) = (0, None);
+    let mut pins: Vec<Pin> = Vec::new();
+    loop {
+        let started = Instant::now();
+        let in_front = sigil_overlay_win::is_game_foreground();
+        // The cursor as the frame is taken: read after the slow work, it may already be on
+        // the next item.
+        let cursor_screen = sigil_overlay_win::cursor_pos();
+        let frame = if in_front { sigil_overlay_win::capture_game() } else { None };
+        let (Some(frame), Some(game)) = (frame, sigil_overlay_win::game_rect()) else {
+            if showing {
+                showing = false;
+                last_hash = 0;
+                // Empty scene: hide the labels while the game is in the background.
+                let game = sigil_overlay_win::game_rect().unwrap_or(sigil_overlay_win::Rect { x: 0, y: 0, width: 0, height: 0 });
+                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new() })).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            continue;
+        };
+        let hash = frame_hash(&frame);
+        if hash != last_hash {
+            last_hash = hash;
+            let img = Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
+            let mut seen = Vec::new();
+            let mut grids = Vec::new();
+            // A special stash tab: slots at fixed places, read against the table. Grids found
+            // inside its area are only its slot frames lining up, never a real grid.
+            let stash = sigil_vision::read_stash(&img, &layouts, &catalog);
+            for grid in sigil_vision::find_grids(&img) {
+                if let Some(read) = &stash {
+                    let (gx, gy, gw, gh) = (grid.x, grid.y, grid.cell * grid.cols as f32, grid.cell * grid.rows as f32);
+                    let (ax, ay, aw, ah) = read.area;
+                    if gx < ax + aw && gx + gw > ax && gy < ay + ah && gy + gh > ay {
+                        continue;
+                    }
+                }
+                for hit in sigil_vision::recognise(&img, &grid, &catalog) {
+                    let mut item = seen_item(&grid, &hit, &catalog);
+                    item.rect = snap_to_lines(&img, item.rect);
+                    seen.push(item);
+                }
+                grids.push(grid);
+            }
+            if let Some(read) = &stash {
+                tracing::debug!(
+                    tab = %layouts.tabs[read.tab].kind,
+                    shown = read.hits.len(),
+                    brightness = ?read.hits.iter().map(|h| (h.brightness * 100.0).round() as i32).collect::<Vec<_>>(),
+                    "stash slots"
+                );
+                for hit in read.hits.iter().filter(|h| h.brightness >= sigil_vision::FILLED_BRIGHTNESS) {
+                    // The slot names its item: no look-alike variants to hedge for.
+                    // The table's slot is the picture's area; the game's gold frame sits 3 px
+                    // (at 1440p) outside it, and the tier border belongs on that frame.
+                    let e = img.height as f32 / 1440.0 * 3.0;
+                    let (x, y, w, h) = hit.rect;
+                    let rect = (x - e, y - e, w + 2.0 * e, h + 2.0 * e);
+                    seen.push(Seen { rect, cell: hit.rect.2.min(hit.rect.3), items: vec![ItemId(hit.item)] });
+                }
+            }
+            // The game paints the hovered item's slot green, so it may not match while the mouse
+            // is on it: keep what was there before. (Items under the tooltip stay hidden until it
+            // closes, so labels never cover the tooltip's text.)
+            if let Some((mx, my)) = cursor_screen {
+                let (mx, my) = ((mx - game.x) as f32, (my - game.y) as f32);
+                let inside = |r: &(f32, f32, f32, f32)| mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3;
+                let overlaps = |a: &(f32, f32, f32, f32), b: &(f32, f32, f32, f32)| {
+                    a.0 < b.0 + b.2 - 2.0 && b.0 < a.0 + a.2 - 2.0 && a.1 < b.1 + b.3 - 2.0 && b.1 < a.1 + a.3 - 2.0
+                };
+                // Only while its slot still holds something: an item picked up leaves no label.
+                let still_there = |r: &(f32, f32, f32, f32)| {
+                    grids.iter().all(|g| {
+                        let (c, rr) = (((r.0 + 1.0 - g.x) / g.cell).floor(), ((r.1 + 1.0 - g.y) / g.cell).floor());
+                        !(c >= 0.0 && rr >= 0.0 && c < g.cols as f32 && rr < g.rows as f32) || !g.is_empty(&img, c as u32, rr as u32)
+                    })
+                };
+                for old in last.iter().filter(|o| inside(&o.rect) && still_there(&o.rect)) {
+                    if !seen.iter().any(|n| overlaps(&n.rect, &old.rect)) {
+                        seen.push(old.clone());
+                    }
+                }
+            }
+            // An open tooltip: no labels over it, and its own price if it is a tablet or waystone.
+            let cursor = cursor_screen.map(|(mx, my)| ((mx - game.x) as f32, (my - game.y) as f32));
+            let under = |r: &(f32, f32, f32, f32)| cursor.is_some_and(|(mx, my)| mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3);
+            let mut tip_box = None;
+            let tooltip = 'tip: { match sigil_vision::find_tooltip(&img) {
+                Some(panel) => {
+                    let title_h = img.height * 6 / 100;
+                    let (x, top) = (panel.x, panel.y.saturating_sub(title_h));
+                    let (w, h) = (panel.width.min(img.width - x), panel.y + panel.height - top);
+                    seen.retain(|s| {
+                        let (sx, sy, sw, sh) = s.rect;
+                        !(sx < (x + w) as f32 && sx + sw > x as f32 && sy < (top + h) as f32 && sy + sh > top as f32)
+                    });
+                    tip_box = Some((x as f32, top as f32, w as f32, h as f32));
+                    // Reading it needs Windows OCR; without it the tooltip is only kept clear.
+                    let Some(ocr) = &ocr else { break 'tip None };
+                    let hash = region_hash(&frame, x, top, w, h);
+                    if hash != last_tip.0 {
+                        last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, panel.y - top, h));
+                    }
+                    last_tip.1.clone()
+                }
+                None => None,
+            } };
+            // The hovered slot of a priced tooltip keeps that price after the mouse moves on.
+            if let Some(tip) = &tooltip
+                && let Some(slot) = grids.iter().find_map(|g| {
+                    let (mx, my) = cursor?;
+                    let (c, r) = (((mx - g.x) / g.cell).floor(), ((my - g.y) / g.cell).floor());
+                    (c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32).then(|| (g.rect(c as u32, r as u32, 1, 1), g.cell))
+                })
+            {
+                let key = tip.query.key();
+                pins.retain(|p| p.rect != slot.0);
+                pins.push(Pin { rect: slot.0, cell: slot.1, key, hash: None });
+                pins.truncate(64);
+            }
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            pins.retain_mut(|p| {
+                let (x, y, w, h) = p.rect;
+                // Only while a grid still covers the slot.
+                if !grids.iter().any(|g| x >= g.x - 2.0 && y >= g.y - 2.0 && x + w <= g.x + g.cell * g.cols as f32 + 2.0 && y + h <= g.y + g.cell * g.rows as f32 + 2.0) {
+                    return false;
+                }
+                if under(&p.rect) {
+                    return true;
+                }
+                let (x, y) = (x.max(0.0) as usize + 3, y.max(0.0) as usize + 3);
+                let (w, h) = ((w as usize).saturating_sub(6).min(fw.saturating_sub(x)), (h as usize).saturating_sub(6).min(fh.saturating_sub(y)));
+                let now = region_hash(&frame, x, y, w, h);
+                *p.hash.get_or_insert(now) == now
+            });
+            let overlaps_tip = |r: &(f32, f32, f32, f32)| {
+                tip_box.is_some_and(|(x, y, w, h)| r.0 < x + w && r.0 + r.2 > x && r.1 < y + h && r.1 + r.3 > y)
+            };
+            let pinned: Vec<_> = pins
+                .iter()
+                .filter(|p| !overlaps_tip(&p.rect) && !seen.iter().any(|s| s.rect.0 <= p.rect.0 + 1.0 && s.rect.1 <= p.rect.1 + 1.0 && s.rect.0 + s.rect.2 >= p.rect.0 + p.rect.2 - 1.0 && s.rect.1 + s.rect.3 >= p.rect.1 + p.rect.3 - 1.0))
+                .map(|p| (p.rect, p.cell, p.key.clone()))
+                .collect();
+            last = seen.clone();
+            tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
+            showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty();
+            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned })).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(450).saturating_sub(started.elapsed()).max(Duration::from_millis(150)));
+    }
+}
+
+/// OCR a tooltip: the title strip first (cheap), the whole tooltip only for tablets and
+/// waystones. `title_h` is the strip's height above the black body.
+fn read_tooltip(
+    ocr: &sigil_overlay_win::ocr::Ocr,
+    frame: &sigil_overlay_win::Frame,
+    x: usize,
+    top: usize,
+    w: usize,
+    title_h: usize,
+    h: usize,
+) -> Option<TipSeen> {
+    let t = Instant::now();
+    let title = ocr.read(&crop(frame, x, top, w, title_h), w as u32, title_h as u32);
+    let header: Vec<String> = title.iter().map(|l| l.text.clone()).collect();
+    if !crate::tooltip::is_map_item(&header) {
+        return None;
+    }
+    let body = ocr.read(&crop(frame, x, top + title_h, w, h - title_h), w as u32, (h - title_h) as u32);
+    let mut lines = header;
+    lines.extend(body.iter().map(|l| l.text.clone()));
+    let query = crate::tooltip::parse(&lines)?;
+    tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
+    // The title bar: from just above its first text line down to the body.
+    let first = title.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min);
+    let title_top = top as f32 + (first - title_h as f32 * 0.25).max(0.0);
+    Some(TipSeen { title: (x as f32, title_top, w as f32, top as f32 + title_h as f32 - title_top), query })
+}
+
+fn crop(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+    let fw = frame.width as usize;
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in y..y + h {
+        out.extend_from_slice(&frame.bgra[(row * fw + x) * 4..(row * fw + x + w) * 4]);
+    }
+    out
+}
+
+fn region_hash(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> u64 {
+    let fw = frame.width as usize;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ ((x as u64) << 32 | y as u64);
+    for row in (y..y + h).step_by(3) {
+        for col in (x..x + w).step_by(3) {
+            let i = (row * fw + col) * 4;
+            for &b in &frame.bgra[i..i + 3] {
+                hash = (hash ^ (b >> 4) as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// One trade search + one fetch for a tooltip; the estimate in exalted.
+async fn price_tooltip(
+    services: &Services,
+    trade: &sigil_trade::TradeClient,
+    body: &serde_json::Value,
+    share: bool,
+) -> Result<Option<f64>, sigil_trade::TradeError> {
+    let league = services.league();
+    // Another Sigil user priced the same tablet or waystone in the last hour: no trade search.
+    let key = sigil_trade::check_key(&league, body);
+    if let Some(hit) = services.api.shared_check(&league, &key).await {
+        tracing::info!(minutes = hit.minutes_ago(), reports = hit.reports, "tooltip price from a shared check");
+        return Ok(hit.estimate_ex);
+    }
+    // Tablet and waystone prices are automatic: they leave the last searches of the trade
+    // site's window to Alt+E, which the user asked for.
+    if trade.search_budget().await.is_some_and(|b| b.remaining <= TIP_RESERVE) {
+        return Err(sigil_trade::TradeError::RateLimited(Duration::from_secs(10)));
+    }
+    let search = trade.search(&league, body).await?;
+    let first: Vec<String> = search.result.iter().take(10).cloned().collect();
+    if first.is_empty() {
+        if share {
+            services.api.report_check(&league, &key, &crate::api::CheckReport::of(None, 0, &[])).await;
+        }
+        return Ok(None);
+    }
+    let listings = trade.fetch(&search.id, &first).await?;
+    let mut rates: HashMap<String, Option<f64>> = HashMap::new();
+    let mut values = Vec::new();
+    for l in &listings {
+        if !rates.contains_key(&l.currency) {
+            let rate = if l.currency == "exalted" {
+                Some(1.0)
+            } else {
+                match sigil_trade::currency_name(&l.currency) {
+                    Some(name) => services.api.price(&league, item_id(name)).await.ok().flatten().map(|p| f64::from(p.exalted)),
+                    None => None,
+                }
+            };
+            rates.insert(l.currency.clone(), rate);
+        }
+        if let Some(Some(rate)) = rates.get(&l.currency) {
+            values.push(l.amount * rate);
+        }
+    }
+    let value = sigil_trade::estimate(&values, search.total).map(|e| e.value);
+    if share && value.is_some() {
+        services.api.report_check(&league, &key, &crate::api::CheckReport::of(value, search.total, &values)).await;
+    }
+    Ok(value)
+}
+
+/// The tooltip's price, top right in its title bar (`?` grey: nothing listed).
+fn tooltip_label(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Option<Label> {
+    let tip = scene.tooltip.as_ref()?;
+    let Some(Tip::Done { exalted, failed: false, .. }) = tips.get(&tip.query.key()) else { return None };
+    let s = scene.scale;
+    let rates = Rates::from(prices);
+    let (text, color) = match exalted {
+        Some(ex) => {
+            let ex = *ex as f32;
+            let tier = Tier::of(ex, rates.divine.map_or(0.0, |d| ex / d));
+            (format_value(ex, unit, rates), tier_text(tier))
+        }
+        None => ("?".to_owned(), 0x8a8f9c),
+    };
+    let (x, y, w, h) = tip.title;
+    let dot = (h / 30.0).round().max(1.0);
+    // The plate is 9 dots tall and starts 2 dots below the rect's top: centre it in the bar,
+    // clear of the corner ornament.
+    let top = y + (h - 9.0 * dot) / 2.0 - 2.0 * dot;
+    let right = x + w - h * 0.9;
+    Some(Label {
+        rect: Bounds::new(point(px(x / s), px(top / s)), size(px((right - x) / s), px(h / s))),
+        dot: dot / s,
+        text,
+        color,
+        border: None,
+    })
+}
+
+/// Prices of tablets and waystones read from their tooltips, on their slots.
+fn pinned_labels(scene: &Scene, tips: &HashMap<String, Tip>, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
+    let s = scene.scale;
+    let rates = Rates::from(prices);
+    scene
+        .pinned
+        .iter()
+        .filter_map(|((x, y, w, h), cell, key)| {
+            let Some(Tip::Done { exalted: Some(ex), failed: false, .. }) = tips.get(key) else { return None };
+            let ex = *ex as f32;
+            let tier = Tier::of(ex, rates.divine.map_or(0.0, |d| ex / d));
+            Some(Label {
+                rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
+                dot: (cell / 36.0).round().max(1.0) / s,
+                text: format_value(ex, unit, rates),
+                color: tier_text(tier),
+                border: (tier >= Tier::Mid).then(|| tier.color()),
+            })
+        })
+        .collect()
+}
+
+/// The special stash tab table (`data/stash-tabs.json`, from poe2pricer, MIT).
+fn stash_layouts() -> sigil_vision::StashLayouts {
+    #[derive(serde::Deserialize)]
+    struct File {
+        reference_height: f32,
+        folder_drop: f32,
+        tabs: Vec<Tab>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tab {
+        kind: String,
+        slots: Vec<SlotSpec>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SlotSpec {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        name: String,
+    }
+    let file: File = serde_json::from_str(include_str!("../data/stash-tabs.json")).expect("stash-tabs.json");
+    sigil_vision::StashLayouts {
+        reference_height: file.reference_height,
+        folder_drop: file.folder_drop,
+        tabs: file
+            .tabs
+            .into_iter()
+            .map(|t| sigil_vision::TabLayout {
+                kind: t.kind,
+                slots: t
+                    .slots
+                    .into_iter()
+                    .map(|s| sigil_vision::Slot { x: s.x, y: s.y, w: s.w, h: s.h, item: item_id(&s.name).0 })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn seen_item(grid: &Grid, hit: &sigil_vision::Hit, catalog: &Catalog) -> Seen {
+    let rect = grid.rect(hit.col, hit.row, hit.w as u32, hit.h as u32);
+    let mut items: Vec<ItemId> = catalog.same_art(hit.item).iter().map(|&i| ItemId(i)).collect();
+    if items.is_empty() {
+        items.push(ItemId(hit.item));
+    }
+    Seen { rect, cell: grid.cell, items }
+}
+
+/// Move each edge of an item's rectangle onto the pixel its grid line is actually drawn on
+/// (the fitted lines can be half a pixel off), so the tier border covers the game's line.
+/// Edges come out as whole pixels: left/top on the line, right/bottom just past it.
+fn snap_to_lines(img: &Image, (x, y, w, h): (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let gray = |px: isize, py: isize| -> i32 {
+        if px < 0 || py < 0 || px as usize >= img.width || py as usize >= img.height {
+            return 0;
+        }
+        let [r, g, b] = img.rgb(px as usize, py as usize);
+        (r as i32 + g as i32 + b as i32) / 3
+    };
+    // Brightest ridge within 2 px of `at`, summed along the edge; `vertical` edges are columns.
+    let line = |at: f32, vertical: bool, from: f32, to: f32| -> f32 {
+        let base = at.floor() as isize;
+        let (f, t) = ((from + 4.0) as isize, (to - 4.0) as isize);
+        let mut best = (0i32, at.round());
+        for p in base - 2..=base + 2 {
+            let mut score = 0;
+            for k in (f..t).step_by(2) {
+                let (c, a, b) = if vertical {
+                    (gray(p, k), gray(p - 2, k), gray(p + 2, k))
+                } else {
+                    (gray(k, p), gray(k, p - 2), gray(k, p + 2))
+                };
+                score += (c - a.max(b)).max(0);
+            }
+            if score > best.0 {
+                best = (score, p as f32);
+            }
+        }
+        best.1
+    };
+    let (x0, x1) = (line(x, true, y, y + h), line(x + w, true, y, y + h));
+    let (y0, y1) = (line(y, false, x, x + w), line(y + h, false, x, x + w));
+    (x0, y0, x1 + 1.0 - x0, y1 + 1.0 - y0)
+}
+
+/// Cheap change detector: a sparse sample of the frame.
+fn frame_hash(frame: &sigil_overlay_win::Frame) -> u64 {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for y in (0..h).step_by(7) {
+        for x in (0..w).step_by(11) {
+            let i = (y * w + x) * 4;
+            // Ignore the lowest bits: tiny shimmer of animated art should not trigger a scan.
+            for &b in &frame.bgra[i..i + 3] {
+                hash = (hash ^ (b >> 3) as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// Exalted value of one divine and one chaos orb.
+#[derive(Debug, Clone, Copy, Default)]
+struct Rates {
+    divine: Option<f32>,
+    chaos: Option<f32>,
+}
+
+impl Rates {
+    fn from(prices: &HashMap<ItemId, Price>) -> Self {
+        let rate = |name: &str| prices.get(&item_id(name)).map(|p| p.exalted).filter(|v| *v > 0.0);
+        Rates {
+            divine: rate("Divine Orb").or_else(|| prices.values().find_map(|p| (p.divine > 0.0).then(|| p.exalted / p.divine))),
+            chaos: rate("Chaos Orb"),
+        }
+    }
+}
+
+fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
+    let s = scene.scale;
+    let rates = Rates::from(prices);
+    scene
+        .seen
+        .iter()
+        .filter_map(|seen| {
+            let known: Vec<&Price> = seen.items.iter().filter_map(|i| prices.get(i)).collect();
+            let cheapest = known.iter().min_by(|a, b| a.exalted.total_cmp(&b.exalted))?;
+            let shared = seen.items.len() > 1 && known.len() > 1;
+            let (x, y, w, h) = seen.rect;
+            let mut text = format_value(cheapest.exalted, unit, rates);
+            if shared {
+                text.push('+'); // same picture as a pricier variant: at least this much
+            }
+            let tier = cheapest.tier();
+            Some(Label {
+                rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
+                // One font pixel per screen pixel at 1080p (cell ≈ 53 px), two from 1440p.
+                dot: (seen.cell / 36.0).round().max(1.0) / s,
+                text,
+                color: tier_text(tier),
+                border: (tier >= Tier::Mid).then(|| tier.color()),
+            })
+        })
+        .collect()
+}
+
+/// A price in the chosen currency, always ending in its letter: `75E`, `2.7D`, `12C`.
+/// Without a rate for that currency the value stays in exalted.
+fn format_value(exalted: f32, unit: PriceUnit, rates: Rates) -> String {
+    let (v, letter) = match unit {
+        PriceUnit::Auto => match rates.divine {
+            Some(d) if exalted >= d => (exalted / d, 'D'),
+            _ => (exalted, 'E'),
+        },
+        PriceUnit::Divine => rates.divine.map_or((exalted, 'E'), |d| (exalted / d, 'D')),
+        PriceUnit::Chaos => rates.chaos.map_or((exalted, 'E'), |c| (exalted / c, 'C')),
+        PriceUnit::Exalted => (exalted, 'E'),
+    };
+    let number = if v >= 100.0 {
+        format!("{v:.0}")
+    } else if v >= 10.0 {
+        format!("{v:.0}")
+    } else if v >= 1.0 {
+        format!("{v:.1}").trim_end_matches(".0").to_owned()
+    } else if v >= 0.01 {
+        format!("{v:.2}").trim_start_matches('0').trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        "<.01".to_owned()
+    };
+    format!("{number}{letter}")
+}
+
+fn tier_text(tier: Tier) -> u32 {
+    match tier {
+        Tier::Junk => 0x8a8f9c,
+        Tier::Low => 0xe6e8ee,
+        _ => tier.color(),
+    }
+}
+
+/// 3×5 pixel glyphs, one row per entry, bit 2 = left column.
+/// 4×7 pixel font (bit 3 = left column); `.` is one column wide.
+fn glyph(c: char) -> [u8; 7] {
+    match c {
+        '0' => [6, 9, 9, 9, 9, 9, 6],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [6, 9, 1, 2, 4, 8, 15],
+        '3' => [14, 1, 1, 6, 1, 1, 14],
+        '4' => [9, 9, 9, 15, 1, 1, 1],
+        '5' => [15, 8, 8, 14, 1, 1, 14],
+        '6' => [6, 8, 8, 14, 9, 9, 6],
+        '7' => [15, 1, 2, 2, 4, 4, 4],
+        '8' => [6, 9, 9, 6, 9, 9, 6],
+        '9' => [6, 9, 9, 7, 1, 1, 6],
+        '.' => [0, 0, 0, 0, 0, 0, 1],
+        'E' => [15, 8, 8, 14, 8, 8, 15],
+        'D' => [14, 9, 9, 9, 9, 9, 14],
+        'C' => [7, 8, 8, 8, 8, 8, 7],
+        '+' => [0, 4, 4, 14, 4, 4, 0],
+        '<' => [1, 2, 4, 8, 4, 2, 1],
+        '?' => [6, 9, 1, 2, 4, 0, 4],
+        _ => [0; 7],
+    }
+}
+
+fn glyph_width(c: char) -> u32 {
+    if c == '.' { 1 } else { 4 }
+}
+
+fn paint_label(label: &Label, window: &mut Window) {
+    let dot = px(label.dot);
+    let r = label.rect;
+    let scale = window.scale_factor();
+    let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    // Tier border over the game's own cell lines: the screen pixel each line is drawn on (a
+    // line at 283.5 is the pixel row 283), both edges included, half transparent.
+    if let Some(color) = label.border {
+        let c: Hsla = rgba((color << 8) | 0x80).into();
+        let t = dot;
+        let floor = |v: Pixels| px((f32::from(v) * scale).floor() / scale);
+        let one = px(1.0 / scale);
+        let (x0, y0) = (floor(r.origin.x), floor(r.origin.y));
+        let (x1, y1) = (floor(r.right() - one * 0.5) + one, floor(r.bottom() - one * 0.5) + one);
+        let (w, h) = (x1 - x0, y1 - y0);
+        window.paint_quad(fill(Bounds::new(point(x0, y0), size(w, t)), c));
+        window.paint_quad(fill(Bounds::new(point(x0, y1 - t), size(w, t)), c));
+        window.paint_quad(fill(Bounds::new(point(x0, y0 + t), size(t, h - t * 2.0)), c));
+        window.paint_quad(fill(Bounds::new(point(x1 - t, y0 + t), size(t, h - t * 2.0)), c));
+    }
+    // Text in the top-right corner on a dark plate (the stack size sits top-left), snapped to
+    // whole screen pixels so every font pixel is one sharp square.
+    let chars: Vec<char> = label.text.chars().collect();
+    let cols: u32 = chars.iter().map(|&c| glyph_width(c)).sum::<u32>() + chars.len().saturating_sub(1) as u32;
+    let (tw, th) = (dot * cols as f32, dot * 7.0);
+    let pad = dot;
+    let plate = Bounds::new(
+        point(snap(r.right() - tw - pad * 2.0 - dot * 2.0), snap(r.origin.y + dot * 2.0)),
+        size(tw + pad * 2.0, th + pad * 2.0),
+    );
+    window.paint_quad(fill(plate, rgba(0x000000d9)));
+    let color: Hsla = rgb(label.color).into();
+    let mut x = plate.origin.x + pad;
+    let y = plate.origin.y + pad;
+    for c in chars {
+        let gw = glyph_width(c);
+        for (ry, bits) in glyph(c).iter().enumerate() {
+            for gx in 0..gw {
+                if bits & (1 << (gw - 1 - gx)) != 0 {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x + dot * gx as f32, y + dot * ry as f32), size(dot, dot)),
+                        color,
+                    ));
+                }
+            }
+        }
+        x += dot * (gw + 1) as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PriceUnit, Rates, format_value};
+
+    const R: Rates = Rates { divine: Some(214.0), chaos: Some(0.5) };
+
+    #[test]
+    fn every_price_names_its_currency() {
+        assert_eq!(format_value(75.53, PriceUnit::Auto, R), "76E");
+        assert_eq!(format_value(568.0, PriceUnit::Auto, R), "2.7D");
+        assert_eq!(format_value(0.25, PriceUnit::Auto, R), ".25E");
+        assert_eq!(format_value(1.0, PriceUnit::Auto, R), "1E");
+        assert_eq!(format_value(21.4, PriceUnit::Divine, R), ".1D");
+        assert_eq!(format_value(6.0, PriceUnit::Chaos, R), "12C");
+        assert_eq!(format_value(150.0, PriceUnit::Exalted, Rates::default()), "150E");
+        assert_eq!(format_value(150.0, PriceUnit::Divine, Rates::default()), "150E");
+        assert_eq!(format_value(0.5, PriceUnit::Divine, R), "<.01D");
+        // Just under one rounds up to a whole number, never "1.E".
+        assert_eq!(format_value(0.996, PriceUnit::Exalted, R), "1E");
+    }
+}

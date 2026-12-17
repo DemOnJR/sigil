@@ -1,0 +1,27 @@
+[package]
+name = "sigil-overlay-win"
+description = "The only game-facing code: find the PoE2 window, click-through overlay styles, one key press -> one input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+arboard = "3"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Accessibility",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = ["Media_Ocr", "Graphics_Imaging", "Foundation", "Foundation_Collections", "Globalization", "Security_Cryptography", "Storage_Streams"]
+
+[dev-dependencies]
+png = "0.18"

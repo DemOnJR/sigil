@@ -1,0 +1,11 @@
+[package]
+name = "sigil-proto"
+description = "Wire types shared by the Sigil overlay and price API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

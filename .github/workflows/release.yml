@@ -1,0 +1,71 @@
+# Every push to main builds sigil.exe and publishes it as the release `build-<version>`, where
+# <version> = <git short sha>-<UTC yyyymmddHHMM> (embedded in the exe as SIGIL_BUILD). The app's updater
+# reads releases/latest/download/latest.json and downloads sigil.exe from the release it names.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - id: v
+        shell: bash
+        run: echo "version=$(git rev-parse --short=7 HEAD)-$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        shell: bash
+        run: cargo test --workspace --locked
+      - name: Build sigil.exe
+        shell: bash
+        env:
+          SIGIL_BUILD: ${{ steps.v.outputs.version }}
+        run: cargo build --release -p sigil --locked
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          exe=target/release/sigil.exe
+          # The commit subjects since the previous push (or the last five).
+          if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..HEAD"
+          else
+            range="-5"
+          fi
+          git log --format=%s $range | head -15 > notes.txt
+          jq -R . notes.txt | jq -s . > notes.json
+          jq -n \
+            --arg version "$VERSION" \
+            --arg sha256 "$(sha256sum "$exe" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c%s "$exe")" \
+            --arg published_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg commit "$GITHUB_SHA" \
+            --slurpfile notes notes.json \
+            '{version:$version, sha256:$sha256, size:$size, published_at:$published_at, commit:$commit, notes:$notes[0]}' \
+            > latest.json
+          cat latest.json
+          sed 's/^/- /' notes.txt > body.md
+          gh release create "build-$VERSION" "$exe" latest.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Sigil $VERSION" --notes-file body.md --latest
+          # Keep the newest ten builds.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | while read -r tag; do gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; done

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+sigil-proto = { path = "crates/proto" }
+sigil-item = { path = "crates/item" }
+sigil-trade = { path = "crates/trade" }
+sigil-ninja = { path = "crates/ninja" }
+sigil-overlay-win = { path = "crates/overlay-win" }
+sigil-vision = { path = "crates/vision" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "http2"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

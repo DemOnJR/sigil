@@ -1,0 +1,2166 @@
+﻿//! The price-check popup, shown right beside the game's item tooltip.
+//!
+//! * a game-style item header (rarity colour, name, base, item level, quality, sockets, DPS);
+//! * the cached exchange price with its 24 h change and a 7-day hourly chart (Sigil API);
+//! * for items priced by their mods: every mod with its tier, a checkbox per mod to use it as
+//!   a trade filter, Exact / Broad (−10%) and a Search button; results show an estimated
+//!   value with a range and a reliability label, plus the cheapest listings.
+//!
+//! One key press → at most one trade search. Further searches only on a Search click.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    App, Bounds, Context, ScrollHandle, StyledImage, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Task, Window, canvas,
+    div, fill, point, prelude::*, px, rgb, rgba, size,
+};
+use sigil_item::{Affix, Item, ModKind, Rarity};
+use sigil_proto::{History, Point, Price, Tier, item_id};
+use sigil_trade::{Estimate, ModFilter, PriceCheck, TradeStatus, currency_name, estimate, suggested_min};
+
+use crate::Services;
+
+enum Load<T> {
+    Loading,
+    Ready(T),
+    Failed(SharedString),
+    Skipped,
+}
+
+/// A finished trade search with every listing converted to exalted.
+struct TradeView {
+    check: PriceCheck,
+    /// Value of each listing in exalted, when its currency has a known price.
+    exalted: Vec<Option<f64>>,
+    estimate: Option<Estimate>,
+    /// Exalted per Divine, to show large values in divines and pick the border tier.
+    divine: Option<f64>,
+    /// Exalted value of each currency seen so far (for listings fetched later).
+    rates: HashMap<String, Option<f64>>,
+}
+
+impl TradeView {
+    fn new(check: PriceCheck, rates: HashMap<String, Option<f64>>) -> Self {
+        let mut view = TradeView { check, exalted: Vec::new(), estimate: None, divine: None, rates };
+        view.reprice();
+        view
+    }
+
+    fn reprice(&mut self) {
+        self.exalted = self
+            .check
+            .listings
+            .iter()
+            .map(|l| self.rates.get(&l.currency).copied().flatten().map(|r| r * l.amount))
+            .collect();
+        let known: Vec<f64> = self.exalted.iter().flatten().copied().collect();
+        self.estimate = estimate(&known, self.check.total);
+        self.divine = self.rates.get("divine").copied().flatten();
+    }
+}
+
+/// Column the listing table is sorted by (locally; sorting never searches again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Price,
+    Seller,
+    Age,
+}
+
+/// Add the exalted value of every currency in `currencies` missing from `rates`,
+/// from the (cached) Sigil price API.
+async fn add_rates(
+    api: &crate::api::PriceApi,
+    league: &str,
+    currencies: impl IntoIterator<Item = String>,
+    rates: &mut HashMap<String, Option<f64>>,
+) {
+    rates.entry("exalted".into()).or_insert(Some(1.0));
+    for currency in currencies.into_iter().chain(["divine".to_owned()]) {
+        if rates.contains_key(&currency) {
+            continue;
+        }
+        let rate = match currency_name(&currency) {
+            Some(name) => api.price(league, item_id(name)).await.ok().flatten().map(|p| f64::from(p.exalted)),
+            None => None,
+        };
+        rates.insert(currency, rate);
+    }
+}
+
+/// A receiver that changes whenever another window comes to the front. The WinEvent hook
+/// behind it is installed once, on first use.
+fn foreground_changes() -> tokio::sync::watch::Receiver<u64> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    CHANGES
+        .get_or_init(|| {
+            let (tx, _) = tokio::sync::watch::channel(0u64);
+            let hook_tx = tx.clone();
+            sigil_overlay_win::watch_foreground(move || hook_tx.send_modify(|n| *n = n.wrapping_add(1)));
+            tx
+        })
+        .subscribe()
+}
+
+/// Min field text per mod for a mode (empty for mods without numbers and for Any).
+fn prefill_mins(item: &Item, mode: Mode) -> Vec<String> {
+    item.mods
+        .iter()
+        .map(|m| mode.tolerance().and_then(|t| suggested_min(m, t)).map(format_bound).unwrap_or_default())
+        .collect()
+}
+
+/// `3m`, `5h`, `2d` since a listing was indexed.
+fn format_age(indexed_at: Option<u64>) -> String {
+    let Some(at) = indexed_at else { return String::new() };
+    match now().saturating_sub(at) {
+        s if s < 3600 => format!("{}m", (s / 60).max(1)),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// Where the player's cursor (and so the game's tooltip) was when the popup was asked for.
+/// Physical screen pixels, as Win32 reports them.
+#[derive(Debug, Clone, Copy)]
+pub struct Anchor {
+    cursor: (i32, i32),
+    game: sigil_overlay_win::Rect,
+    scale: f32,
+}
+
+/// Approximate width of the game's item tooltip as a share of the game's height (the game's
+/// UI scales with its height). The popup keeps at least this far from the cursor.
+const TOOLTIP_W: f32 = 0.46;
+const GAP: f32 = 8.;
+
+impl Anchor {
+    pub fn capture() -> Option<Self> {
+        Some(Self {
+            cursor: sigil_overlay_win::cursor_pos()?,
+            game: sigil_overlay_win::game_rect()?,
+            scale: sigil_overlay_win::game_scale(),
+        })
+    }
+
+    /// Top-left corner (physical pixels) for a popup of `w × h` logical pixels: beyond the
+    /// tooltip, on the side of the game away from the cursor, clamped to the game window.
+    pub fn origin(&self, w: f32, h: f32) -> (i32, i32) {
+        let (w, h) = (w * self.scale, h * self.scale);
+        let g = self.game;
+        let (cx, cy) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let tooltip = g.height as f32 * TOOLTIP_W + GAP * self.scale;
+        let center = g.x as f32 + g.width as f32 / 2.;
+        let x = if cx >= center { cx - tooltip - w } else { cx + tooltip };
+        let y = cy - h * 0.25;
+        let clamp = |v: f32, lo: i32, len: i32, size: f32| v.min((lo + len) as f32 - size).max(lo as f32);
+        (clamp(x, g.x, g.width, w).round() as i32, clamp(y, g.y, g.height, h).round() as i32)
+    }
+
+    /// The same corner in GPUI's logical pixels, for opening the window.
+    pub fn logical_origin(&self, w: f32, h: f32) -> gpui::Point<Pixels> {
+        let (x, y) = self.origin(w, h);
+        point(px(x as f32 / self.scale), px(y as f32 / self.scale))
+    }
+
+    fn max_height(&self) -> f32 {
+        self.game.height as f32 / self.scale * 0.8
+    }
+}
+
+pub struct Panel {
+    item: Item,
+    league: String,
+    services: Services,
+    anchor: Option<Anchor>,
+    price: Load<Option<Price>>,
+    history: Option<History>,
+    /// One flag per `item.mods` entry: use it as a trade filter.
+    chosen: Vec<bool>,
+    /// Whether each mod has a trade stat (unknown mods can't be filters).
+    searchable: Vec<bool>,
+    /// How the Min fields are prefilled: −10%, −50% or Any (no minimum).
+    mode: Mode,
+    /// Min / Max typed (or prefilled) per mod; empty = no bound.
+    mins: Vec<String>,
+    maxs: Vec<String>,
+    /// The Min/Max field being typed in: (mod index, is the Max field).
+    editing: Option<(usize, bool)>,
+    /// Which listings to search (Instant Buyout, In Person, ...); starts at the Settings default.
+    status: TradeStatus,
+    /// The status dropdown is open.
+    status_open: bool,
+    /// Keyboard focus of the popup (key presses go to the field being edited).
+    focus: FocusHandle,
+    trade: Load<TradeView>,
+    /// Another Sigil user's search for the same item, from the API (shown until a live search).
+    shared: Option<(crate::api::SharedCheck, Option<f64>)>,
+    /// Filters changed since the last search.
+    dirty: bool,
+    /// Size last applied to the window (`None` = resize and place on the next frame).
+    applied: Rc<Cell<Option<(f32, f32)>>>,
+    /// The player moved or resized this popup: stop placing it beside the tooltip.
+    user_placed: Rc<Cell<bool>>,
+    /// Extra width / height (logical px) dragged onto the compact size; saved in config.
+    extra: (f32, f32),
+    _resize_task: Option<Task<()>>,
+    /// The trade site asked us to wait until then (rate limit); counts down in the UI.
+    retry_at: Option<std::time::Instant>,
+    _countdown: Option<Task<()>>,
+    _price_task: Task<()>,
+    _search_task: Option<Task<()>>,
+    /// "Load more" fetch in flight (one click → one fetch of 10 listings).
+    more_task: Option<Task<()>>,
+    sort: (SortKey, bool),
+    /// A short note shown in place of a listing's seller: (listing, text, success).
+    row_note: Option<(usize, &'static str, bool)>,
+    /// Whisper being typed into game chat (one at a time: one click → one message).
+    whisper_task: Option<Task<()>>,
+    /// What sits in each socket (`item.socketed_with`, once the rune effects are known, so
+    /// identical runes merged into one line count once per socket).
+    socketed: Vec<Option<String>>,
+    /// Icon file of each of `socketed`, once known.
+    socket_icons: Vec<Option<std::path::PathBuf>>,
+    /// The item's picture (downloaded once, kept on disk) and its size in cells.
+    picture: Option<(std::path::PathBuf, u8, u8)>,
+    _picture_task: Option<Task<()>>,
+    _icons_task: Option<Task<()>>,
+    /// Scroll position of the seller list (it scrolls on its own; drives its scrollbar).
+    list_scroll: ScrollHandle,
+    /// Pinned: stay on screen even when the game is in the background or minimised.
+    /// Kept across Alt+E presses.
+    pinned: bool,
+    /// Hidden because the game left the foreground (and the popup isn't pinned).
+    hidden: bool,
+    /// Native handle of the popup window, learned on the first render.
+    hwnd: Option<sigil_overlay_win::RawHwnd>,
+    /// Wakes only when another window comes to the front (WinEvent hook, no polling).
+    _watch: Task<()>,
+    /// Re-renders once a minute so the freshness dot ages while the popup is open.
+    _ticker: Task<()>,
+}
+
+pub const PANEL_W: f32 = 420.;
+/// Pixels per inventory cell for the card's item picture.
+const PICTURE_CELL: f32 = 30.;
+
+/// How the Min field of each mod is prefilled (default set in Settings → Trade).
+use crate::config::PopupMode as Mode;
+
+/// `28` or `1.5`: what a number field shows.
+fn format_bound(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
+}
+
+/// A typed bound: empty or not a number means "no bound".
+fn parse_bound(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+/// Width of the pinned item card shown to the left of the Evaluate column.
+pub const CARD_W: f32 = 340.;
+
+/// Whether the item gets a pinned card: everything with mods or properties, not currency.
+fn has_card(item: &Item) -> bool {
+    !matches!(item.rarity, Some(Rarity::Currency | Rarity::DivinationCard))
+        && !item.class.contains("Stackable")
+        && (!item.mods.is_empty() || !item.properties.is_empty())
+}
+
+/// Window width for an item: Evaluate column, plus the item card when it has one.
+pub fn window_width(item: &Item) -> f32 {
+    if has_card(item) { CARD_W + PANEL_W } else { PANEL_W }
+}
+pub const PANEL_MIN_H: f32 = 120.;
+const BORDER_W: f32 = 2.;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl Panel {
+    pub fn new(mut item: Item, services: Services, anchor: Option<Anchor>, cx: &mut Context<Self>) -> Self {
+        // A magic item's name wraps its base type: find the base before the first search
+        // (from the base list on disk; the card's picture task refreshes it).
+        if let Some(bases) = crate::api::PriceApi::bases_now(&crate::config::dir()) {
+            item.resolve_magic_base(bases.keys().map(String::as_str));
+        }
+        let league = services.league();
+        let id = item.price_id();
+        let stats = services.stats.get();
+
+        let searchable: Vec<bool> = item
+            .mods
+            .iter()
+            .map(|m| stats.is_none_or(|s| s.lookup(m.kind, &m.template()).is_some()))
+            .collect();
+        // Rares (and other mod-priced items) start with every explicit mod; uniques search by name.
+        let by_mods = !item.priced_by_name();
+        let chosen = item
+            .mods
+            .iter()
+            .zip(&searchable)
+            .map(|(m, ok)| by_mods && *ok && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
+            .collect();
+        let mode = cx.global::<crate::settings::Settings>().0.popup_mode;
+        let mins = prefill_mins(&item, mode);
+        let maxs = vec![String::new(); item.mods.len()];
+
+        // Cached price + history from the Sigil API (one tiny request each).
+        let (s, l) = (services.clone(), league.clone());
+        let price_task = cx.spawn(async move |this, cx| {
+            let api = s.api.clone();
+            let lg = l.clone();
+            let price = s.run(async move { api.price(&lg, id).await }).await;
+            this.update(cx, |p, cx| {
+                p.price = match price {
+                    Some(Ok(v)) => Load::Ready(v),
+                    Some(Err(e)) => Load::Failed(e.to_string().into()),
+                    None => Load::Failed("background runtime stopped".into()),
+                };
+                cx.notify();
+            })
+            .ok();
+            let api = s.api.clone();
+            if let Some(Ok(Some(h))) = s.run(async move { api.history(&l, id).await }).await {
+                this.update(cx, |p, cx| {
+                    p.history = Some(h);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut changes = foreground_changes();
+        let watch = cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this.update(cx, |p, _| p.sync_visibility()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let item_socketed = item.socketed();
+        let mut panel = Self {
+            pinned: false,
+            hidden: false,
+            hwnd: None,
+            _watch: watch,
+            item,
+            league,
+            services,
+            anchor,
+            price: Load::Loading,
+            history: None,
+            chosen,
+            searchable,
+            mode,
+            mins,
+            maxs,
+            editing: None,
+            status: cx.global::<crate::settings::Settings>().0.trade_status,
+            status_open: false,
+            focus: cx.focus_handle(),
+            trade: Load::Skipped,
+            dirty: false,
+            applied: Rc::new(Cell::new(None)),
+            user_placed: Rc::new(Cell::new(false)),
+            extra: {
+                let [w, h] = cx.global::<crate::settings::Settings>().0.popup_extra;
+                (w.max(0.), h.max(0.))
+            },
+            _resize_task: None,
+            retry_at: None,
+            _countdown: None,
+            _price_task: price_task,
+            _search_task: None,
+            shared: None,
+            more_task: None,
+            sort: (SortKey::Price, false),
+            row_note: None,
+            whisper_task: None,
+            list_scroll: ScrollHandle::new(),
+            socketed: item_socketed,
+            picture: None,
+            _picture_task: None,
+            socket_icons: Vec::new(),
+            _icons_task: None,
+            _ticker: ticker,
+        };
+        panel.load_socket_icons(cx);
+        panel.load_picture(cx);
+        // The key press that opened the popup buys exactly one search, and first asks the API
+        // whether another Sigil user ran the same search in the last hour.
+        if panel.wants_trade() {
+            panel.search_shared_first(cx);
+        }
+        panel
+    }
+
+    /// Show another item in the same popup window (resized and placed again for it).
+    pub fn replace(&mut self, item: Item, services: Services, anchor: Option<Anchor>, cx: &mut Context<Self>) {
+        let (pinned, hwnd) = (self.pinned, self.hwnd);
+        *self = Panel::new(item, services, anchor, cx);
+        // The caller raises the window again; the pin survives a new Alt+E.
+        self.pinned = pinned;
+        self.hwnd = hwnd;
+        cx.notify();
+    }
+
+    /// Unpinned, the popup is only on screen while the game (or the popup) is in front:
+    /// alt-tab, a minimised game or the desktop hide it; the game coming back shows it.
+    /// Clicking the popup never takes focus from the game, so it doesn't hide it.
+    fn sync_visibility(&mut self) {
+        let Some(hwnd) = self.hwnd else { return };
+        let show = self.pinned
+            || sigil_overlay_win::is_game_foreground()
+            || sigil_overlay_win::foreground_window() == hwnd;
+        if show && self.hidden {
+            sigil_overlay_win::raise_overlay(hwnd);
+            self.hidden = false;
+        } else if !show && !self.hidden {
+            sigil_overlay_win::hide_window(hwnd);
+            self.hidden = true;
+        }
+    }
+
+    /// Items the exchange can't price: rares and magic items by their mods, uniques by name.
+    fn wants_trade(&self) -> bool {
+        !self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique)
+    }
+
+    /// The mods ticked, with their Min/Max fields.
+    fn chosen_filters(&self) -> Vec<ModFilter> {
+        self
+            .chosen
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c)
+            .map(|(index, _)| ModFilter {
+                index,
+                min: self.mins.get(index).and_then(|s| parse_bound(s)),
+                max: self.maxs.get(index).and_then(|s| parse_bound(s)),
+            })
+            .collect()
+    }
+
+    /// The shared-check key of the search the popup would run now.
+    fn check_key(&self) -> Option<String> {
+        let stats = self.services.stats.get()?;
+        let query = sigil_trade::build_query(&self.item, stats, &self.chosen_filters(), self.status);
+        Some(sigil_trade::check_key(&self.league, &query))
+    }
+
+    /// Show another user's search from the API if there is one from the last hour; otherwise
+    /// search live. Never touches the trade site on a hit.
+    fn search_shared_first(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.check_key() else {
+            self.search(cx);
+            return;
+        };
+        let (league, s) = (self.league.clone(), self.services.clone());
+        self.trade = Load::Loading;
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            let api = s.api.clone();
+            let found = s
+                .run(async move {
+                    let hit = api.shared_check(&league, &key).await?;
+                    let divine = api.price(&league, item_id("Divine Orb")).await.ok().flatten().map(|p| f64::from(p.exalted));
+                    Some((hit, divine))
+                })
+                .await
+                .flatten();
+            this.update(cx, |p, cx| {
+                match found {
+                    Some(hit) => {
+                        p.shared = Some(hit);
+                        p.trade = Load::Skipped;
+                        p.dirty = false;
+                    }
+                    None => {
+                        p.trade = Load::Skipped;
+                        p.search(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The live search on the trade site (Search, Enter, Load sellers).
+    fn search(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.trade, Load::Loading) {
+            return;
+        }
+        let Some(client) = self.services.trade.clone() else {
+            self.trade = Load::Failed("trade search is off in Settings".into());
+            return;
+        };
+        let Some(stats) = self.services.stats.get().cloned() else {
+            self.trade = Load::Failed("trade stat list still loading, try Search again".into());
+            return;
+        };
+        let chosen = self.chosen_filters();
+        let key = sigil_trade::check_key(&self.league, &sigil_trade::build_query(&self.item, &stats, &chosen, self.status));
+        let share = cx.global::<crate::settings::Settings>().0.share_checks;
+        let (item, league, s, status) = (self.item.clone(), self.league.clone(), self.services.clone(), self.status);
+        let api = s.api.clone();
+        self.shared = None;
+        self.trade = Load::Loading;
+        self.dirty = false;
+        self.retry_at = None;
+        self._countdown = None;
+        self.more_task = None;
+        self.row_note = None;
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            let result = s
+                .run(async move {
+                    let check = client.price_check(&league, &item, &stats, &chosen, status).await?;
+                    let mut rates = HashMap::new();
+                    let currencies: Vec<String> = check.listings.iter().map(|l| l.currency.clone()).collect();
+                    add_rates(&api, &league, currencies, &mut rates).await;
+                    Ok::<_, sigil_trade::TradeError>((check, rates))
+                })
+                .await;
+            this.update(cx, |p, cx| {
+                p.trade = match result {
+                    Some(Ok((check, rates))) => {
+                        let view = TradeView::new(check, rates);
+                        // Share the summary (prices and a count, nothing about sellers) so the
+                        // next player with this search doesn't need the trade site.
+                        let converted = view.estimate.is_some() || view.check.total == 0;
+                        if share && converted {
+                            let prices: Vec<f64> = view.exalted.iter().flatten().copied().collect();
+                            let report = crate::api::CheckReport::of(view.estimate.map(|e| e.value), view.check.total, &prices);
+                            let (api, league) = (p.services.api.clone(), p.league.clone());
+                            p.services.rt.spawn(async move { api.report_check(&league, &key, &report).await });
+                        }
+                        Load::Ready(view)
+                    }
+                    Some(Err(sigil_trade::TradeError::RateLimited(wait))) => {
+                        p.start_countdown(wait, cx);
+                        Load::Failed("rate limited".into())
+                    }
+                    Some(Err(e)) => Load::Failed(e.to_string().into()),
+                    None => Load::Failed("background runtime stopped".into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+}
+
+impl Panel {
+    /// Fetch the next 10 listings of the current search (no new search).
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.more_task.is_some() {
+            return;
+        }
+        let (Load::Ready(view), Some(client)) = (&self.trade, self.services.trade.clone()) else { return };
+        if view.check.next_page().is_empty() {
+            return;
+        }
+        let (check, mut rates, league, s) = (view.check.clone(), view.rates.clone(), self.league.clone(), self.services.clone());
+        let api = s.api.clone();
+        self.more_task = Some(cx.spawn(async move |this, cx| {
+            let result = s
+                .run(async move {
+                    let more = client.fetch_more(&check).await?;
+                    let currencies: Vec<String> = more.iter().map(|l| l.currency.clone()).collect();
+                    add_rates(&api, &league, currencies, &mut rates).await;
+                    Ok::<_, sigil_trade::TradeError>((more, rates))
+                })
+                .await;
+            this.update(cx, |p, cx| {
+                p.more_task = None;
+                match (result, &mut p.trade) {
+                    (Some(Ok((more, rates))), Load::Ready(view)) => {
+                        view.check.listings.extend(more);
+                        view.rates = rates;
+                        view.reprice();
+                    }
+                    (Some(Err(e)), _) => tracing::warn!(%e, "could not load more listings"),
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Type a listing's whisper into game chat: one click → one chat message.
+    fn send_whisper(&mut self, row: usize, whisper: String, cx: &mut Context<Self>) {
+        if self.whisper_task.is_some() {
+            return;
+        }
+        self.whisper_task = Some(cx.spawn(async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move { sigil_overlay_win::chat_command(&whisper) })
+                .await;
+            this.update(cx, |p, cx| {
+                p.whisper_task = None;
+                p.row_note = Some(if sent { (row, "Whisper sent", true) } else { (row, "Game not in front: not sent", false) });
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// A 6 px grab zone along an edge (or a 12 px corner) that resizes the popup.
+    fn resize_zone(&self, id: &'static str, right: bool, bottom: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let zone = div().id(id).absolute();
+        let zone = match (right, bottom) {
+            (true, true) => zone.right_0().bottom_0().size(px(12.)).cursor_nwse_resize(),
+            (true, false) => zone.right_0().top_0().bottom(px(12.)).w(px(6.)).cursor_col_resize(),
+            _ => zone.left_0().bottom_0().right(px(12.)).h(px(6.)).cursor_row_resize(),
+        };
+        zone.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |p, _, _, cx| {
+                cx.stop_propagation();
+                p.start_resize(right, bottom, cx);
+            }),
+        )
+    }
+
+    /// Follow the mouse until the button is released: the drag grows the Evaluate column
+    /// (width) and the seller list (height); the window fits itself around them. Never
+    /// smaller than the compact size. The size is remembered in config.
+    fn start_resize(&mut self, right: bool, bottom: bool, cx: &mut Context<Self>) {
+        self.user_placed.set(true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<(i32, i32)>>();
+        let end = tx.clone();
+        sigil_overlay_win::track_drag(
+            move |dx, dy| {
+                tx.send(Some((dx, dy))).ok();
+            },
+            move || {
+                end.send(None).ok();
+            },
+        );
+        let (start, scale) = (self.extra, sigil_overlay_win::game_scale().max(0.5));
+        self._resize_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.recv().await {
+                let done = msg.is_none();
+                let alive = this.update(cx, |p, cx| {
+                    if let Some((dx, dy)) = msg {
+                        if right {
+                            p.extra.0 = (start.0 + dx as f32 / scale).clamp(0., 700.);
+                        }
+                        if bottom {
+                            p.extra.1 = (start.1 + dy as f32 / scale).clamp(0., 900.);
+                        }
+                        cx.notify();
+                    } else {
+                        let extra = [p.extra.0.round(), p.extra.1.round()];
+                        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                            s.0.popup_extra = extra;
+                            s.0.save();
+                        });
+                    }
+                });
+                if alive.is_err() || done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Show "retry in N s", counting down once a second until the wait is over.
+    fn start_countdown(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let at = std::time::Instant::now() + wait;
+        self.retry_at = Some(at);
+        self._countdown = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if this.update(cx, |_, cx| cx.notify()).is_err() || left.is_zero() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Look up icons for the named runes / soul cores / idols in the sockets (catalog and
+    /// images are cached on disk, so this is network-free after the first time).
+    /// The card's picture: a unique's own from the catalog, else its base type's (`/v1/bases`).
+    /// Missing pictures leave no gap.
+    fn load_picture(&mut self, cx: &mut Context<Self>) {
+        if !has_card(&self.item) {
+            return;
+        }
+        let (s, league, item) = (self.services.clone(), self.league.clone(), self.item.clone());
+        let api = s.api.clone();
+        self._picture_task = Some(cx.spawn(async move |this, cx| {
+            let found = s
+                .run(async move {
+                    let dir = crate::config::dir();
+                    let bases = api.bases(&dir).await.ok();
+                    let unique = match (item.rarity, &item.name) {
+                        (Some(Rarity::Unique), Some(name)) => api.unique_art(&league, &dir).await.ok().and_then(|m| m.get(name).cloned()),
+                        _ => None,
+                    };
+                    let mut base = item.clone();
+                    if let Some(b) = &bases {
+                        base.resolve_magic_base(b.keys().map(String::as_str));
+                    }
+                    let art = unique.or_else(|| bases.as_ref()?.get(&base.base).cloned())?;
+                    let file = api.icon_file(&art.icon, &dir).await.ok()?;
+                    Some((file, art.w, art.h))
+                })
+                .await
+                .flatten();
+            if found.is_some() {
+                this.update(cx, |p, cx| {
+                    p.picture = found;
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn load_socket_icons(&mut self, cx: &mut Context<Self>) {
+        if !self.item.mods.iter().any(|m| m.kind == ModKind::Rune) {
+            return;
+        }
+        let (s, league, item) = (self.services.clone(), self.league.clone(), self.item.clone());
+        let api = s.api.clone();
+        self._icons_task = Some(cx.spawn(async move |this, cx| {
+            let found = s
+                .run(async move {
+                    let dir = crate::config::dir();
+                    // Count identical runes the game merged into one line.
+                    let names = match api.socketable_effects(&league, &dir).await {
+                        Ok(effects) => item.socketed_with(&effects),
+                        Err(_) => item.socketed(),
+                    };
+                    let Ok(urls) = api.socketable_icons(&league, &dir).await else { return (names, Vec::new()) };
+                    let mut files = Vec::new();
+                    for name in &names {
+                        let url = name.as_ref().and_then(|n| urls.get(n));
+                        files.push(match url {
+                            Some(url) => api.icon_file(url, &dir).await.ok(),
+                            None => None,
+                        });
+                    }
+                    (names, files)
+                })
+                .await;
+            let Some((names, files)) = found else { return };
+            this.update(cx, |p, cx| {
+                p.socketed = names;
+                p.socket_icons = files;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Start typing in a Min/Max field: the popup takes the keyboard (otherwise the keys
+    /// would go to the game and move the character).
+    fn start_editing(&mut self, row: usize, is_max: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = Some((row, is_max));
+        window.focus(&self.focus, cx);
+        if let Some(h) = self.hwnd {
+            sigil_overlay_win::focus_window(h);
+        }
+        cx.notify();
+    }
+
+    /// Stop typing and hand the keyboard back to the game.
+    fn stop_editing(&mut self) {
+        if self.editing.take().is_some() {
+            if let Some(game) = sigil_overlay_win::game_window() {
+                sigil_overlay_win::focus_window(game);
+            }
+        }
+    }
+
+    /// Digits, `.` and `-` type; Backspace deletes; Tab moves to the next field;
+    /// Enter searches; Escape stops editing.
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some((row, is_max)) = self.editing else { return };
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                self.stop_editing();
+                self.search(cx);
+            }
+            "escape" => self.stop_editing(),
+            "tab" => {
+                let back = event.keystroke.modifiers.shift;
+                self.editing = Some(self.next_field(row, is_max, back));
+            }
+            "backspace" => {
+                if let Some(text) = self.field_mut(row, is_max) {
+                    text.pop();
+                }
+                self.edited(row);
+            }
+            _ => {
+                let typed = event.keystroke.key_char.as_deref().unwrap_or("");
+                if !typed.is_empty() && typed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
+                    if let Some(text) = self.field_mut(row, is_max) {
+                        if text.len() < 9 {
+                            text.push_str(typed);
+                        }
+                    }
+                    self.edited(row);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn field_mut(&mut self, row: usize, is_max: bool) -> Option<&mut String> {
+        if is_max { self.maxs.get_mut(row) } else { self.mins.get_mut(row) }
+    }
+
+    /// A typed bound makes the mod a filter and marks the filters as changed.
+    fn edited(&mut self, row: usize) {
+        if let Some(c) = self.chosen.get_mut(row) {
+            *c = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Next (or previous) Min/Max field among searchable mods, wrapping around.
+    fn next_field(&self, row: usize, is_max: bool, back: bool) -> (usize, bool) {
+        let fields: Vec<(usize, bool)> = (0..self.item.mods.len())
+            .filter(|i| self.searchable.get(*i).copied().unwrap_or(false))
+            .flat_map(|i| [(i, false), (i, true)])
+            .collect();
+        let Some(at) = fields.iter().position(|f| *f == (row, is_max)) else { return (row, is_max) };
+        let n = fields.len();
+        fields[if back { (at + n - 1) % n } else { (at + 1) % n }]
+    }
+
+    /// A small number field (Min or Max) for one mod.
+    fn bound_field(&self, row: usize, is_max: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = if is_max { &self.maxs[row] } else { &self.mins[row] };
+        let active = self.editing == Some((row, is_max));
+        div()
+            .id(("bound", row * 2 + usize::from(is_max)))
+            .w(px(42.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .px_1()
+            .rounded_sm()
+            .text_xs()
+            .bg(rgba(0x00000040))
+            .border_1()
+            .border_color(if active { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
+            .cursor_text()
+            .when(text.is_empty() && !active, |d| d.text_color(rgba(0xffffff30)).child(if is_max { "max" } else { "min" }))
+            .when(!text.is_empty(), |d| d.text_color(rgb(TEXT)).child(text.clone()))
+            .when(active, |d| d.child(div().ml_px().w(px(1.)).h(px(12.)).bg(rgb(ACCENT))))
+            .on_click(cx.listener(move |p, _, window, cx| {
+                cx.stop_propagation();
+                p.start_editing(row, is_max, window, cx);
+            }))
+    }
+
+    /// Listing indices in the chosen column order.
+    fn sorted_listings(&self, view: &TradeView) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..view.check.listings.len()).collect();
+        let (key, descending) = self.sort;
+        let l = &view.check.listings;
+        match key {
+            // Unknown currencies go last; ties keep the trade site's order.
+            SortKey::Price => order.sort_by(|&a, &b| {
+                let v = |i: usize| view.exalted.get(i).copied().flatten().unwrap_or(f64::INFINITY);
+                v(a).total_cmp(&v(b))
+            }),
+            SortKey::Seller => order.sort_by_key(|&i| l[i].seller.to_lowercase()),
+            // Newest first.
+            SortKey::Age => order.sort_by_key(|&i| std::cmp::Reverse(l[i].indexed_at().unwrap_or(0))),
+        }
+        if descending {
+            order.reverse();
+        }
+        order
+    }
+
+    fn render_listings(&self, view: &TradeView, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = |id: &'static str, label: &'static str, key: SortKey| {
+            let (current, descending) = self.sort;
+            let arrow = if current == key { if descending { " ↓" } else { " ↑" } } else { "" };
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(if current == key { rgb(TEXT) } else { rgb(MUTED) })
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .child(format!("{label}{arrow}"))
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    p.sort = if p.sort.0 == key { (key, !p.sort.1) } else { (key, false) };
+                    cx.notify();
+                }))
+        };
+        let head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .pb_1()
+            .text_xs()
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .child(div().w(px(118.)).flex_shrink_0().child(header("sort-price", "Price", SortKey::Price)))
+            .child(div().flex_1().min_w(px(0.)).child(header("sort-seller", "Seller", SortKey::Seller)))
+            .child(div().w(px(34.)).flex_shrink_0().child(header("sort-age", "Listed", SortKey::Age)))
+            .child(div().w(px(56.)).flex_shrink_0());
+
+        let rows = self.sorted_listings(view).into_iter().map(|i| {
+            let l = &view.check.listings[i];
+            let ex = view.exalted.get(i).copied().flatten().filter(|_| l.currency != "exalted");
+            let whisper = l.whisper.clone();
+            let send = l.whisper.clone();
+            let link = view.check.seller_url(&l.seller);
+            let note = self.row_note.filter(|(row, _, _)| *row == i);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .py_0p5()
+                .rounded_md()
+                .hover(|s| s.bg(rgba(SURFACE)))
+                .child(
+                    div()
+                        .w(px(118.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_baseline()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} {}", format_amount(l.amount), l.currency)))
+                        .when_some(ex, |d, ex| d.child(div().text_xs().text_color(rgb(MUTED)).child(format!("≈{}", format_exalted(ex as f32))))),
+                )
+                // Click the seller: copy the trade whisper, ready to paste in game chat.
+                .child(
+                    div()
+                        .id(("seller", i))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .truncate()
+                        .when(whisper.is_some(), |d| d.cursor_pointer().hover(|s| s.text_color(rgb(ACCENT))))
+                        .text_color(match note {
+                            Some((_, _, true)) => rgb(UP),
+                            Some((_, _, false)) => rgb(DOWN),
+                            None => rgb(TEXT),
+                        })
+                        .child(note.map_or_else(|| l.seller.clone(), |(_, text, _)| text.to_owned()))
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            if let Some(w) = &whisper {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(w.clone()));
+                                p.row_note = Some((i, "Whisper copied", true));
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(div().w(px(34.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(format_age(l.indexed_at())))
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .gap_1()
+                        // One click → one chat message (the whisper), like the hideout key.
+                        // Message icon: sends the listing's "Hi, I would like to buy your …"
+                        // whisper to the seller. Instant Buyout listings come without a whisper
+                        // (they're bought on the trade site), so those rows show no icon.
+                        .child(match send {
+                            Some(w) => div()
+                                .id(("send", i))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff14)))
+                                .child(message_icon(true))
+                                .on_click(cx.listener(move |p, _, _, cx| p.send_whisper(i, w.clone(), cx))),
+                            None => div().id(("send", i)).size(px(20.)),
+                        })
+                        // This seller's listings on the trade website (Travel to Hideout is there).
+                        .child(
+                            div()
+                                .id(("site", i))
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff14)))
+                                .child("↗")
+                                .on_click(move |_, _, cx: &mut App| cx.open_url(&link)),
+                        ),
+                )
+        });
+
+        let remaining = view.check.next_page().len();
+        let loading = self.more_task.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .child(head)
+            // The list scrolls on its own (about 7 rows) under the fixed header row; a wheel
+            // over it never scrolls the whole popup, and a thin bar shows where you are.
+            .child(
+                div()
+                    .relative()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("listings")
+                            .max_h(px(LIST_MAX_H + self.extra.1))
+                            .pr_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .child(div().flex().flex_col().children(rows)),
+                    )
+                    .child(scrollbar(self.list_scroll.clone())),
+            )
+            .when(remaining > 0, |d| {
+                d.child(
+                    div()
+                        .id("load-more")
+                        .mt_1()
+                        .py_1()
+                        .rounded_md()
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .bg(rgba(SURFACE))
+                        .text_color(if loading { rgb(MUTED) } else { rgb(TEXT) })
+                        .when(!loading, |d| d.cursor_pointer().hover(|s| s.bg(rgba(0xffffff14))))
+                        .child(if loading {
+                            "Loading…".to_owned()
+                        } else {
+                            format!("Load {remaining} more ({} of {} shown)", view.check.listings.len(), view.check.hashes.len())
+                        })
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.load_more(cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .mt_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Click a seller to copy the whisper · the message icon sends it in game chat · ↗ opens their listings on the trade site"),
+            )
+    }
+}
+
+const BG: u32 = 0x111318f2;
+const SURFACE: u32 = 0xffffff0a;
+const BORDER: u32 = 0xffffff1f;
+const MUTED: u32 = 0x8b90a0;
+const TEXT: u32 = 0xe8eaf0;
+const ACCENT: u32 = 0x7aa2ff;
+const UP: u32 = 0x5fd39a;
+const DOWN: u32 = 0xff7a7a;
+const IMPLICIT: u32 = 0x8888ff;
+
+fn rarity_color(r: Option<Rarity>) -> Hsla {
+    rgb(match r {
+        Some(Rarity::Magic) => 0x8888ff,
+        Some(Rarity::Rare) => 0xffff77,
+        Some(Rarity::Unique) => 0xaf6025,
+        Some(Rarity::Currency) => 0xaa9e82,
+        Some(Rarity::Gem) => 0x1ba29b,
+        _ => TEXT,
+    })
+    .into()
+}
+
+/// T1 gold, T2 purple, T3 blue, lower tiers grey (the same palette as the value tiers).
+fn mod_tier_color(tier: u8) -> u32 {
+    match tier {
+        1 => Tier::Top.color(),
+        2 => Tier::High.color(),
+        3 => Tier::Mid.color(),
+        _ => Tier::Junk.color(),
+    }
+}
+
+pub fn format_exalted(ex: f32) -> String {
+    match ex {
+        v if v >= 100.0 => format!("{v:.0} ex"),
+        v if v >= 1.0 => format!("{v:.1} ex"),
+        v => format!("{v:.2} ex"),
+    }
+}
+
+fn format_amount(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.2}").trim_end_matches('0').to_owned() }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hwnd.is_none() {
+            self.hwnd = crate::hwnd(window);
+        }
+        // Measure the content's natural height and fit the window to it (up to 80% of the
+        // game's height; past that the content scrolls), then place it beside the tooltip.
+        let applied = self.applied.clone();
+        let anchor = self.anchor;
+        let max_h = anchor.map_or(720., |a| a.max_height()).max(PANEL_MIN_H);
+        let card = has_card(&self.item);
+        let width = window_width(&self.item) + self.extra.0;
+        let user_placed = self.user_placed.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let wanted = f32::from(bounds.size.height).clamp(PANEL_MIN_H, max_h).ceil();
+                if applied.get().is_none_or(|(w, h)| (h - wanted).abs() > 1. || (w - width).abs() > 1.) {
+                    applied.set(Some((width, wanted)));
+                    window.on_next_frame(move |window, _| {
+                        window.resize(size(px(width), px(wanted)));
+                        // Beside the tooltip, until the player moves or resizes the popup.
+                        if user_placed.get() {
+                            return;
+                        }
+                        if let (Some(a), Some(hwnd)) = (anchor, crate::hwnd(window)) {
+                            let (x, y) = a.origin(width, wanted);
+                            sigil_overlay_win::move_window(hwnd, x, y);
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let evaluate = div()
+            .w(px(PANEL_W + self.extra.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .bg(rgba(BG))
+            .border(px(BORDER_W))
+            .border_color(self.border())
+            .when(card, |d| d.rounded_r_xl())
+            .when(!card, |d| d.rounded_xl())
+            .child(self.render_header(cx))
+            .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price()))
+            .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
+            .when(self.wants_trade() && !self.item.mods.is_empty(), |d| d.child(self.render_mods(cx)))
+            .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Sigil isn't affiliated with or endorsed by Grinding Gear Games."),
+            );
+
+        // One window, two touching columns: the pinned item card (the game hides its own
+        // tooltip once the mouse leaves the item) and the Evaluate column. They open, move
+        // and close together. The row's natural height is what `measure` sees.
+        let row = div()
+            .relative()
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            // Each column keeps its own height: the card ends where its text ends.
+            .items_start()
+            .child(measure)
+            .when(card, |d| d.child(self.render_card()))
+            .child(evaluate);
+
+        div()
+            .size_full()
+            .rounded_xl()
+            .overflow_hidden()
+            .text_sm()
+            .text_color(rgb(TEXT))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|p, event: &KeyDownEvent, _, cx| p.on_key(event, cx)))
+            .child(div().id("scroll").size_full().overflow_y_scroll().child(row))
+            // Resize from the right edge, the bottom edge or the bottom-right corner.
+            .child(self.resize_zone("resize-right", true, false, cx))
+            .child(self.resize_zone("resize-bottom", false, true, cx))
+            .child(self.resize_zone("resize-corner", true, true, cx))
+    }
+}
+
+impl Panel {
+    /// Value-tier colour from the exchange price or the trade estimate, neutral otherwise.
+    fn border(&self) -> Hsla {
+        if let Load::Ready(Some(p)) = &self.price {
+            return rgb(p.tier().color()).into();
+        }
+        if let Load::Ready(TradeView { estimate: Some(e), divine: Some(d), .. }) = &self.trade {
+            return rgb(Tier::of(e.value as f32, (e.value / d) as f32).color()).into();
+        }
+        rgba(BORDER).into()
+    }
+
+    /// Item name block in the game's style: rarity-coloured, centred, on a tinted band.
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = &self.item;
+        let color = rarity_color(item.rarity);
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(l) = item.item_level {
+            facts.push(format!("Item Level {l}"));
+        }
+        if let Some(q) = item.quality.filter(|q| *q > 0) {
+            facts.push(format!("Quality +{q}%"));
+        }
+        if item.sockets > 0 {
+            facts.push(format!("{} socket{}", item.sockets, if item.sockets == 1 { "" } else { "s" }));
+        }
+        if let Some(n) = item.stack_size.filter(|n| *n > 1) {
+            facts.push(format!("Stack {n}"));
+        }
+        facts.push(self.league.clone());
+
+        let name_line = |text: String| {
+            div().w_full().flex().justify_center().text_color(color).font_weight(FontWeight::SEMIBOLD).child(text)
+        };
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_0p5()
+            .px_8()
+            .py_1p5()
+            .rounded_lg()
+            .bg(color.opacity(0.08))
+            .border_b_1()
+            .border_color(color.opacity(0.45))
+            // Drag the header to move the popup.
+            .cursor_move()
+            .on_mouse_down(MouseButton::Left, {
+                let user_placed = self.user_placed.clone();
+                move |_, window, _| {
+                    if let Some(h) = crate::hwnd(window) {
+                        user_placed.set(true);
+                        sigil_overlay_win::drag_window(h);
+                    }
+                }
+            })
+            // With the item card beside it, the card already shows the name and base.
+            .when(!has_card(item), |d| {
+                d.when_some(item.name.clone(), |d, n| d.child(name_line(n).text_base())).child(name_line(item.base.clone()))
+            })
+            .child(div().text_xs().text_color(rgb(MUTED)).child(facts.join(" · ")))
+            .when(item.corrupted, |d| d.child(div().text_xs().text_color(rgb(0xd20000)).child("Corrupted")))
+            .when(item.unidentified, |d| d.child(div().text_xs().text_color(rgb(DOWN)).child("Unidentified")))
+            .when_some(item.dps().filter(|d| d.total() > 0.), |d, dps| {
+                let stat = |label: &'static str, v: f64, c: u32| {
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(div().text_color(rgb(MUTED)).child(label))
+                        .child(div().text_color(rgb(c)).font_weight(FontWeight::MEDIUM).child(format!("{v:.1}")))
+                };
+                d.child(
+                    div()
+                        .mt_1()
+                        .flex()
+                        .gap_3()
+                        .text_xs()
+                        .child(stat("pDPS", dps.physical, TEXT))
+                        .when(dps.elemental > 0., |d| d.child(stat("eDPS", dps.elemental, 0x7aa2ff)))
+                        .when(dps.chaos > 0., |d| d.child(stat("Chaos", dps.chaos, 0xd06cff)))
+                        .child(stat("DPS", dps.total(), Tier::Top.color())),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    // Pin: keep the popup on screen when the game is in the background.
+                    .child(
+                        div()
+                            .id("pin")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(self.pinned, |d| d.bg(rgb(ACCENT).opacity(0.22)))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pin_icon(self.pinned))
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.pinned = !p.pinned;
+                                p.sync_visibility();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("close")
+                            .px_2()
+                            .rounded_md()
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(TEXT)))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child("✕")
+                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    ),
+            )
+    }
+
+    /// One circle per socket: the socketed item's icon when known, a generic rune glyph for
+    /// a filled socket of unknown content, a dim outline for an empty one.
+    fn render_sockets(&self) -> impl IntoElement {
+        let filled = &self.socketed;
+        let slot = |i: usize| {
+            let base = div().size(px(20.)).flex_shrink_0().rounded_full().flex().items_center().justify_center();
+            match (filled.get(i), self.socket_icons.get(i).cloned().flatten()) {
+                (Some(_), Some(icon)) => base.bg(rgba(0x00000060)).border_1().border_color(rgb(0x8a7a52)).child(
+                    gpui::img(icon).size(px(18.)).rounded_full(),
+                ),
+                (Some(_), None) => base
+                    .bg(rgb(0x2a2418))
+                    .border_1()
+                    .border_color(rgb(0x8a7a52))
+                    .child(div().size(px(7.)).rounded_sm().bg(rgb(0xc8a860))),
+                (None, _) => base.border_1().border_color(rgba(0xffffff26)),
+            }
+        };
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap_1()
+            .py_0p5()
+            .child(div().text_color(rgb(MUTED)).mr_1().child("Sockets:"))
+            .children((0..self.item.sockets as usize).map(slot))
+    }
+
+    /// A copy of the game's tooltip from the advanced copy: properties, implicits, and every
+    /// mod with its roll range, Prefix/Suffix in the margin and its tier at the end.
+    fn render_card(&self) -> impl IntoElement {
+        let item = &self.item;
+        let color = rarity_color(item.rarity);
+        let separator = || div().my_1p5().h(px(1.)).w_full().bg(color.opacity(0.35));
+        let centered = |text: String| div().w_full().flex().justify_center().child(text);
+
+        let property = |line: &String| {
+            let (key, value) = line.split_once(": ").unwrap_or((line.as_str(), ""));
+            let augmented = value.contains("(augmented)");
+            let value = value.replace(" (augmented)", "");
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .gap_1()
+                .child(div().text_color(rgb(MUTED)).child(format!("{key}:")))
+                .child(div().text_color(if augmented { rgb(IMPLICIT) } else { rgb(TEXT) }).child(value))
+        };
+        let (requirements, properties): (Vec<&String>, Vec<&String>) = item
+            .properties
+            .iter()
+            .filter(|l| !l.starts_with("Item Level") && !l.starts_with("Sockets"))
+            .partition(|l| l.starts_with("Requires"));
+
+        let mut card = div()
+            .w(px(CARD_W))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .p_2p5()
+            .text_xs()
+            .bg(rgba(0x0b0c10f5))
+            .border(px(BORDER_W))
+            .border_r_0()
+            .border_color(color.opacity(0.55))
+            .rounded_l_xl()
+            // Drag the card to move the popup too.
+            .on_mouse_down(MouseButton::Left, {
+                let user_placed = self.user_placed.clone();
+                move |_, window, _| {
+                    if let Some(h) = crate::hwnd(window) {
+                        user_placed.set(true);
+                        sigil_overlay_win::drag_window(h);
+                    }
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(color.opacity(0.1))
+                    .text_color(color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_sm()
+                    .when_some(item.name.clone(), |d, n| d.child(centered(n)))
+                    .child(centered(item.base.clone())),
+            )
+            .child(div().mt_1().w_full().flex().justify_center().text_color(rgb(MUTED)).child(item.class.clone()))
+            // The item's picture at its inventory size (30 px a cell), whole, never cropped.
+            .when_some(self.picture.clone(), |d, (file, w, h)| {
+                d.child(
+                    div().w_full().flex().justify_center().pt_2().child(
+                        gpui::img(file)
+                            .w(px(f32::from(w) * PICTURE_CELL))
+                            .h(px(f32::from(h) * PICTURE_CELL))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+                )
+            });
+
+        if !properties.is_empty() {
+            card = card.child(separator()).children(properties.into_iter().map(property));
+        }
+        if !requirements.is_empty() || item.item_level.is_some() || item.sockets > 0 {
+            card = card
+                .child(separator())
+                .when_some(item.item_level, |d, l| d.child(property(&format!("Item Level: {l}"))))
+                .children(requirements.into_iter().map(property))
+                .when(item.sockets > 0, |d| d.child(self.render_sockets()));
+        }
+
+        let mod_line = |m: &sigil_item::Mod, text_color: u32| {
+            let margin = match m.affix {
+                Some(Affix::Prefix) => "Prefix",
+                Some(Affix::Suffix) => "Suffix",
+                None => "",
+            };
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .py_0p5()
+                .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(MUTED)).opacity(0.8).child(margin))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(text_color)).child(m.display.clone()))
+                .child(div().w(px(22.)).flex_shrink_0().flex().justify_end().when_some(m.tier, |d, t| {
+                    d.child(
+                        div()
+                            .px_0p5()
+                            .rounded_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(mod_tier_color(t)))
+                            .bg(rgb(mod_tier_color(t)).opacity(0.14))
+                            .child(format!("T{t}")),
+                    )
+                }))
+        };
+        let groups: [(&[ModKind], u32); 3] = [
+            (&[ModKind::Enchant, ModKind::Rune], 0xb4b4ff),
+            (&[ModKind::Implicit], IMPLICIT),
+            (&[ModKind::Explicit, ModKind::Fractured, ModKind::Desecrated, ModKind::Crafted], IMPLICIT),
+        ];
+        for (kinds, text_color) in groups {
+            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| kinds.contains(&m.kind)).collect();
+            if !mods.is_empty() {
+                card = card.child(separator()).children(mods.into_iter().map(|m| {
+                    let c = match m.kind {
+                        ModKind::Fractured => 0xa29162,
+                        ModKind::Desecrated => 0xb4524b,
+                        _ => text_color,
+                    };
+                    mod_line(m, c)
+                }));
+            }
+        }
+        if item.corrupted || item.unidentified {
+            card = card
+                .child(separator())
+                .when(item.corrupted, |d| d.child(centered("Corrupted".into()).text_color(rgb(0xd20000))))
+                .when(item.unidentified, |d| d.child(centered("Unidentified".into()).text_color(rgb(DOWN))));
+        }
+        card
+    }
+
+    fn render_price(&self) -> impl IntoElement {
+        let body = match &self.price {
+            Load::Loading => div().text_color(rgb(MUTED)).child("Loading price…"),
+            Load::Failed(e) => div().text_color(rgb(DOWN)).child(format!("Price API: {e}")),
+            Load::Skipped | Load::Ready(None) => div().text_xs().text_color(rgb(MUTED)).child(
+                if self.item.rarity == Some(Rarity::Unique) {
+                    "No cached price for this unique: search live listings below."
+                } else if self.item.priced_by_name() {
+                    "No exchange trades for this item yet."
+                } else {
+                    "Priced by its modifiers: pick the ones that matter and search."
+                },
+            ),
+            Load::Ready(Some(p)) => {
+                let change = p.change * 100.0;
+                let age_min = now().saturating_sub(p.as_of) / 60;
+                let fresh = p.freshness(now());
+                let source = match p.source {
+                    sigil_proto::Source::Exchange => "Currency Exchange",
+                    sigil_proto::Source::Ninja => "poe.ninja",
+                };
+                let window = if p.source == sigil_proto::Source::Ninja { "7d" } else { "24h" };
+                let qty = self.item.stack_size.unwrap_or(1).max(1) as f32;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(format_exalted(p.exalted)))
+                            .child(div().text_color(rgb(MUTED)).child(format!("{:.4} div", p.divine)))
+                            .child(
+                                div()
+                                    .text_color(rgb(if change >= 0.0 { UP } else { DOWN }))
+                                    .child(format!("{change:+.1}% {window}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(div().size(px(7.)).rounded_full().bg(rgb(fresh.color())))
+                            .child(format!("Updated {age_min} min ago · {source}")),
+                    )
+                    // The volume is Currency Exchange volume; poe.ninja prices have none to show.
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(match (p.source, qty > 1.0) {
+                        (sigil_proto::Source::Ninja, true) => format!("Stack of {qty}: {}", format_exalted(p.exalted * qty)),
+                        (sigil_proto::Source::Ninja, false) => "Priced by poe.ninja".to_owned(),
+                        (_, true) => {
+                            format!("Stack of {qty}: {} · {} traded in 24 h", format_exalted(p.exalted * qty), p.volume)
+                        }
+                        (_, false) => format!("{} traded through the Currency Exchange in 24 h", p.volume),
+                    }))
+            }
+        };
+        div().child(body)
+    }
+
+    /// Every mod with its tier and a checkbox that makes it a search filter.
+    fn render_mods(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap_0p5();
+        let mut last_kind = None;
+        for (i, m) in self.item.mods.iter().enumerate() {
+            let searchable = self.searchable.get(i).copied().unwrap_or(false);
+            let checked = self.chosen.get(i).copied().unwrap_or(false);
+            // A thin rule between implicits and the explicit block, like the game's separators.
+            if last_kind.is_some_and(|k| (k == ModKind::Explicit) != (m.kind == ModKind::Explicit)) {
+                list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
+            }
+            last_kind = Some(m.kind);
+            let text_color = match m.kind {
+                _ if !searchable => rgb(MUTED),
+                ModKind::Explicit => rgb(TEXT),
+                ModKind::Implicit | ModKind::Rune | ModKind::Enchant => rgb(IMPLICIT),
+                ModKind::Fractured => rgb(0xa29162),
+                ModKind::Desecrated => rgb(0xb4524b),
+                ModKind::Crafted => rgb(0xb4b4ff),
+            };
+            let badge = match (m.tier, m.kind) {
+                (Some(t), _) => Some((format!("T{t}"), mod_tier_color(t))),
+                (None, ModKind::Implicit) => Some(("imp".to_owned(), MUTED)),
+                (None, ModKind::Rune) => Some(("rune".to_owned(), MUTED)),
+                (None, ModKind::Enchant) => Some(("ench".to_owned(), MUTED)),
+                _ => None,
+            };
+            let affix = match m.affix {
+                Some(Affix::Prefix) => "P",
+                Some(Affix::Suffix) => "S",
+                None => "",
+            };
+            list = list.child(
+                div()
+                    .id(("mod", i))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .when(searchable, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))).on_click(cx.listener(move |p, _, _, cx| {
+                            if let Some(c) = p.chosen.get_mut(i) {
+                                *c = !*c;
+                                p.dirty = true;
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(checkbox(checked, searchable))
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .when_some(badge, |d, (label, color)| {
+                                d.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(color))
+                                        .bg(rgb(color).opacity(0.14))
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).text_color(text_color).child(m.text.clone()))
+                    .child(div().w(px(10.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(affix))
+                    .when(searchable, |d| d.child(self.bound_field(i, false, cx)).child(self.bound_field(i, true, cx)))
+                    .when(!searchable, |d| d.child(div().w(px(92.)).flex_shrink_0())),
+            );
+        }
+        let head = div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .pr_1p5()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(div().w(px(42.)).flex().justify_center().child("Min"))
+            .child(div().w(px(42.)).flex().justify_center().child("Max"));
+        div().flex().flex_col().gap_0p5().child(head).child(list)
+    }
+
+    /// Exact / Broad toggle and the Search button.
+    /// The listing-status dropdown: a compact button; its options open below the controls.
+    fn render_status_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.status_open;
+        div()
+            .id("status")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_lg()
+            .text_xs()
+            .cursor_pointer()
+            .bg(rgba(SURFACE))
+            .border_1()
+            .border_color(if open { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
+            .text_color(rgb(TEXT))
+            .hover(|s| s.bg(rgba(0xffffff14)))
+            .child(short_status(self.status))
+            .child(chevron(open))
+            .on_click(cx.listener(|p, _, _, cx| {
+                p.status_open = !p.status_open;
+                cx.notify();
+            }))
+    }
+
+    fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .p_0p5()
+            .rounded_lg()
+            .bg(rgba(SURFACE))
+            .border_1()
+            .border_color(rgba(BORDER))
+            .children(TradeStatus::ALL.map(|status| {
+                let on = status == self.status;
+                div()
+                    .id(status.id())
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if on { rgb(ACCENT) } else { rgb(TEXT) })
+                    .hover(|s| s.bg(rgba(0xffffff14)))
+                    .child(status.label())
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        if p.status != status {
+                            p.status = status;
+                            p.dirty = true;
+                        }
+                        p.status_open = false;
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let segment = |id: &'static str, mode: Mode| {
+            let active = self.mode == mode;
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgba(0xffffff1a)).text_color(rgb(TEXT)))
+                .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
+                .child(mode.label())
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    if p.mode != mode {
+                        // A new mode refills every Min; typed Max values stay.
+                        p.mode = mode;
+                        p.mins = prefill_mins(&p.item, mode);
+                        p.dirty = true;
+                        cx.notify();
+                    }
+                }))
+        };
+        let busy = matches!(self.trade, Load::Loading);
+        let enabled = !busy && self.services.trade.is_some();
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .p_0p5()
+                    .rounded_lg()
+                    .bg(rgba(SURFACE))
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .child(segment("minus10", Mode::Minus10))
+                    .child(segment("minus50", Mode::Minus50))
+                    .child(segment("any", Mode::Any)),
+            )
+            .child(div().flex_1())
+            .child(self.render_status_button(cx))
+            .child(
+                div()
+                    .id("search")
+                    .px_4()
+                    .py_1p5()
+                    .rounded_lg()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .bg(if self.dirty { rgb(ACCENT) } else { rgb(0xe8eaf0) })
+                            .text_color(rgb(0x111318))
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.search(cx);
+                                cx.notify();
+                            }))
+                    })
+                    .when(!enabled, |d| d.bg(rgba(SURFACE)).text_color(rgb(MUTED)))
+                    .child(if busy { "Searching…" } else { "Search" }),
+            );
+        div().flex().flex_col().gap_1().child(row).when(self.status_open, |d| d.child(self.render_status_menu(cx)))
+    }
+
+    fn render_trade(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.trade {
+            Load::Skipped => match &self.shared {
+                Some((shared, divine)) => self.render_shared(shared, *divine, cx),
+                None => div(),
+            },
+            Load::Loading => div().text_xs().text_color(rgb(MUTED)).child("Searching the trade site…"),
+            Load::Failed(e) => match self.retry_at {
+                Some(at) => {
+                    let left = at.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil() as u64;
+                    if left > 0 {
+                        div().text_xs().text_color(rgb(0xe0b050)).child(format!("Trade site busy, retry in {left} s"))
+                    } else {
+                        div().text_xs().text_color(rgb(MUTED)).child("Trade site ready again: press Search")
+                    }
+                }
+                None => div().text_xs().text_color(rgb(DOWN)).child(format!("Trade: {e}")),
+            },
+            Load::Ready(view) => {
+                let url = view.check.url.clone();
+                let mut body = div().flex().flex_col().gap_2();
+                body = match &view.estimate {
+                    Some(e) => body.child(estimate_box(e, view.divine)),
+                    None if view.check.total == 0 => body.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("No listings online. Untick some mods, lower the Min values or try −50% / Any, then Search."),
+                    ),
+                    None => body.child(div().text_xs().text_color(rgb(MUTED)).child("Listed in currencies Sigil has no price for.")),
+                };
+                body.child(
+                    div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} listed online · {} search",
+                        view.check.total,
+                        self.mode.label()
+                    )),
+                )
+                .when(!view.check.listings.is_empty(), |d| d.child(self.render_listings(view, cx)))
+                .child(
+                    div()
+                        .id("open-trade")
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .child("Open this search on the trade site ↗")
+                        .on_click(move |_, _, cx: &mut App| cx.open_url(&url)),
+                )
+            }
+        }
+    }
+
+    /// Another player's search from the API: the estimate at once, sellers on request.
+    fn render_shared(&self, shared: &crate::api::SharedCheck, divine: Option<f64>, cx: &mut Context<Self>) -> gpui::Div {
+        let range = estimate(&shared.prices_ex, shared.listed);
+        let shown = shared.estimate_ex.map(|value| match range {
+            Some(e) => Estimate { value, ..e },
+            None => Estimate { value, low: value, high: value, reliability: sigil_trade::Reliability::Low },
+        });
+        let ago = match shared.minutes_ago() {
+            0 => "just now".to_owned(),
+            m => format!("{m} min ago"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(match &shown {
+                Some(e) => estimate_box(e, divine).into_any_element(),
+                None => div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("No listings online when this was checked.")
+                    .into_any_element(),
+            })
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "Shared check · {ago} · {} listed",
+                shared.listed
+            )))
+            .child(
+                div()
+                    .id("load-sellers")
+                    .flex()
+                    .justify_center()
+                    .py_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .text_xs()
+                    .text_color(rgb(TEXT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)))
+                    .child("Load sellers")
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.search(cx);
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+/// The estimate: value, divine equivalent, range and reliability.
+fn estimate_box(e: &Estimate, divine: Option<f64>) -> gpui::Div {
+    let in_div = divine.filter(|d| *d > 0. && e.value >= *d).map(|d| format!("{:.2} div", e.value / d));
+    let reliability_color = match e.reliability {
+        sigil_trade::Reliability::High => UP,
+        sigil_trade::Reliability::Medium => 0xe0b050,
+        sigil_trade::Reliability::Low => DOWN,
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_2p5()
+        .py_2()
+        .rounded_lg()
+        .bg(rgba(SURFACE))
+        .child(div().text_xs().text_color(rgb(MUTED)).child("Estimated value"))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("≈ {}", format_exalted(e.value as f32))),
+                )
+                .when_some(in_div, |d, v| d.child(div().text_color(rgb(MUTED)).child(v))),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(format!(
+                    "{} – {} ·",
+                    format_exalted(e.low as f32),
+                    format_exalted(e.high as f32)
+                ))
+                .child(div().text_color(rgb(reliability_color)).child(e.reliability.label())),
+        )
+}
+
+/// A push-pin icon, painted; accent-coloured when pinned.
+fn pin_icon(pinned: bool) -> impl IntoElement {
+    let color = if pinned { rgb(ACCENT) } else { rgb(MUTED) };
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let mut pin = PathBuilder::stroke(px(1.4));
+            pin.move_to(at(0.3, 0.1));
+            pin.line_to(at(0.7, 0.1));
+            pin.move_to(at(0.38, 0.1));
+            pin.line_to(at(0.38, 0.5));
+            pin.move_to(at(0.62, 0.1));
+            pin.line_to(at(0.62, 0.5));
+            pin.move_to(at(0.18, 0.56));
+            pin.line_to(at(0.82, 0.56));
+            pin.move_to(at(0.5, 0.56));
+            pin.line_to(at(0.5, 0.95));
+            if let Ok(path) = pin.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+}
+
+/// The status as it fits on the popup's button.
+fn short_status(status: TradeStatus) -> &'static str {
+    match status {
+        TradeStatus::Available => "Buyout + In Person",
+        TradeStatus::Securable => "Instant Buyout",
+        TradeStatus::OnlineLeague => "In Person (League)",
+        TradeStatus::Online => "In Person",
+        TradeStatus::Any => "Any status",
+    }
+}
+
+/// A small painted chevron, pointing down (or up when `open`).
+fn chevron(open: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let (a, m) = if open { (0.65, 0.35) } else { (0.35, 0.65) };
+            let mut v = PathBuilder::stroke(px(1.3));
+            v.move_to(at(0.15, a));
+            v.line_to(at(0.5, m));
+            v.line_to(at(0.85, a));
+            if let Ok(path) = v.build() {
+                window.paint_path(path, rgb(MUTED));
+            }
+        },
+    )
+    .size(px(9.))
+}
+
+/// Height of the seller list's own scroll area: about 7 rows.
+const LIST_MAX_H: f32 = 168.;
+
+/// A thin scrollbar along the right edge of its (relative) parent, for `handle`'s scroll
+/// area. Painted only when the content overflows; reads the position at paint time.
+fn scrollbar(handle: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let max = f32::from(handle.max_offset().y);
+            let view = f32::from(handle.bounds().size.height);
+            if max <= 0.5 || view <= 0. {
+                return;
+            }
+            let thumb = (view * view / (view + max)).max(18.);
+            let at = (-f32::from(handle.offset().y) / max).clamp(0., 1.) * (view - thumb);
+            let x = b.origin.x + b.size.width - px(3.);
+            window.paint_quad(fill(Bounds::new(point(x, b.origin.y), size(px(3.), px(view))), rgba(0xffffff0d)));
+            window.paint_quad(
+                fill(Bounds::new(point(x, b.origin.y + px(at)), size(px(3.), px(thumb))), rgba(0xffffff4d))
+                    .corner_radii(px(1.5)),
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .right_0()
+    .w(px(4.))
+    .h_full()
+}
+
+/// A small speech-bubble icon, painted (no icon font needed).
+fn message_icon(enabled: bool) -> impl IntoElement {
+    let color = if enabled { rgb(ACCENT) } else { rgba(0xffffff30) };
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let mut bubble = PathBuilder::stroke(px(1.3));
+            bubble.move_to(at(0.08, 0.1));
+            bubble.line_to(at(0.92, 0.1));
+            bubble.line_to(at(0.92, 0.7));
+            bubble.line_to(at(0.45, 0.7));
+            bubble.line_to(at(0.22, 0.92));
+            bubble.line_to(at(0.25, 0.7));
+            bubble.line_to(at(0.08, 0.7));
+            bubble.close();
+            if let Ok(path) = bubble.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+}
+
+/// A 14 px checkbox; the tick is a painted path (no glyph or icon font needed).
+fn checkbox(checked: bool, enabled: bool) -> impl IntoElement {
+    div()
+        .mt(px(2.))
+        .size(px(14.))
+        .flex_shrink_0()
+        .rounded_sm()
+        .border_1()
+        .when(checked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)))
+        .when(!checked, |d| d.border_color(if enabled { rgba(0xffffff40) } else { rgba(0xffffff1a) }))
+        .when(checked, |d| {
+            d.child(
+                canvas(
+                    |_, _, _| (),
+                    |b, _, window, _| {
+                        let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+                        let mut tick = PathBuilder::stroke(px(1.8));
+                        tick.move_to(at(0.2, 0.52));
+                        tick.line_to(at(0.42, 0.74));
+                        tick.line_to(at(0.8, 0.28));
+                        if let Ok(path) = tick.build() {
+                            window.paint_path(path, rgb(0x111318));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        })
+}
+
+fn render_chart(history: &History) -> impl IntoElement {
+    let points = history.points.clone();
+    let traded: Vec<f32> = points.iter().filter(|p| p.volume > 0).map(|p| p.exalted).collect();
+    let low = traded.iter().copied().fold(f32::INFINITY, f32::min);
+    let high = traded.iter().copied().fold(0.0, f32::max);
+    let label = if traded.is_empty() {
+        "No trades in the last 7 days".to_owned()
+    } else {
+        format!("7 days, hourly · low {} · high {}", format_exalted(low), format_exalted(high))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .h(px(64.))
+                .w_full()
+                .rounded_md()
+                .bg(rgba(0xffffff08))
+                .child(canvas(|_, _, _| (), move |bounds, _, window, _| paint_chart(bounds, &points, window)).size_full()),
+        )
+}
+
+fn paint_chart(bounds: Bounds<Pixels>, points: &[Point], window: &mut Window) {
+    let n = points.len();
+    let traded: Vec<(usize, &Point)> = points.iter().enumerate().filter(|(_, p)| p.volume > 0).collect();
+    if n < 2 || traded.is_empty() {
+        return;
+    }
+    let (lo, hi) = traded
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (_, p)| (lo.min(p.exalted), hi.max(p.exalted)));
+    let span = (hi - lo).max(hi * 0.02).max(f32::EPSILON);
+    let max_volume = traded.iter().map(|(_, p)| p.volume).max().unwrap_or(1) as f32;
+    let h = bounds.size.height;
+    let x_at = |i: usize| bounds.origin.x + bounds.size.width * (i as f32 / (n - 1) as f32);
+
+    // Volume bars along the bottom third.
+    for (i, p) in &traded {
+        let bar = h * (0.3 * p.volume as f32 / max_volume);
+        window.paint_quad(fill(
+            Bounds::new(point(x_at(*i), bounds.bottom() - bar), size(px(1.5), bar)),
+            rgba(0x7aa2ff40),
+        ));
+    }
+
+    // Price line in the top part; hours without trades are skipped.
+    let mut line = PathBuilder::stroke(px(1.5));
+    for (k, (i, p)) in traded.iter().enumerate() {
+        let y = bounds.origin.y + h * 0.08 + h * 0.6 * (1.0 - (p.exalted - lo) / span);
+        let pt = point(x_at(*i), y);
+        if k == 0 { line.move_to(pt) } else { line.line_to(pt) }
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, rgb(ACCENT));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_prices_by_magnitude() {
+        assert_eq!(format_exalted(412.4), "412 ex");
+        assert_eq!(format_exalted(15.25), "15.2 ex");
+        assert_eq!(format_exalted(0.125), "0.12 ex");
+        assert_eq!(format_amount(3.0), "3");
+        assert_eq!(format_amount(1.50), "1.5");
+    }
+
+    fn anchor(cursor: (i32, i32)) -> Anchor {
+        Anchor { cursor, game: sigil_overlay_win::Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1.0 }
+    }
+
+    #[test]
+    fn popup_sits_beyond_the_tooltip_away_from_the_cursor() {
+        // Inventory (right half): the popup goes to the left, clear of the ~500 px tooltip.
+        let (x, y) = anchor((1700, 600)).origin(PANEL_W, 400.);
+        assert!(x as f32 + PANEL_W <= 1700. - 1080. * TOOLTIP_W);
+        assert_eq!(y, 500);
+        // Stash (left half): to the right.
+        let (x, _) = anchor((300, 600)).origin(PANEL_W, 400.);
+        assert!(x as f32 >= 300. + 1080. * TOOLTIP_W);
+        // Never leaves the game window.
+        let (x, y) = anchor((1000, 1070)).origin(PANEL_W, 800.);
+        assert!(x >= 0 && y >= 0 && y + 800 <= 1080);
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "sigil-vision"
+description = "Finds item grids on a screenshot of Path of Exile 2 and recognises items by their icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+serde_json.workspace = true
+sigil-ninja.workspace = true
+sigil-proto.workspace = true

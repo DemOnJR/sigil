@@ -62,6 +62,9 @@ pub enum ModKind {
     Crafted,
     Fractured,
     Desecrated,
+    /// A total over several mods ("+89% total Elemental Resistance"), made for a trade
+    /// search: the game never writes one on an item.
+    Pseudo,
 }
 
 /// Prefix or suffix, known only from the advanced copy (Ctrl+Alt+C).

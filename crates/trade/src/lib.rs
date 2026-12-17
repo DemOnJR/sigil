@@ -81,6 +81,7 @@ impl StatIndex {
             ModKind::Crafted => "crafted",
             ModKind::Fractured => "fractured",
             ModKind::Desecrated => "desecrated",
+            ModKind::Pseudo => "pseudo",
         };
         self.by_kind_and_text.get(&(group.to_owned(), normalize(template))).map(String::as_str)
     }
@@ -145,6 +146,79 @@ pub struct ModFilter {
     pub index: usize,
     pub min: Option<f64>,
     pub max: Option<f64>,
+}
+
+/// The mods a search can do without by default: they rarely decide an item's price.
+pub fn minor(m: &sigil_item::Mod) -> bool {
+    const MINOR: [&str; 6] =
+        ["Stun Threshold", "Ailment Threshold", "Light Radius", "Attribute Requirements", "total to Attributes", "Thorns"];
+    MINOR.iter().any(|t| m.text.contains(t)) || m.tier.is_some_and(|t| t >= 6)
+}
+
+/// The item as a search sees it: resistances, life and attributes from every source
+/// (explicit, implicit, runes) folded into the trade site's totals, the way a buyer
+/// compares items. A ring with +10% and +12% to all and +23% to cold becomes
+/// "+89% total Elemental Resistance", which also finds rings that reach it differently.
+/// Each total takes the place of the first mod it replaces. Strength counts twice
+/// towards life (2 life each) when the item has a life mod, as on the trade site.
+pub fn combined(item: &Item) -> Item {
+    use sigil_item::{Mod, ModKind};
+    // (resistance, life, attributes) a mod adds, by its template.
+    let parts = |m: &Mod| -> Option<(f64, f64, f64)> {
+        if m.kind == ModKind::Pseudo || m.values.len() != 1 {
+            return None;
+        }
+        let v = m.values[0];
+        match normalize(&m.template()).as_str() {
+            "#% to fire resistance" | "#% to cold resistance" | "#% to lightning resistance" => Some((v, 0.0, 0.0)),
+            "#% to all elemental resistances" => Some((v * 3.0, 0.0, 0.0)),
+            "# to maximum life" => Some((0.0, v, 0.0)),
+            "# to strength" => Some((0.0, v * 2.0, v)),
+            "# to dexterity" | "# to intelligence" => Some((0.0, 0.0, v)),
+            "# to all attributes" => Some((0.0, v * 2.0, v * 3.0)),
+            _ => None,
+        }
+    };
+    let has_life = item.mods.iter().any(|m| normalize(&m.template()) == "# to maximum life" && m.values.len() == 1);
+    let mut totals = [0.0f64; 3];
+    let mut tiers: [Option<u8>; 3] = [None; 3];
+    for m in &item.mods {
+        let Some((res, life, attr)) = parts(m) else { continue };
+        for (i, v) in [res, if has_life { life } else { 0.0 }, attr].into_iter().enumerate() {
+            if v > 0.0 {
+                totals[i] += v;
+                tiers[i] = match (tiers[i], m.tier) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+    }
+    let total = |i: usize| {
+        let n = totals[i];
+        let text = match i {
+            0 => format!("+{n}% total Elemental Resistance"),
+            1 => format!("+{n} total maximum Life"),
+            _ => format!("+{n} total to Attributes"),
+        };
+        Mod { display: text.clone(), text, kind: ModKind::Pseudo, values: vec![n], affix: None, tier: tiers[i], source: None }
+    };
+    let mut out = item.clone();
+    out.mods.clear();
+    let mut placed = [false; 3];
+    for m in &item.mods {
+        let Some((res, life, attr)) = parts(m) else {
+            out.mods.push(m.clone());
+            continue;
+        };
+        for (i, v) in [res, if has_life { life } else { 0.0 }, attr].into_iter().enumerate() {
+            if v > 0.0 && !placed[i] {
+                placed[i] = true;
+                out.mods.push(total(i));
+            }
+        }
+    }
+    out
 }
 
 /// Suggested minimum for a mod: its rolled value lowered by `tolerance` (0.1 = −10%),
@@ -593,6 +667,26 @@ mod tests {
         assert_eq!(filters["misc_filters"]["filters"]["identified"]["option"], "false");
         assert_eq!(filters["misc_filters"]["filters"]["corrupted"]["option"], "true");
         assert_eq!(filters["type_filters"]["filters"]["rarity"]["option"], "unique");
+    }
+
+    #[test]
+    fn resistances_life_and_attributes_become_totals() {
+        let text = "Item Class: Body Armours\nRarity: Rare\nViper Curtain\nCorvus Mantle\n--------\nItem Level: 68\n--------\n+75 to maximum Life (rune)\n+18% to Fire Resistance (rune)\n--------\n+79 to maximum Life\n+53 to Spirit\n+27 to Strength\n+31% to Lightning Resistance\n+10% to all Elemental Resistances\n+198 to Stun Threshold\n";
+        let item = combined(&sigil_item::parse(text).unwrap());
+        let texts: Vec<&str> = item.mods.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["+208 total maximum Life", "+79% total Elemental Resistance", "+53 to Spirit", "+27 total to Attributes", "+198 to Stun Threshold"]
+        );
+        assert!(minor(&item.mods[3]) && minor(&item.mods[4]) && !minor(&item.mods[0]));
+        let stats = StatIndex::from_json(
+            r#"{"result":[{"entries":[{"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"}]}]}"#,
+        )
+        .unwrap();
+        let q = build_query(&item, &stats, &[ModFilter { index: 0, min: suggested_min(&item.mods[0], 0.0), max: None }], TradeStatus::Any);
+        let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
+        assert_eq!(filters[0]["id"], "pseudo.pseudo_total_life");
+        assert_eq!(filters[0]["value"]["min"], 208.0);
     }
 
     #[test]

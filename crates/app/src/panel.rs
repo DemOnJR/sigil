@@ -30,6 +30,28 @@ enum Load<T> {
     Skipped,
 }
 
+/// Searches this copy of Sigil ran in the last few minutes, by shared-check key: the same
+/// item checked again costs the trade site nothing.
+type Kept = (std::time::Instant, PriceCheck, HashMap<String, Option<f64>>);
+static RECENT: std::sync::Mutex<Vec<(String, Kept)>> = std::sync::Mutex::new(Vec::new());
+const RECENT_FOR: Duration = Duration::from_secs(600);
+const RECENT_MAX: usize = 24;
+
+fn recent(key: &str) -> Option<(PriceCheck, HashMap<String, Option<f64>>)> {
+    let mut kept = RECENT.lock().ok()?;
+    kept.retain(|(_, (at, ..))| at.elapsed() < RECENT_FOR);
+    kept.iter().find(|(k, _)| k == key).map(|(_, (_, check, rates))| (check.clone(), rates.clone()))
+}
+
+fn remember(key: &str, check: &PriceCheck, rates: &HashMap<String, Option<f64>>) {
+    let Ok(mut kept) = RECENT.lock() else { return };
+    kept.retain(|(k, (at, ..))| k != key && at.elapsed() < RECENT_FOR);
+    if kept.len() >= RECENT_MAX {
+        kept.remove(0);
+    }
+    kept.push((key.to_owned(), (std::time::Instant::now(), check.clone(), rates.clone())));
+}
+
 /// A finished trade search with every listing converted to exalted.
 struct TradeView {
     check: PriceCheck,
@@ -175,16 +197,19 @@ pub struct Panel {
     /// Where the mouse was at the price check: an equipped item's price goes on its slot.
     at: Option<(i32, i32)>,
     item: Item,
+    /// The item as searched: `item` with resistances, life and attributes folded into
+    /// totals. The mod rows, their ticks and Min/Max fields index its mods.
+    search: Item,
     league: String,
     services: Services,
     anchor: Option<Anchor>,
     price: Load<Option<Price>>,
     history: Option<History>,
-    /// One flag per `item.mods` entry: use it as a trade filter.
+    /// One flag per `search.mods` entry: use it as a trade filter.
     chosen: Vec<bool>,
     /// Whether each mod has a trade stat (unknown mods can't be filters).
     searchable: Vec<bool>,
-    /// How the Min fields are prefilled: −10%, −50% or Any (no minimum).
+    /// How the Min fields are prefilled: Exact, −10%, −50% or Any (no minimum).
     mode: Mode,
     /// Min / Max typed (or prefilled) per mod; empty = no bound.
     mins: Vec<String>,
@@ -211,6 +236,10 @@ pub struct Panel {
     _resize_task: Option<Task<()>>,
     /// The trade site asked us to wait until then (rate limit); counts down in the UI.
     retry_at: Option<std::time::Instant>,
+    /// Key of the search on screen: Search on the same one asks the trade site again.
+    shown_key: Option<String>,
+    /// Searches left when the popup opened without searching, to keep some in reserve.
+    held: Option<sigil_trade::ratelimit::Budget>,
     _countdown: Option<Task<()>>,
     _price_task: Task<()>,
     _search_task: Option<Task<()>>,
@@ -293,22 +322,33 @@ impl Panel {
         let id = item.price_id();
         let stats = services.stats.get();
 
-        let searchable: Vec<bool> = item
+        // Uniques are found by name, with their own mods to compare rolls: no totals.
+        let search = if item.priced_by_name() || item.rarity == Some(Rarity::Unique) {
+            item.clone()
+        } else {
+            sigil_trade::combined(&item)
+        };
+        let searchable: Vec<bool> = search
             .mods
             .iter()
             .map(|m| stats.is_none_or(|s| s.lookup(m.kind, &m.template()).is_some()))
             .collect();
         // Rares (and other mod-priced items) start with every explicit mod; uniques search by name.
         let by_mods = !item.priced_by_name();
-        let chosen = item
+        let chosen = search
             .mods
             .iter()
             .zip(&searchable)
-            .map(|(m, ok)| by_mods && *ok && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
+            .map(|(m, ok)| {
+                by_mods
+                    && *ok
+                    && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Pseudo)
+                    && !sigil_trade::minor(m)
+            })
             .collect();
         let mode = cx.global::<crate::settings::Settings>().0.popup_mode;
-        let mins = prefill_mins(&item, mode);
-        let maxs = vec![String::new(); item.mods.len()];
+        let mins = prefill_mins(&search, mode);
+        let maxs = vec![String::new(); search.mods.len()];
 
         // Cached price + history from the Sigil API (one tiny request each).
         let (s, l) = (services.clone(), league.clone());
@@ -376,6 +416,7 @@ impl Panel {
             _watch: watch,
             at: sigil_overlay_win::cursor_pos(),
             item,
+            search,
             league,
             services,
             anchor,
@@ -400,6 +441,8 @@ impl Panel {
             },
             _resize_task: None,
             retry_at: None,
+            shown_key: None,
+            held: None,
             _countdown: None,
             _price_task: price_task,
             _search_task: None,
@@ -476,7 +519,7 @@ impl Panel {
     /// The shared-check key of the search the popup would run now.
     fn check_key(&self) -> Option<String> {
         let stats = self.services.stats.get()?;
-        let query = sigil_trade::build_query(&self.item, stats, &self.chosen_filters(), self.status);
+        let query = sigil_trade::build_query(&self.search, stats, &self.chosen_filters(), self.status);
         Some(sigil_trade::check_key(&self.league, &query))
     }
 
@@ -487,10 +530,20 @@ impl Panel {
             self.search(cx);
             return;
         };
+        if let Some((check, rates)) = recent(&key) {
+            let view = TradeView::new(check, rates);
+            if let (Some(at), Some(e)) = (self.at, view.estimate) {
+                crate::overlay::pin_checked(at, e.value);
+            }
+            self.trade = Load::Ready(view);
+            self.shown_key = Some(key);
+            return;
+        }
         let (league, s) = (self.league.clone(), self.services.clone());
         self.trade = Load::Loading;
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let api = s.api.clone();
+            let client = s.trade.clone();
             let found = s
                 .run(async move {
                     let hit = api.shared_check(&league, &key).await?;
@@ -499,7 +552,20 @@ impl Panel {
                 })
                 .await
                 .flatten();
+            // With under half of the trade site's allowance left, opening the popup no
+            // longer searches by itself: the rest is kept for the Search button.
+            let budget = match (&found, client) {
+                (None, Some(client)) => s.run(async move { client.search_budget().await }).await.flatten(),
+                _ => None,
+            };
+            let low = budget.filter(|b| b.remaining * 2 < b.max);
             this.update(cx, |p, cx| {
+                if found.is_none() && low.is_some() {
+                    p.held = low;
+                    p.trade = Load::Skipped;
+                    cx.notify();
+                    return;
+                }
                 match found {
                     Some(hit) => {
                         if let (Some(at), Some(ex)) = (p.at, hit.0.estimate_ex) {
@@ -534,9 +600,23 @@ impl Panel {
             return;
         };
         let chosen = self.chosen_filters();
-        let key = sigil_trade::check_key(&self.league, &sigil_trade::build_query(&self.item, &stats, &chosen, self.status));
+        let key = sigil_trade::check_key(&self.league, &sigil_trade::build_query(&self.search, &stats, &chosen, self.status));
+        self.held = None;
+        // The same search from the last few minutes is still here; Search on the one
+        // already on screen is a request for fresh listings.
+        if self.shown_key.as_deref() != Some(key.as_str()) && let Some((check, rates)) = recent(&key) {
+            let view = TradeView::new(check, rates);
+            if let (Some(at), Some(e)) = (self.at, view.estimate) {
+                crate::overlay::pin_checked(at, e.value);
+            }
+            self.shared = None;
+            self.trade = Load::Ready(view);
+            self.shown_key = Some(key);
+            self.dirty = false;
+            return;
+        }
         let share = cx.global::<crate::settings::Settings>().0.share_checks;
-        let (item, league, s, status) = (self.item.clone(), self.league.clone(), self.services.clone(), self.status);
+        let (item, league, s, status) = (self.search.clone(), self.league.clone(), self.services.clone(), self.status);
         let api = s.api.clone();
         self.shared = None;
         self.trade = Load::Loading;
@@ -558,6 +638,8 @@ impl Panel {
             this.update(cx, |p, cx| {
                 p.trade = match result {
                     Some(Ok((check, rates))) => {
+                        remember(&key, &check, &rates);
+                        p.shown_key = Some(key.clone());
                         let view = TradeView::new(check, rates);
                         // Share the summary (prices and a count, nothing about sellers) so the
                         // next player with this search doesn't need the trade site.
@@ -865,7 +947,7 @@ impl Panel {
 
     /// Next (or previous) Min/Max field among searchable mods, wrapping around.
     fn next_field(&self, row: usize, is_max: bool, back: bool) -> (usize, bool) {
-        let fields: Vec<(usize, bool)> = (0..self.item.mods.len())
+        let fields: Vec<(usize, bool)> = (0..self.search.mods.len())
             .filter(|i| self.searchable.get(*i).copied().unwrap_or(false))
             .flat_map(|i| [(i, false), (i, true)])
             .collect();
@@ -1606,7 +1688,7 @@ impl Panel {
     fn render_mods(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_0p5();
         let mut last_kind = None;
-        for (i, m) in self.item.mods.iter().enumerate() {
+        for (i, m) in self.search.mods.iter().enumerate() {
             let searchable = self.searchable.get(i).copied().unwrap_or(false);
             let checked = self.chosen.get(i).copied().unwrap_or(false);
             // A thin rule between implicits and the explicit block, like the game's separators.
@@ -1616,7 +1698,7 @@ impl Panel {
             last_kind = Some(m.kind);
             let text_color = match m.kind {
                 _ if !searchable => rgb(MUTED),
-                ModKind::Explicit => rgb(TEXT),
+                ModKind::Explicit | ModKind::Pseudo => rgb(TEXT),
                 ModKind::Implicit | ModKind::Rune | ModKind::Enchant => rgb(IMPLICIT),
                 ModKind::Fractured => rgb(0xa29162),
                 ModKind::Desecrated => rgb(0xb4524b),
@@ -1627,6 +1709,7 @@ impl Panel {
                 (None, ModKind::Implicit) => Some(("imp".to_owned(), MUTED)),
                 (None, ModKind::Rune) => Some(("rune".to_owned(), MUTED)),
                 (None, ModKind::Enchant) => Some(("ench".to_owned(), MUTED)),
+                (None, ModKind::Pseudo) => Some(("sum".to_owned(), MUTED)),
                 _ => None,
             };
             let affix = match m.affix {
@@ -1766,7 +1849,7 @@ impl Panel {
                     if p.mode != mode {
                         // A new mode refills every Min; typed Max values stay.
                         p.mode = mode;
-                        p.mins = prefill_mins(&p.item, mode);
+                        p.mins = prefill_mins(&p.search, mode);
                         p.dirty = true;
                         cx.notify();
                     }
@@ -1787,6 +1870,7 @@ impl Panel {
                     .bg(rgba(SURFACE))
                     .border_1()
                     .border_color(rgba(BORDER))
+                    .child(segment("exact", Mode::Exact))
                     .child(segment("minus10", Mode::Minus10))
                     .child(segment("minus50", Mode::Minus50))
                     .child(segment("any", Mode::Any)),
@@ -1821,7 +1905,18 @@ impl Panel {
         match &self.trade {
             Load::Skipped => match &self.shared {
                 Some((shared, divine)) => self.render_shared(shared, *divine, cx),
-                None => div(),
+                None => match self.held {
+                    Some(b) => div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Not searched yet: {} of {} trade-site searches left for the next {}. Press Search to use one.",
+                        b.remaining,
+                        b.max,
+                        match b.period.as_secs() {
+                            s if s >= 120 => format!("{} min", s / 60),
+                            s => format!("{s} s"),
+                        }
+                    )),
+                    None => div(),
+                },
             },
             Load::Loading => div().text_xs().text_color(rgb(MUTED)).child("Searching the trade site…"),
             Load::Failed(e) => match self.retry_at {
@@ -1844,7 +1939,7 @@ impl Panel {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("No listings online. Untick some mods, lower the Min values or try −50% / Any, then Search."),
+                            .child("No listings online. Untick some mods or try −10% / −50% / Any, then Search."),
                     ),
                     None => body.child(div().text_xs().text_color(rgb(MUTED)).child("Listed in currencies Sigil has no price for.")),
                 };

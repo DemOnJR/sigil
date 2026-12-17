@@ -487,7 +487,7 @@ impl SettingsView {
         rows.push(
             Self::row(
                 "Mod values",
-                "How each mod's Min is prefilled: 90% or 50% of the roll, or just present.",
+                "How each mod's Min is prefilled: the roll itself, 90% or 50% of it, or just present.",
                 self.segmented(&modes, config.popup_mode, cx, |c, m| c.popup_mode = m),
             )
             .into_any_element(),

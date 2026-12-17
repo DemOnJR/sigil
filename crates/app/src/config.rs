@@ -28,7 +28,7 @@ pub struct Config {
     /// Extra width and height (logical px) the player gave the price popup by dragging its
     /// edges; 0 = the compact size.
     pub popup_extra: [f32; 2],
-    /// How the price popup prefills each mod's Min: −10%, −50% or Any.
+    /// How the price popup prefills each mod's Min: Exact, −10%, −50% or Any.
     pub popup_mode: PopupMode,
     /// Price tablets and waystones from their tooltip (one trade search per item).
     pub tooltip_prices: bool,
@@ -156,6 +156,8 @@ impl PriceUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PopupMode {
+    /// The rolled value itself: listings at least as good.
+    Exact,
     /// 90% of the rolled value.
     #[default]
     Minus10,
@@ -166,10 +168,11 @@ pub enum PopupMode {
 }
 
 impl PopupMode {
-    pub const ALL: [PopupMode; 3] = [PopupMode::Minus10, PopupMode::Minus50, PopupMode::Any];
+    pub const ALL: [PopupMode; 4] = [PopupMode::Exact, PopupMode::Minus10, PopupMode::Minus50, PopupMode::Any];
 
     pub fn tolerance(self) -> Option<f64> {
         match self {
+            PopupMode::Exact => Some(0.0),
             PopupMode::Minus10 => Some(0.1),
             PopupMode::Minus50 => Some(0.5),
             PopupMode::Any => None,
@@ -178,6 +181,7 @@ impl PopupMode {
 
     pub fn label(self) -> &'static str {
         match self {
+            PopupMode::Exact => "Exact",
             PopupMode::Minus10 => "−10%",
             PopupMode::Minus50 => "−50%",
             PopupMode::Any => "Any",

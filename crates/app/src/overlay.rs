@@ -857,8 +857,21 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
             let shared = seen.items.len() > 1 && known.len() > 1;
             let (x, y, w, h) = seen.rect;
             let mut text = format_value(cheapest.exalted, unit, rates);
-            if shared {
-                text.push('+'); // same picture as a pricier variant: at least this much
+            // ∧: worth at least this much (the picture is shared with a pricier variant), or
+            // the price rose since the previous window. ∨: it fell.
+            // A currency shown in its own unit (a Divine Orb is always 1D) has a fixed price: no mark.
+            let own_unit = match text.chars().last() {
+                Some('D') => "Divine Orb",
+                Some('E') => "Exalted Orb",
+                Some('C') => "Chaos Orb",
+                _ => "",
+            };
+            let fixed = !own_unit.is_empty() && known.iter().any(|p| p.item == item_id(own_unit));
+            if fixed {
+            } else if shared || cheapest.change >= TREND {
+                text.push('^');
+            } else if cheapest.change <= -TREND {
+                text.push('v');
             }
             let tier = cheapest.tier();
             Some(Label {
@@ -894,7 +907,8 @@ fn format_value(exalted: f32, unit: PriceUnit, rates: Rates) -> String {
     } else if v >= 0.01 {
         format!("{v:.2}").trim_start_matches('0').trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
-        "<.01".to_owned()
+        // Under a hundredth of the unit: it rounds to nothing.
+        "0".to_owned()
     };
     format!("{number}{letter}")
 }
@@ -907,8 +921,11 @@ fn tier_text(tier: Tier) -> u32 {
     }
 }
 
+/// Smallest change against the previous window that gets a trend mark (3%).
+const TREND: f32 = 0.03;
+
 /// 4×7 pixel font, one row per entry, the highest bit of a glyph's width = left column;
-/// `.` is one column wide and `+` five.
+/// `.` is one column wide, `^` and `v` five.
 fn glyph(c: char) -> [u8; 7] {
     match c {
         '0' => [6, 9, 9, 9, 9, 9, 6],
@@ -925,9 +942,9 @@ fn glyph(c: char) -> [u8; 7] {
         'E' => [15, 8, 8, 14, 8, 8, 15],
         'D' => [14, 9, 9, 9, 9, 9, 14],
         'C' => [7, 8, 8, 8, 8, 8, 7],
-        // As tall as the letters: a 5×7 cross, centred on the digits' middle row.
-        '+' => [4, 4, 4, 31, 4, 4, 4],
-        '<' => [1, 2, 4, 8, 4, 2, 1],
+        // Price trend: ∧ up and ∨ down, five columns wide, on the digits' middle rows.
+        '^' => [0, 0, 4, 10, 17, 0, 0],
+        'v' => [0, 0, 17, 10, 4, 0, 0],
         '?' => [6, 9, 1, 2, 4, 0, 4],
         _ => [0; 7],
     }
@@ -936,7 +953,7 @@ fn glyph(c: char) -> [u8; 7] {
 fn glyph_width(c: char) -> u32 {
     match c {
         '.' => 1,
-        '+' => 5,
+        '^' | 'v' => 5,
         _ => 4,
     }
 }
@@ -1007,7 +1024,7 @@ mod tests {
         assert_eq!(format_value(6.0, PriceUnit::Chaos, R), "12C");
         assert_eq!(format_value(150.0, PriceUnit::Exalted, Rates::default()), "150E");
         assert_eq!(format_value(150.0, PriceUnit::Divine, Rates::default()), "150E");
-        assert_eq!(format_value(0.5, PriceUnit::Divine, R), "<.01D");
+        assert_eq!(format_value(0.5, PriceUnit::Divine, R), "0D");
         // Just under one rounds up to a whole number, never "1.E".
         assert_eq!(format_value(0.996, PriceUnit::Exalted, R), "1E");
     }

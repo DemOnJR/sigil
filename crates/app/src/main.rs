@@ -347,7 +347,13 @@ fn main() {
         {
             let tx = tx.clone();
             tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
-                if let tray_icon::TrayIconEvent::DoubleClick { .. } = e {
+                // A left click opens the settings at once; the menu (Quit) is on right click.
+                if let tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } = e
+                {
                     tx.send(Event::OpenSettings).ok();
                 }
             }));
@@ -356,6 +362,7 @@ fn main() {
             .with_tooltip("Sigil · Path of Exile 2 prices")
             .with_icon(tray_icon_image())
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .map_err(|err| tracing::warn!(%err, "no tray icon"))
             .ok();

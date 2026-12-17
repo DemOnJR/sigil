@@ -907,8 +907,8 @@ fn tier_text(tier: Tier) -> u32 {
     }
 }
 
-/// 3×5 pixel glyphs, one row per entry, bit 2 = left column.
-/// 4×7 pixel font (bit 3 = left column); `.` is one column wide.
+/// 4×7 pixel font, one row per entry, the highest bit of a glyph's width = left column;
+/// `.` is one column wide and `+` three.
 fn glyph(c: char) -> [u8; 7] {
     match c {
         '0' => [6, 9, 9, 9, 9, 9, 6],
@@ -925,7 +925,8 @@ fn glyph(c: char) -> [u8; 7] {
         'E' => [15, 8, 8, 14, 8, 8, 15],
         'D' => [14, 9, 9, 9, 9, 9, 14],
         'C' => [7, 8, 8, 8, 8, 8, 7],
-        '+' => [0, 4, 4, 14, 4, 4, 0],
+        // Three columns wide: an even 3×3 cross, centred on the digits' middle row.
+        '+' => [0, 0, 2, 7, 2, 0, 0],
         '<' => [1, 2, 4, 8, 4, 2, 1],
         '?' => [6, 9, 1, 2, 4, 0, 4],
         _ => [0; 7],
@@ -933,7 +934,11 @@ fn glyph(c: char) -> [u8; 7] {
 }
 
 fn glyph_width(c: char) -> u32 {
-    if c == '.' { 1 } else { 4 }
+    match c {
+        '.' => 1,
+        '+' => 3,
+        _ => 4,
+    }
 }
 
 fn paint_label(label: &Label, window: &mut Window) {

@@ -522,6 +522,27 @@ mod imp {
         unsafe { DwmSetWindowAttribute(hwnd as HWND, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4) };
     }
 
+    /// Cut a window down to its client area: whatever Windows draws around it (the frame
+    /// line along the top, shown while the mouse is on the window) is then not drawn at all.
+    /// The cut is generous to the right and below, so it holds when the window is resized.
+    pub fn clip_to_client(hwnd: RawHwnd) {
+        use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, SetWindowRgn};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let hwnd = hwnd as HWND;
+        let mut outer = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: valid out-pointers on a window we own; the region is handed to the
+        // system, which frees it.
+        unsafe {
+            if GetWindowRect(hwnd, &mut outer) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return;
+            }
+            let (left, top) = (origin.x - outer.left, origin.y - outer.top);
+            let region = CreateRectRgn(left, top, left + 16_000, top + 16_000);
+            SetWindowRgn(hwnd, region, 1);
+        }
+    }
+
     pub fn set_capture_excluded(hwnd: RawHwnd, excluded: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
         // SAFETY: display affinity of a window we own.
@@ -652,6 +673,7 @@ mod imp {
     pub fn window_capture_supported() -> bool { false }
     pub fn set_capture_excluded(_: RawHwnd, _: bool) {}
     pub fn no_frame(_: RawHwnd) {}
+    pub fn clip_to_client(_: RawHwnd) {}
     pub fn game_rect_of(_: RawHwnd) -> Option<Rect> { None }
     pub fn chat_command(_: &str) -> bool { false }
 }

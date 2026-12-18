@@ -34,6 +34,9 @@ pub enum TradeError {
     Http(#[from] reqwest::Error),
     #[error("trade site error {code}: {message}")]
     Api { code: i64, message: String },
+    /// The site itself failed (its answer, twice, for 502-504).
+    #[error("the trade site is having trouble ({0}). Press Search to try again")]
+    Down(u16),
     #[error("rate limited, retry in {0:?}")]
     RateLimited(Duration),
 }
@@ -870,7 +873,15 @@ impl TradeClient {
         }
         tokio::time::sleep(wait).await;
         limiter.record(Instant::now());
-        let resp = req.send().await?;
+        // The trade site now and then answers 502-504 for a request that works a moment
+        // later: such an answer is asked once more (and counted as a request of its own).
+        let again = req.try_clone();
+        let mut resp = req.send().await?;
+        if matches!(resp.status().as_u16(), 502..=504) && let Some(again) = again {
+            tokio::time::sleep(Duration::from_millis(1200).max(limiter.delay(Instant::now()))).await;
+            limiter.record(Instant::now());
+            resp = again.send().await?;
+        }
         let now = Instant::now();
         let headers = resp.headers().clone();
         limiter.update(now, |name| headers.get(name).and_then(|v| v.to_str().ok()));
@@ -895,6 +906,9 @@ impl TradeClient {
             #[derive(Deserialize)]
             struct ErrBody { code: i64, message: String }
             let status = resp.status();
+            if status.is_server_error() {
+                return Err(TradeError::Down(status.as_u16()));
+            }
             return Err(match resp.json::<ErrRoot>().await {
                 Ok(e) => TradeError::Api { code: e.error.code, message: e.error.message },
                 Err(_) => TradeError::Api { code: i64::from(status.as_u16()), message: status.to_string() },

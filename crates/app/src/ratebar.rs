@@ -191,6 +191,7 @@ fn open(cx: &mut App, game: sigil_overlay_win::Rect, open: bool) -> gpui::Task<a
             sigil_overlay_win::style_overlay(hwnd, false);
             sigil_overlay_win::no_frame(hwnd);
             sigil_overlay_win::place_client(hwnd, x, y);
+            sigil_overlay_win::clip_to_client(hwnd);
         }
         cx.new(|_| RateBar { open, hovered: false, rates: None, icons: [None, None, None, None], full })
     })

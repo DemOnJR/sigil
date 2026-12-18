@@ -1326,7 +1326,18 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     // the tooltip's text.
                     match before.and_then(|i| calm_light.get(i)) {
                         Some(lit) => u32::from(light_of(&frame, s.rect)) * 5 >= u32::from(*lit) * 2,
-                        None => true,
+                        // Not there before the mouse came to rest: the highlight of the hovered
+                        // item (any of its cells, when it has several) or the hint box makes
+                        // a cell look like some small item. Close to the mouse, in a grid
+                        // already seen at rest, nothing new is believed.
+                        None => {
+                            let mid = |r: &(f32, f32, f32, f32)| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+                            let within = |g: &sigil_vision::Grid, (x, y): (f32, f32)| x >= g.x && y >= g.y && x < g.x + g.cell * g.cols as f32 && y < g.y + g.cell * g.rows as f32;
+                            let (sx, sy) = mid(&s.rect);
+                            let near = cursor.is_some_and(|(mx, my)| (mx - sx).abs() < s.cell * 4.5 && (my - sy).abs() < s.cell * 4.5);
+                            let known = grids.iter().find(|g| within(g, (sx, sy))).is_some_and(|g| calm.iter().any(|c| within(g, mid(&c.rect))));
+                            !(near && known)
+                        }
                     }
                 });
                 // The hint box beside a hovered item covers part of its neighbours, which then

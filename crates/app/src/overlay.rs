@@ -342,6 +342,11 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
                         let mut loose = false;
                         if matches!(out, Ok((None, _))) && let Some(wider) = all_but_one(&body) {
                             loose = true;
+                            // A second search: it waits for its own turn, so hovering never
+                            // sends more than one search every 10 seconds.
+                            while let Some(wait) = hover_search_wait() {
+                                tokio::time::sleep(wait).await;
+                            }
                             out = price_tooltip_report(&services, &trade, &wider, share).await.map(|(value, _)| (value, None));
                         }
                         tracing::info!(base = %rare.base, loose, value = ?out.as_ref().ok().and_then(|o| o.0), "rare tooltip search");

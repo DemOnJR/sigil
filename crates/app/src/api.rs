@@ -120,6 +120,9 @@ impl CheckReport {
     }
 }
 
+/// What the player reads when the price API fails: the status code is no use to them.
+const UNREACHABLE: &str = "Sigil's price server did not answer. Try again in a moment";
+
 impl PriceApi {
     pub fn new(base: &str, user_agent: &str) -> Result<Self> {
         Ok(Self {
@@ -132,20 +135,31 @@ impl PriceApi {
         })
     }
 
+    /// One read from the price API. A gateway error or a dropped connection is tried once
+    /// more after a second: the server restarts for a moment when it is updated.
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .header(reqwest::header::ACCEPT, MEDIA_TYPE)
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+        let mut second_try = false;
+        loop {
+            let sent = self.http.get(format!("{}{path}", self.base)).header(reqwest::header::ACCEPT, MEDIA_TYPE).send().await;
+            let passing = match &sent {
+                Ok(resp) => matches!(resp.status().as_u16(), 502..=504),
+                Err(err) => err.is_connect() || err.is_timeout(),
+            };
+            if passing && !second_try {
+                second_try = true;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let resp = sent.map_err(|_| anyhow::anyhow!("{UNREACHABLE}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                tracing::warn!(status = %resp.status(), path, "price API error");
+                bail!("{UNREACHABLE}");
+            }
+            return Ok(Some(resp.bytes().await?.to_vec()));
         }
-        if !resp.status().is_success() {
-            bail!("price API returned {}", resp.status());
-        }
-        Ok(Some(resp.bytes().await?.to_vec()))
     }
 
     pub async fn meta(&self) -> Result<Meta> {
@@ -254,7 +268,8 @@ impl PriceApi {
                 .send()
                 .await?;
             if !resp.status().is_success() {
-                bail!("price API returned {}", resp.status());
+                tracing::warn!(status = %resp.status(), "price API batch error");
+                bail!("{UNREACHABLE}");
             }
             let body: BatchResponse = sigil_proto::decode(&resp.bytes().await?)?;
             let mut cache = self.prices.lock().unwrap();

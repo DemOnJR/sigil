@@ -156,6 +156,21 @@ mod imp {
         unsafe { SetForegroundWindow(hwnd as HWND) };
     }
 
+    /// Ask one of Sigil's own windows to close, as its close button would.
+    pub fn close_window(hwnd: RawHwnd) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        // SAFETY: a message posted to a window we own.
+        unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) };
+    }
+
+    /// Whether Escape is held, or was pressed since the last call (a tap can be shorter than
+    /// the time between two calls). The key's state, as the system reports it.
+    pub fn escape_down() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        // SAFETY: reads a key's state.
+        unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8001 != 0 }
+    }
+
     pub fn hide_window(hwnd: RawHwnd) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
         // SAFETY: visibility change on a window we own.
@@ -590,6 +605,8 @@ mod imp {
     pub fn drag_window(_: RawHwnd) {}
     pub fn track_drag(_: impl Fn(i32, i32) + Send + 'static, on_end: impl FnOnce() + Send + 'static) { on_end() }
     pub fn hide_window(_: RawHwnd) {}
+    pub fn close_window(_: RawHwnd) {}
+    pub fn escape_down() -> bool { false }
     pub fn focus_window(_: RawHwnd) {}
     pub fn style_overlay(_: RawHwnd, _: bool) {}
     pub fn raise_overlay(_: RawHwnd) {}

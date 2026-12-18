@@ -406,6 +406,13 @@ fn main() {
                         price_check(cx, &services, true, &mut popup).await;
                     }
                     Event::Hotkey(id) => {
+                        if cx.update(|cx| cx.global::<Hotkeys>().is_escape(id)) {
+                            if let Some(handle) = popup.take() {
+                                handle.update(cx, |_, window, _| window.remove_window()).ok();
+                            }
+                            cx.update(|cx| cx.global_mut::<Hotkeys>().set_escape(false));
+                            continue;
+                        }
                         let Some((action, with_alt)) = cx.update(|cx| cx.global::<Hotkeys>().action(id)) else { continue };
                         tracing::info!(?action, "shortcut pressed");
                         match action {

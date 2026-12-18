@@ -109,6 +109,9 @@ struct Pin {
     /// Coarse picture of the slot (4×4 mean brightness, inside the slot frame), taken once the
     /// mouse is off it; the price stays while the slot still looks like that.
     look: Option<[u8; 16]>,
+    /// The same picture taken while the mouse was on the slot. Should the first look taken
+    /// after the mouse left be of another item (the tab was changed at once), the price goes.
+    hover: Option<[u8; 16]>,
     /// A quest item found by a price check: the slot gets no label at all.
     quest: bool,
 }
@@ -1040,7 +1043,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     let Some(ocr) = &ocr else { break 'tip None };
                     let hash = region_hash(&frame, x, top, w, h);
                     if hash != last_tip.0 {
-                        last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, panel.y - top, h));
+                        last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, panel.y - top, h, false));
                     }
                     last_tip.1.clone()
                 }
@@ -1071,7 +1074,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         // black panel: it is found by its title bar, which is solid.
                         match cursor.and_then(|at| find_title_bar(&frame, at)) {
                             Some((x, top, w)) => {
-                                let title_h = fh_of(&frame) * 5 / 100;
+                                let title_h = fh_of(&frame) * 4 / 100;
                                 // The tooltip ends where the hovered item starts, when it is above it.
                                 let slot_top = cursor.and_then(|(mx, my)| {
                                     grids.iter().find_map(|g| {
@@ -1086,7 +1089,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                                 };
                                 let hash = region_hash(&frame, x, top, w, h);
                                 if hash != last_tip.0 {
-                                    last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, title_h, h));
+                                    last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, title_h, h, true));
                                 }
                                 if last_tip.1.is_some() {
                                     seen.retain(|s| {
@@ -1113,7 +1116,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             {
                 let key = tip.query.key();
                 pins.retain(|p| p.rect != slot.0);
-                pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None, quest: false });
+                pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None, hover: Some(slot_look(&frame, slot.0)), quest: false });
                 pins.truncate(64);
             }
             // Slots a price check found to hold a quest item (it shares its picture with a
@@ -1125,7 +1128,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     (c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32).then(|| (g.rect(c as u32, r as u32, 1, 1), g.cell))
                 }) {
                     pins.retain(|p| p.rect != rect);
-                    pins.push(Pin { rect, cell, key: String::new(), look: None, quest: true });
+                    pins.push(Pin { rect, cell, key: String::new(), look: None, hover: None, quest: true });
                 }
             }
             let fw = frame.width as usize;
@@ -1190,11 +1193,12 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 // Inside the slot frame (the hover highlight is drawn on it), with some tolerance
                 // for the highlight fading and the game's own small animations.
-                let inset = (w * 0.15).max(4.0);
-                let (x, y) = ((x + inset).max(0.0) as usize, (y + inset).max(0.0) as usize);
-                let side = |v: f32| (v - 2.0 * inset).max(4.0) as usize;
-                let (w, h) = (side(w).min(fw.saturating_sub(x)), side(h).min(fh.saturating_sub(y)));
-                let now = coarse_look(&frame, x, y, w, h);
+                let now = slot_look(&frame, p.rect);
+                // Hovering only tints a slot: a first look far from the hovered one is of
+                // another item.
+                if p.look.is_none() && p.hover.is_some_and(|h| !same_picture(&h, &now)) {
+                    return false;
+                }
                 let then = *p.look.get_or_insert(now);
                 let moved = then.iter().zip(&now).filter(|(a, b)| a.abs_diff(**b) > 24).count();
                 moved <= 2
@@ -1357,20 +1361,43 @@ fn read_tooltip(
     w: usize,
     title_h: usize,
     h: usize,
+    see_through: bool,
 ) -> Option<TipSeen> {
     let t = Instant::now();
-    let title = ocr.read(&crop(frame, x, top, w, title_h), w as u32, title_h as u32);
+    // What shows through a see-through tooltip is dim, its text bright: only the text is
+    // left for the reader, or the window's own words behind would break the lines up.
+    let crop = |x: usize, y: usize, w: usize, h: usize| {
+        let mut px = crop(frame, x, y, w, h);
+        if see_through {
+            for p in px.chunks_exact_mut(4) {
+                if p[0].max(p[1]).max(p[2]) < 80 {
+                    p[..3].fill(0);
+                }
+            }
+        }
+        px
+    };
+    let title = ocr.read(&crop(x, top, w, title_h), w as u32, title_h as u32);
     let header: Vec<String> = title.iter().map(|l| l.text.clone()).collect();
     let first = title.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min);
     let title_top = top as f32 + (first - title_h as f32 * 0.25).max(0.0);
     let bar = (x as f32, title_top, w as f32, top as f32 + title_h as f32 - title_top);
     if !crate::tooltip::is_map_item(&header) {
+        if cfg!(test) {
+            println!("  header {header:?}");
+        }
         return None;
     }
-    let body = ocr.read(&crop(frame, x, top + title_h, w, h - title_h), w as u32, (h - title_h) as u32);
+    let body = ocr.read(&crop(x, top + title_h, w, h - title_h), w as u32, (h - title_h) as u32);
     let mut lines = header;
     lines.extend(body.iter().map(|l| l.text.clone()));
-    let query = crate::tooltip::parse(&lines)?;
+    let Some(query) = crate::tooltip::parse(&lines) else {
+        tracing::debug!(?lines, "tooltip not understood");
+        if cfg!(test) {
+            println!("  lines {lines:?}");
+        }
+        return None;
+    };
     tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
     Some(TipSeen { title: bar, query })
 }
@@ -1733,6 +1760,23 @@ fn crop(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize
 }
 
 /// Mean brightness of 4×4 blocks of a region: a picture that survives small changes.
+/// The coarse look of a slot, inside its frame (the hover highlight is drawn on the frame).
+fn slot_look(frame: &sigil_overlay_win::Frame, (x, y, w, h): (f32, f32, f32, f32)) -> [u8; 16] {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let inset = (w * 0.15).max(4.0);
+    let (x, y) = ((x + inset).max(0.0) as usize, (y + inset).max(0.0) as usize);
+    let side = |v: f32| (v - 2.0 * inset).max(4.0) as usize;
+    coarse_look(frame, x, y, side(w).min(fw.saturating_sub(x)), side(h).min(fh.saturating_sub(y)))
+}
+
+/// Whether two looks are of one item, whatever tint lies evenly over one of them: the same
+/// item differs in one field at most, another item in five or more.
+fn same_picture(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mean = |l: &[u8; 16]| l.iter().map(|v| i32::from(*v)).sum::<i32>() / 16;
+    let (ma, mb) = (mean(a), mean(b));
+    a.iter().zip(b).filter(|(x, y)| ((i32::from(**x) - ma) - (i32::from(**y) - mb)).abs() > 24).count() < 4
+}
+
 fn coarse_look(frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> [u8; 16] {
     let fw = frame.width as usize;
     let mut out = [0u8; 16];
@@ -2304,9 +2348,9 @@ mod tests {
             let bar = super::find_title_bar(&frame, (mx, my));
             println!("title bar {bar:?}");
             if let Some((x, top, w)) = bar {
-                let title_h = frame.height as usize * 5 / 100;
+                let title_h = frame.height as usize * 4 / 100;
                 let h = (my as usize).saturating_sub(top).max(title_h * 2);
-                println!("  read {:?}", super::read_tooltip(&ocr, &frame, x, top, w, title_h, h).map(|t| t.query));
+                println!("  read {:?}", super::read_tooltip(&ocr, &frame, x, top, w, title_h, h, true).map(|t| t.query));
             }
         }
         let mut title = (0, 0);

@@ -55,6 +55,8 @@ pub struct Hotkeys {
     actions: HashMap<u32, Action>,
     /// Shortcuts whose combination contains Alt: the game then copies the advanced text anyway.
     with_alt: HashMap<u32, bool>,
+    /// Escape, taken only while an unpinned price popup is on screen (see `set_escape`).
+    escape: Option<HotKey>,
 }
 
 impl Global for Hotkeys {}
@@ -66,7 +68,37 @@ impl Hotkeys {
             registered: Vec::new(),
             actions: HashMap::new(),
             with_alt: HashMap::new(),
+            escape: None,
         }
+    }
+
+    /// Escape closes the price popup. The key is taken from the game only while an unpinned
+    /// popup is showing: that one press closes the popup, every other reaches the game.
+    pub fn set_escape(&mut self, on: bool) {
+        match (on, self.escape) {
+            (true, None) => {
+                let key = HotKey::new(None, global_hotkey::hotkey::Code::Escape);
+                match self.manager.register(key) {
+                    Ok(()) => self.escape = Some(key),
+                    // Another overlay holds the key: the popup then watches it being pressed.
+                    Err(err) => tracing::debug!(%err, "Escape is held by another program"),
+                }
+            }
+            (false, Some(key)) => {
+                self.manager.unregister(key).ok();
+                self.escape = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether Escape is ours: when another program holds it, the popup watches the key instead.
+    pub fn escape_taken(&self) -> bool {
+        self.escape.is_some()
+    }
+
+    pub fn is_escape(&self, id: u32) -> bool {
+        self.escape.is_some_and(|k| k.id() == id)
     }
 
     /// Replace every registration with the ones in `config`. Returns a message per shortcut

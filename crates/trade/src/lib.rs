@@ -376,6 +376,7 @@ pub fn properties(item: &Item) -> Vec<Property> {
     push("Quality", "type_filters", "quality", f64::from(item.quality.unwrap_or(0)), true);
     push("Item Level", "type_filters", "ilvl", f64::from(item.item_level.unwrap_or(0)), true);
     push("Rune Sockets", "equipment_filters", "rune_sockets", f64::from(item.sockets), true);
+    push("Area Level", "misc_filters", "area_level", shown("Area Level").unwrap_or(0.0), true);
     // A tablet is priced by how often it can still be used and by its level: one with a
     // single use left, or of a low level, sells for a fraction of a full one.
     if item.class == "Tablet" {
@@ -388,13 +389,23 @@ pub fn properties(item: &Item) -> Vec<Property> {
             p.wanted = matches!(p.key, "ilvl" | "pseudo.pseudo_number_of_uses_remaining");
         }
     }
+    // An item with nothing rolled on it (a trial's key, a wombgift) is told from others of
+    // its name only by its level.
+    if item.mods.is_empty() && !item.priced_by_name() {
+        // A trial's key is told by its area level; its item level says nothing more.
+        let trial = out.iter().any(|p| p.key == "area_level");
+        for p in &mut out {
+            p.wanted = p.key == if trial { "area_level" } else { "ilvl" };
+        }
+    }
     out
 }
 
 /// Ask a search for a minimum of one of the item's properties.
 pub fn require(query: &mut Value, group: &str, key: &str, min: f64) {
     if group != "stat" {
-        query["query"]["filters"][group]["filters"][key] = json!({ "min": min });
+        // A trial is of one area level, not "at least" one: a higher one is another trial.
+        query["query"]["filters"][group]["filters"][key] = if key == "area_level" { json!({ "min": min, "max": min }) } else { json!({ "min": min }) };
         return;
     }
     let filter = json!({ "id": key, "value": { "min": min } });

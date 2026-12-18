@@ -222,13 +222,55 @@ impl Query {
             let filters: Vec<Value> = self
                 .filters
                 .iter()
+                .filter(|(id, _)| id != AREA_LEVEL && id != ITEM_LEVEL)
                 // Uses left are counted, not rolled: a tablet with fewer is another item.
                 .map(|(id, v)| if id == USES { json!({ "id": id, "value": { "min": v } }) } else { json!({ "id": id, "value": { "min": (v * (1.0 - sigil_trade::BROAD)).floor() } }) })
                 .collect();
-            query["stats"] = json!([{ "type": "and", "filters": filters }]);
+            if !filters.is_empty() {
+                query["stats"] = json!([{ "type": "and", "filters": filters }]);
+            }
+        }
+        for (id, v) in &self.filters {
+            // A trial is of one area level; an item of a higher level does all a lower one does.
+            if id == AREA_LEVEL {
+                query["filters"]["misc_filters"]["filters"]["area_level"] = json!({ "min": v, "max": v });
+            } else if id == ITEM_LEVEL {
+                query["filters"]["type_filters"]["filters"]["ilvl"] = json!({ "min": v });
+            }
         }
         json!({ "query": query, "sort": { "price": "asc" } })
     }
+}
+
+/// Not stats: the trade site's own filters for an area level and an item level.
+const AREA_LEVEL: &str = "misc.area_level";
+const ITEM_LEVEL: &str = "type.ilvl";
+
+/// Kinds priced by their name and one level, longest names first.
+const LEVELLED: [(&str, &str); 11] = [
+    ("Test of Strength Barya", AREA_LEVEL),
+    ("Test of Cunning Barya", AREA_LEVEL),
+    ("Test of Will Barya", AREA_LEVEL),
+    ("Test of Time Barya", AREA_LEVEL),
+    ("Djinn Barya", AREA_LEVEL),
+    ("Inscribed Ultimatum", AREA_LEVEL),
+    ("Revelatory Wombgift", ITEM_LEVEL),
+    ("Ornate Wombgift", ITEM_LEVEL),
+    ("Banded Wombgift", ITEM_LEVEL),
+    ("Lavish Wombgift", ITEM_LEVEL),
+    ("Signet Wombgift", ITEM_LEVEL),
+];
+
+/// The number written after `label` ("AREA LEVEL: 43") among the upper-cased lines.
+fn number_after(upper: &[String], label: &str) -> Option<u32> {
+    let digits = |t: &str| t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect::<String>();
+    upper.iter().enumerate().find_map(|(i, l)| {
+        let rest = &l[l.find(label)? + label.len()..];
+        // The reader may put the number, drawn in another colour, on a line of its own.
+        let alone = || upper.get(i + 1).filter(|n| !n.is_empty() && n.trim().chars().all(|c| c.is_ascii_digit())).map(|n| n.trim().to_owned());
+        let found = Some(digits(rest)).filter(|d| !d.is_empty()).or_else(alone)?;
+        found.parse().ok().filter(|n| (1..=100).contains(n))
+    })
 }
 
 /// The trade site's count of a tablet's uses left.
@@ -248,7 +290,7 @@ fn uses_left(upper: &[String]) -> Option<u32> {
 /// reading the whole tooltip.
 pub fn is_map_item(header: &[String]) -> bool {
     let t = header.join(" ").to_uppercase();
-    t.contains("TABLET") || t.contains("WAYSTONE")
+    ["TABLET", "WAYSTONE", "WOMBGIFT", "ULTIMATUM", "BARYA"].iter().any(|w| t.contains(w))
 }
 
 /// Build the search from all OCR'd lines of the tooltip (title included). `None` if it is not
@@ -257,6 +299,13 @@ pub fn parse(lines: &[String]) -> Option<Query> {
     let k = known();
     let upper: Vec<String> = lines.iter().map(|l| l.to_uppercase()).collect();
     let all = upper.join(" ");
+
+    // Items with nothing rolled on them: their kind and one level say what they are.
+    if let Some(kind) = LEVELLED.iter().find(|(name, _)| all.contains(&name.to_uppercase())) {
+        let (name, level) = *kind;
+        let label = if level == AREA_LEVEL { "AREA LEVEL" } else { "ITEM LEVEL" };
+        return Some(Query { kind: name.to_owned(), filters: vec![(level.to_owned(), f64::from(number_after(&upper, label)?))], rare: None });
+    }
 
     let (kind, family, tablet) = if let Some(t) = k.data.tablets.iter().find(|t| all.contains(&t.to_uppercase())) {
         (t.clone(), "tablet", Some(t.as_str()))
@@ -420,6 +469,22 @@ mod tests {
         assert_eq!(body["query"]["stats"][0]["filters"][0]["value"]["min"], 13.0);
         // Uses are asked for as they are, not ten per cent under.
         assert_eq!(body["query"]["stats"][0]["filters"][1]["value"]["min"], 8.0);
+    }
+
+    #[test]
+    fn trials_and_wombgifts_are_searched_by_kind_and_level() {
+        let q = parse(&lines(&["INSCRIBED ULTIMATUM", "AREA LEVEL: 43", "NUMBER OF TRIALS: 4"])).unwrap();
+        assert_eq!(q.kind, "Inscribed Ultimatum");
+        let body = q.body(sigil_trade::TradeStatus::Securable);
+        assert_eq!(body["query"]["filters"]["misc_filters"]["filters"]["area_level"], json!({ "min": 43.0, "max": 43.0 }));
+        assert!(body["query"].get("stats").is_none());
+        let q = parse(&lines(&["Lavish Wombgift", "Item Level: 79", "Requires 558 Hiveblood"])).unwrap();
+        assert_eq!(q.body(sigil_trade::TradeStatus::Securable)["query"]["filters"]["type_filters"]["filters"]["ilvl"], json!({ "min": 79.0 }));
+        let split = parse(&lines(&["LAVISH WOMBGIFT", "ITEM LEVEL:", "79", "REQUIRES 558 HIVEBLOOD"])).unwrap();
+        assert_eq!(split.key(), q.key());
+        // Without its level read there is no price to give.
+        assert!(parse(&lines(&["DJINN BARYA", "Number of Trials: 4"])).is_none());
+        assert_ne!(parse(&lines(&["DJINN BARYA", "Area Level: 75"])).unwrap().key(), parse(&lines(&["DJINN BARYA", "Area Level: 60"])).unwrap().key());
     }
 
     #[test]

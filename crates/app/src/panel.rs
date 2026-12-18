@@ -308,6 +308,8 @@ pub struct Panel {
     _watch: Task<()>,
     /// Re-renders once a minute so the freshness dot ages while the popup is open.
     _ticker: Task<()>,
+    /// Closes the popup on Escape where the key could not be made a shortcut.
+    _escape: Task<()>,
 }
 
 pub const PANEL_W: f32 = 420.;
@@ -442,10 +444,36 @@ impl Panel {
             }
         });
 
+        // Escape is normally a shortcut held while the popup is up (`sync_visibility`). Should
+        // another program hold it, the key's state is watched instead: the game then gets
+        // the press as well.
+        let escape = cx.spawn(async move |this, cx| {
+            // A press from before the popup came up is not for it.
+            let mut was_down = true;
+            sigil_overlay_win::escape_down();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let down = sigil_overlay_win::escape_down();
+                let pressed = down && !was_down;
+                was_down = down;
+                let Ok(close) = this.update(cx, |p: &mut Panel, cx| {
+                    let ours = cx.has_global::<crate::hotkeys::Hotkeys>() && cx.global::<crate::hotkeys::Hotkeys>().escape_taken();
+                    (pressed && !ours && !p.pinned && !p.hidden).then_some(p.hwnd).flatten()
+                }) else {
+                    break;
+                };
+                if let Some(hwnd) = close {
+                    tracing::debug!("escape pressed: closing the price popup");
+                    sigil_overlay_win::close_window(hwnd);
+                    break;
+                }
+            }
+        });
+
         let mut changes = foreground_changes();
         let watch = cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
-                if this.update(cx, |p, _| p.sync_visibility()).is_err() {
+                if this.update(cx, |p, cx| p.sync_visibility(cx)).is_err() {
                     break;
                 }
             }
@@ -519,6 +547,7 @@ impl Panel {
             socket_icons: Vec::new(),
             _icons_task: None,
             _ticker: ticker,
+            _escape: escape,
         };
         panel.load_socket_icons(cx);
         panel.load_picture(cx);
@@ -543,7 +572,7 @@ impl Panel {
     /// Unpinned, the popup is only on screen while the game (or the popup) is in front:
     /// alt-tab, a minimised game or the desktop hide it; the game coming back shows it.
     /// Clicking the popup never takes focus from the game, so it doesn't hide it.
-    fn sync_visibility(&mut self) {
+    fn sync_visibility(&mut self, cx: &mut gpui::App) {
         let Some(hwnd) = self.hwnd else { return };
         let show = self.pinned
             || sigil_overlay_win::is_game_foreground()
@@ -554,6 +583,10 @@ impl Panel {
         } else if !show && !self.hidden {
             sigil_overlay_win::hide_window(hwnd);
             self.hidden = true;
+        }
+        // Escape closes the popup while it is up beside the game; a pinned one stays.
+        if cx.has_global::<crate::hotkeys::Hotkeys>() {
+            cx.global_mut::<crate::hotkeys::Hotkeys>().set_escape(show && !self.pinned);
         }
     }
 
@@ -1428,6 +1461,7 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.hwnd.is_none() {
             self.hwnd = crate::hwnd(window);
+            self.sync_visibility(cx);
         }
         // Measure the content's natural height and fit the window to it (up to 80% of the
         // game's height; past that the content scrolls), then place it beside the tooltip.
@@ -1627,7 +1661,7 @@ impl Panel {
                             .child(pin_icon(self.pinned))
                             .on_click(cx.listener(|p, _, _, cx| {
                                 p.pinned = !p.pinned;
-                                p.sync_visibility();
+                                p.sync_visibility(cx);
                                 cx.notify();
                             })),
                     )
@@ -1641,7 +1675,12 @@ impl Panel {
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("✕")
-                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                if cx.has_global::<crate::hotkeys::Hotkeys>() {
+                                    cx.global_mut::<crate::hotkeys::Hotkeys>().set_escape(false);
+                                }
+                                window.remove_window();
+                            })),
                     ),
             )
     }
@@ -2045,7 +2084,7 @@ impl Panel {
                                 .pr_1()
                                 .text_xs()
                                 .text_color(rgb(TEXT))
-                                .child(format!("≥ {}", format_bound(p.min(tolerance)))),
+                                .child(format!("{} {}", if p.key == "area_level" { "=" } else { "≥" }, format_bound(p.min(tolerance)))),
                         ),
                 );
             }

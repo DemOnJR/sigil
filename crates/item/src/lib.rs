@@ -317,10 +317,11 @@ impl Item {
     }
 
     pub fn priced_by_name(&self) -> bool {
-        matches!(
-            self.rarity,
-            Some(Rarity::Currency | Rarity::DivinationCard | Rarity::Unique)
-        ) || self.class.contains("Stackable")
+        // Currency that has an item level and no stack is one of a kind (a wombgift): it is
+        // sold on the trade site by that level, not on the exchange by its name.
+        let single = self.item_level.is_some() && self.stack_size.is_none();
+        matches!(self.rarity, Some(Rarity::DivinationCard | Rarity::Unique))
+            || (self.rarity == Some(Rarity::Currency) || self.class.contains("Stackable")) && !single
             || self.base.starts_with("Uncut ")
     }
 }
@@ -608,6 +609,15 @@ mod tests {
         let quest = parse("Item Class: Quest Items\nRarity: Quest\nAncient Crisis Fragment\n--------\nA carved piece of something older than the Vaal.\n").unwrap();
         assert!(quest.is_quest());
         assert!(!parse(CURRENCY).unwrap().is_quest());
+    }
+
+    #[test]
+    fn a_wombgift_is_not_priced_by_its_name() {
+        let gift = parse("Item Class: Wombgifts\r\nRarity: Currency\r\nLavish Wombgift\r\n--------\r\nItem Level: 79\r\nRequires 558 Hiveblood\r\n--------\r\nCan grow into a Currency item on the Genesis Tree\r\n").unwrap();
+        assert_eq!(gift.item_level, Some(79));
+        assert!(!gift.priced_by_name());
+        assert!(parse(CURRENCY).unwrap().priced_by_name());
+        assert!(parse(UNCUT).unwrap().priced_by_name());
     }
 
     const CURRENCY: &str = "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 3/20\n--------\nAugments a Rare item with a new random modifier\n--------\nRight click this item then left click a rare item to apply it.\n";

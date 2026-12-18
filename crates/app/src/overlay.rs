@@ -818,7 +818,7 @@ fn find_cards(
             if line.1 == line.0 || top + title_h >= y1 {
                 continue;
             }
-            let title = read_padded(ocr, frame, left, top, right - left, title_h);
+            let title = read_title(ocr, frame, left, top, right - left, title_h);
             if letters(&title).len() < 4 {
                 continue;
             }
@@ -829,6 +829,31 @@ fn find_cards(
     }
     *last = (hash, cards.clone());
     cards
+}
+
+/// The name in a card's top bar. Windows' text recognition sometimes returns nothing for a
+/// name it reads without trouble at twice the size, so a strip that gave no name is read
+/// once more enlarged.
+fn read_title(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> String {
+    let first = read_padded(ocr, frame, x, y, w, h);
+    if letters(&first).len() >= 4 {
+        return first;
+    }
+    const PAD: usize = 30;
+    let strip = crop(frame, x, y, w, h);
+    let (pw, ph) = (w * 2 + 2 * PAD, h * 2 + 2 * PAD);
+    let mut buf = vec![0u8; pw * ph * 4];
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[10, 15, 20, 255]);
+    }
+    for row in 0..h * 2 {
+        for col in 0..w * 2 {
+            let from = ((row / 2) * w + col / 2) * 4;
+            let at = ((row + PAD) * pw + col + PAD) * 4;
+            buf[at..at + 4].copy_from_slice(&strip[from..from + 4]);
+        }
+    }
+    ocr.read(&buf, pw as u32, ph as u32).into_iter().map(|l| l.text).max_by_key(String::len).unwrap_or_default()
 }
 
 /// Read a small strip of text: Windows' text recognition needs room around the letters, so
@@ -1253,7 +1278,20 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 })
             {
                 let key = tip.query.key();
-                pins.retain(|p| p.rect != slot.0);
+                // An item of several cells has one price, in its top right cell, whichever of
+                // its cells the mouse is on.
+                let centre = (slot.0.0 + slot.0.2 / 2.0, slot.0.1 + slot.0.3 / 2.0);
+                let whole = calm.iter().chain(&seen).map(|s| s.rect).find(|r| {
+                    r.2 > slot.1 * 1.5 || r.3 > slot.1 * 1.5
+                } && centre.0 >= r.0 && centre.0 < r.0 + r.2 && centre.1 >= r.1 && centre.1 < r.1 + r.3);
+                let slot = match whole {
+                    Some(r) => ((slot.0.0 + ((r.0 + r.2 - slot.0.0 - slot.0.2) / slot.1).round() * slot.1, slot.0.1 - ((slot.0.1 - r.1) / slot.1).round() * slot.1, slot.0.2, slot.0.3), slot.1),
+                    None => slot,
+                };
+                // Not recognised as one item: the same tooltip read a few cells away is the
+                // same item still, so its earlier price moves here.
+                let reach = slot.1 * 3.5;
+                pins.retain(|p| p.rect != slot.0 && !(p.key == key && !p.quest && (p.rect.0 - slot.0.0).abs() < reach && (p.rect.1 - slot.0.1).abs() < reach));
                 pins.push(Pin { rect: slot.0, cell: slot.1, key, look: None, hover: Some(slot_look(&frame, slot.0)), quest: false });
                 pins.truncate(64);
             }
@@ -2518,9 +2556,12 @@ mod tests {
         use super::{letters, match_name};
         use sigil_proto::{ItemId, item_id};
         let names: Vec<(String, ItemId)> =
-            ["Stone of Lazhwar", "Stormweaver", "The Three Dragons", "Ming's Heart"].iter().map(|n| (letters(n), item_id(n))).collect();
+            ["Stone of Lazhwar", "Stormweaver", "The Three Dragons", "Ming's Heart", "Decree of Loyalty", "Sanguine Diviner", "Sanguis Heroum", "Cloak of Defiance"].iter().map(|n| (letters(n), item_id(n))).collect();
         assert_eq!(match_name("ISTONE OF I-AZHw\u{e6}i", &names), Some(item_id("Stone of Lazhwar")));
         assert_eq!(match_name("TONE OF LAZHWA", &names), Some(item_id("Stone of Lazhwar")));
+        assert_eq!(match_name("I$DECREE OF LOYALTI&", &names), Some(item_id("Decree of Loyalty")));
+        assert_eq!(match_name("NGUINE DIVINE", &names), Some(item_id("Sanguine Diviner")));
+        assert_eq!(match_name("[OAK OF DEFIANC&", &names), Some(item_id("Cloak of Defiance")));
         // Nothing like any name: no price rather than a wrong one.
         assert_eq!(match_name("STORM OF LAZARUS", &names), None);
         assert_eq!(match_name("ORNATE FRAME", &names), None);

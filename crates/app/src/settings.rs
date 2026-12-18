@@ -241,7 +241,15 @@ impl SettingsView {
 
     /// A card holding rows, like a shadcn card.
     fn card(rows: Vec<AnyElement>) -> gpui::Div {
-        div().flex().flex_col().rounded_lg().border_1().border_color(rgb(BORDER)).bg(rgb(SURFACE)).overflow_hidden().children(rows)
+        // Every row draws a line under itself; the last one's would double the card's own
+        // border, so the rows sit one pixel lower than the card is tall and it is cut off.
+        div()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .overflow_hidden()
+            .child(div().flex().flex_col().mb(px(-1.)).children(rows))
     }
 
     fn toggle(id: &'static str, on: bool, cx: &mut Context<Self>, flip: fn(&mut Config)) -> impl IntoElement {
@@ -908,6 +916,9 @@ impl Render for SettingsView {
                 .text_size(px(10.))
                 .text_color(rgb(MUTED))
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)) } else { s.bg(rgb(SURFACE)).text_color(rgb(TEXT)) })
+                // Over the header's drag area: without this the header is found first under
+                // the mouse and a click on a button only drags the window.
+                .occlude()
                 .window_control_area(area)
                 .child(glyph)
         };
@@ -915,12 +926,12 @@ impl Render for SettingsView {
             .flex()
             .items_center()
             .gap_0p5()
-            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Min, false).on_click(|_, window, _| window.minimize_window()))
-            .child(control("win-max", if maximized { "\u{e923}" } else { "\u{e922}" }, gpui::WindowControlArea::Max, false).on_click(|_, window, _| window.zoom_window()))
-            .child(control("win-close", "\u{e8bb}", gpui::WindowControlArea::Close, true).on_click(cx.listener(|_, _, window, cx| {
-                reapply(cx);
-                window.remove_window();
-            })));
+            // No click handlers of our own: Windows acts on the press and release itself, and a
+            // handler here would take the press away from it (closing goes through
+            // `on_window_should_close`, like the old title bar's button).
+            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Min, false))
+            .child(control("win-max", if maximized { "\u{e923}" } else { "\u{e922}" }, gpui::WindowControlArea::Max, false))
+            .child(control("win-close", "\u{e8bb}", gpui::WindowControlArea::Close, true));
         let rows = match section {
             Section::General => self.general(cx),
             Section::Trade => self.trade(cx),

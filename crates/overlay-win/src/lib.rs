@@ -25,6 +25,36 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// The pixel buffer of the last frame let go, kept for the next capture: a frame is 8 MB at
+/// 1080p and one is taken about twice a second, so a fresh one each time means Windows
+/// handing over (and zeroing) two thousand pages for every look at the game.
+static SPARE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if let Ok(mut spare) = SPARE.lock() {
+            if self.bgra.capacity() > spare.capacity() {
+                *spare = std::mem::take(&mut self.bgra);
+            }
+        }
+    }
+}
+
+/// A buffer of `len` bytes for a capture, reusing the spare one. Its contents are whatever
+/// the last frame held: the capture overwrites all of it.
+fn frame_buffer(len: usize) -> Vec<u8> {
+    let mut buf = SPARE.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
+    buf.resize(len, 0);
+    buf
+}
+
+/// Let go of the spare frame buffer (the game went to the background).
+pub fn drop_spare_frame() {
+    if let Ok(mut spare) = SPARE.lock() {
+        *spare = Vec::new();
+    }
+}
+
 /// A native window handle (`HWND` on Windows), as an integer so callers need no FFI types.
 pub type RawHwnd = isize;
 
@@ -71,6 +101,22 @@ mod imp {
         }
         let by_title = unsafe { FindWindowW(std::ptr::null(), name.as_ptr()) };
         (!by_title.is_null()).then_some(by_title as RawHwnd)
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
+    }
+
+    /// Hand the pages this process is not using back to Windows. Start-up touches far more
+    /// than the idle app needs (the graphics driver, fonts, the icon set being read); what is
+    /// needed again comes back on first use. For quiet moments only: never while the game is
+    /// in front.
+    pub fn trim_memory() {
+        super::drop_spare_frame();
+        // SAFETY: the pseudo-handle of this process; (MAX, MAX) asks for a trim, no limits.
+        unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
     }
 
     pub fn is_game_foreground() -> bool {
@@ -482,7 +528,7 @@ mod imp {
                 biCompression: BI_RGB,
                 ..std::mem::zeroed()
             };
-            let mut pixels = vec![0u8; (r.width * r.height * 4) as usize];
+            let mut pixels = super::frame_buffer((r.width * r.height * 4) as usize);
             let rows = if ok {
                 GetDIBits(mem, bmp, 0, r.height as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS)
             } else {
@@ -525,6 +571,7 @@ mod imp {
     use super::{RawHwnd, Rect};
     pub fn game_window() -> Option<RawHwnd> { None }
     pub fn is_game_foreground() -> bool { false }
+    pub fn trim_memory() {}
     /// Display scale of the game window (1.0 = 96 DPI), to convert its physical pixels
     /// into the logical pixels GPUI uses.
     pub fn game_scale() -> f32 {

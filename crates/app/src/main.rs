@@ -154,12 +154,12 @@ fn open_panel(
 /// Save the game's picture as PNG in `%APPDATA%\sigil\diagnostics` (Sigil's own windows are
 /// excluded from captures, so the picture shows exactly what recognition sees).
 fn save_snapshot() -> anyhow::Result<std::path::PathBuf> {
-    let frame = sigil_overlay_win::capture_game().ok_or_else(|| anyhow::anyhow!("game window not found"))?;
+    let mut frame = sigil_overlay_win::capture_game().ok_or_else(|| anyhow::anyhow!("game window not found"))?;
     let dir = config::dir().join("diagnostics");
     std::fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let path = dir.join(format!("sigil-{stamp}.png"));
-    let mut rgba = frame.bgra;
+    let mut rgba = std::mem::take(&mut frame.bgra);
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
         px[3] = 255;

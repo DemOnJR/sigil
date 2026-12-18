@@ -38,10 +38,12 @@ struct Prepared {
     art: u64,
     w: u8,
     h: u8,
-    /// Brightness-normalised RGB per fingerprint pixel (3 values each).
-    norm: Vec<f32>,
-    /// Brightness-normalised grey per fingerprint pixel (for greyed-out items on screen).
-    grey: Vec<f32>,
+    /// RGB per fingerprint pixel (3 bytes each), as the picture has it. Kept as bytes: the
+    /// brightness-normalised value is `byte * scale - offset`, worked out while comparing,
+    /// which costs a fifth of the memory of keeping it as floats.
+    rgb: Vec<u8>,
+    scale: f32,
+    offset: f32,
     /// Share of each cell the art covers (alpha), row by row: an empty-looking cell is
     /// allowed under an item only where its art is (nearly) transparent.
     cover: Vec<f32>,
@@ -49,8 +51,8 @@ struct Prepared {
     colour: f32,
     /// Weighted mean grey of the art (0..1), before normalising.
     mean: f32,
-    /// Alpha weight per pixel (zero where ignored).
-    weight: Vec<f32>,
+    /// Alpha weight per pixel, 0–255 (zero where ignored).
+    weight: Vec<u8>,
     total: f32,
 }
 
@@ -74,21 +76,29 @@ pub const SMALL_MARGIN: f32 = 1.25;
 pub const LARGE_MAX: f32 = 0.62;
 pub const LARGE_MARGIN: f32 = 1.15;
 
+/// One byte step of a 0–1 value.
+const BYTE: f32 = 1.0 / 255.0;
+
+/// Sum of byte weights as a 0–1 total.
+fn weigh(weight: &[u8]) -> f32 {
+    weight.iter().map(|&w| w as f32 * BYTE).sum()
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Weighted mean and standard deviation of the grey level.
-fn stats(rgb: &[f32], weight: &[f32], total: f32) -> (f32, f32) {
+fn stats(rgb: &[f32], weight: &[u8], total: f32) -> (f32, f32) {
     let mut mean = 0.0;
     for (k, &w) in weight.iter().enumerate() {
-        mean += w * (rgb[k * 3] + rgb[k * 3 + 1] + rgb[k * 3 + 2]) / 3.0;
+        mean += w as f32 * BYTE * (rgb[k * 3] + rgb[k * 3 + 1] + rgb[k * 3 + 2]) / 3.0;
     }
     mean /= total;
     let mut var = 0.0;
     for (k, &w) in weight.iter().enumerate() {
         let g = (rgb[k * 3] + rgb[k * 3 + 1] + rgb[k * 3 + 2]) / 3.0 - mean;
-        var += w * g * g;
+        var += w as f32 * BYTE * g * g;
     }
     (mean, (var / total).sqrt() + 0.02)
 }
@@ -111,16 +121,16 @@ impl Catalog {
                     let i = (y * pw + x) * 4;
                     rgb.extend(icon.px[i..i + 3].iter().map(|&v| v as f32 / 255.0));
                     let stack_corner = icon.w == 1 && icon.h == 1 && y < SMALL_SIDE * 3 / 10 && x < SMALL_SIDE * 37 / 100;
-                    weight.push(if stack_corner { 0.0 } else { icon.px[i + 3] as f32 / 255.0 });
+                    weight.push(if stack_corner { 0 } else { icon.px[i + 3] });
                 }
             }
-            let total = weight.iter().sum::<f32>();
+            let total = weigh(&weight);
             if total < 8.0 {
                 continue;
             }
             let (mean, sd) = stats(&rgb, &weight, total);
-            let norm = rgb.iter().map(|v| (v - mean) / sd).collect();
-            let grey = rgb.chunks_exact(3).map(|c| ((c[0] + c[1] + c[2]) / 3.0 - mean) / sd).collect();
+            let (scale, offset) = (BYTE / sd, mean / sd);
+            let bytes: Vec<u8> = icon.px.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
             let mut cover = vec![0f32; icon.w as usize * icon.h as usize];
             for y in 0..ph {
                 for x in 0..pw {
@@ -135,10 +145,10 @@ impl Catalog {
             let colour = rgb
                 .chunks_exact(3)
                 .zip(&weight)
-                .map(|(c, w)| w * (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])))
+                .map(|(c, &w)| w as f32 * BYTE * (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])))
                 .sum::<f32>()
                 / total;
-            let p = Prepared { item: icon.item, art, w: icon.w, h: icon.h, norm, grey, cover, colour, mean, weight, total };
+            let p = Prepared { item: icon.item, art, w: icon.w, h: icon.h, rgb: bytes, scale, offset, cover, colour, mean, weight, total };
             if icon.w == 1 && icon.h == 1 { small.push(p) } else { large.push(p) }
         }
         let mut by_item = HashMap::new();
@@ -194,10 +204,10 @@ impl Catalog {
             let mut upper = icon.clone();
             for (k, w) in upper.weight.iter_mut().enumerate() {
                 if k / SMALL_SIDE >= SMALL_SIDE * 55 / 100 {
-                    *w = 0.0;
+                    *w = 0;
                 }
             }
-            upper.total = upper.weight.iter().sum();
+            upper.total = weigh(&upper.weight);
             if upper.total <= 0.0 {
                 continue;
             }
@@ -280,54 +290,61 @@ const BARE_COLOUR: f32 = 0.03;
 const GREYED_SHARE: f32 = 0.45;
 
 fn distance(sample: &[f32], icon: &Prepared, limit: f32) -> f32 {
-    let (mean, sd) = stats(sample, &icon.weight, icon.total);
-    let mut colour = 0.0;
-    for (k, &w) in icon.weight.iter().enumerate() {
-        let c = &sample[k * 3..k * 3 + 3];
+    // One pass over the box for its weighted mean, spread and colourfulness. Weights stay
+    // as bytes here (0–255), so every total below is 255 times the 0–1 one.
+    let total = icon.total * 255.0;
+    let (mut sum, mut squares, mut colour) = (0f32, 0f32, 0f32);
+    for (c, &w) in sample.chunks_exact(3).zip(&icon.weight) {
+        if w == 0 {
+            continue;
+        }
+        let w = w as f32;
+        let g = (c[0] + c[1] + c[2]) / 3.0;
+        sum += w * g;
+        squares += w * g * g;
         colour += w * (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]));
     }
+    let mean = sum / total;
+    let sd = (squares / total - mean * mean).max(0.0).sqrt() + 0.02;
     // Greyed out (Favours you cannot afford): the box has far less colour than the art, or
     // none at all. Then only the shape (brightness) can be compared. Otherwise colour counts:
     // some currency differs only by colour.
-    let colour = colour / icon.total;
+    let colour = colour / total;
     let greyed = colour < GREY_SATURATION || (icon.colour > 0.08 && colour < icon.colour * GREYED_SHARE);
+    // `(box - mean) / sd - (byte * scale - offset)`, with the constants gathered.
+    let inv = 1.0 / sd;
+    let shift = icon.offset - mean * inv;
     if greyed {
-        return grey_distance(sample, icon, mean, sd, limit);
+        let stop = limit * total;
+        let mut acc = 0.0;
+        for ((c, i), &w) in sample.chunks_exact(3).zip(icon.rgb.chunks_exact(3)).zip(&icon.weight) {
+            if w == 0 {
+                continue;
+            }
+            let art = (i[0] as f32 + i[1] as f32 + i[2] as f32) / 3.0 * icon.scale;
+            let d = (c[0] + c[1] + c[2]) / 3.0 * inv + shift - art;
+            acc += d * d * w as f32;
+            if acc > stop {
+                return f32::INFINITY;
+            }
+        }
+        return acc / total;
     }
-    let shape = f32::INFINITY;
-    let stop = limit.min(shape) * icon.total * 3.0;
+    let stop = limit * total * 3.0;
     let mut acc = 0.0;
-    for (k, &w) in icon.weight.iter().enumerate() {
-        if w == 0.0 {
+    for ((c, i), &w) in sample.chunks_exact(3).zip(icon.rgb.chunks_exact(3)).zip(&icon.weight) {
+        if w == 0 {
             continue;
         }
-        let mut d2 = 0.0;
-        for ch in 0..3 {
-            let d = (sample[k * 3 + ch] - mean) / sd - icon.norm[k * 3 + ch];
-            d2 += d * d;
-        }
-        acc += d2 * w;
-        if acc > stop {
-            return shape;
-        }
-    }
-    (acc / icon.total / 3.0).min(shape)
-}
-
-fn grey_distance(sample: &[f32], icon: &Prepared, mean: f32, sd: f32, limit: f32) -> f32 {
-    let stop = limit * icon.total;
-    let mut acc = 0.0;
-    for (k, &w) in icon.weight.iter().enumerate() {
-        if w == 0.0 {
-            continue;
-        }
-        let d = ((sample[k * 3] + sample[k * 3 + 1] + sample[k * 3 + 2]) / 3.0 - mean) / sd - icon.grey[k];
-        acc += d * d * w;
+        let d0 = c[0] * inv + shift - i[0] as f32 * icon.scale;
+        let d1 = c[1] * inv + shift - i[1] as f32 * icon.scale;
+        let d2 = c[2] * inv + shift - i[2] as f32 * icon.scale;
+        acc += (d0 * d0 + d1 * d1 + d2 * d2) * w as f32;
         if acc > stop {
             return f32::INFINITY;
         }
     }
-    acc / icon.total
+    acc / total / 3.0
 }
 
 /// Best and runner-up (different picture) among `icons` for one sample.

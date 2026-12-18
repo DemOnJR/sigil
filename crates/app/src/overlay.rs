@@ -183,7 +183,7 @@ pub fn start(cx: &mut App, services: Services) {
                         set.icons.into_iter().map(|p| Icon { item: p.item.0, w: p.w, h: p.h, px: p.px }).collect();
                     tracing::info!(icons = icons.len(), "icon fingerprints loaded");
                     let n = icons.len();
-                    catalog_tx.send((Catalog::new(&icons), n)).ok();
+catalog_tx.send((Catalog::new(&icons), n)).ok();
                 }
                 Err(err) => tracing::warn!(%err, "no icon fingerprints: prices on items are off"),
             }
@@ -824,6 +824,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     // what the picture cannot show (unidentified, corrupted, the mods), so it wins over it.
     let mut checks: Vec<((f32, f32, f32, f32), f32, f64, Option<[u8; 16]>)> = Vec::new();
     let mut equip: Vec<Equip> = std::fs::read(equip_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut idle = 0u32;
     loop {
         let started = Instant::now();
         let in_front = sigil_overlay_win::is_game_foreground();
@@ -841,9 +842,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     return;
                 }
             }
+            // Ten seconds in the background: give Windows back what the app is not using.
+            idle += 1;
+            if idle == 15 {
+                sigil_overlay_win::trim_memory();
+            }
             std::thread::sleep(Duration::from_millis(700));
             continue;
         };
+        idle = 0;
         let hash = frame_hash(&frame);
         // A finished price check may belong on a slot of a frame that has not changed.
         if !CHECKED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {

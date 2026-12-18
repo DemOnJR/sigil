@@ -189,6 +189,7 @@ fn open(cx: &mut App, game: sigil_overlay_win::Rect, open: bool) -> gpui::Task<a
         if let Some(hwnd) = crate::hwnd(window) {
             // On top and never taking the keyboard from the game; it does take clicks.
             sigil_overlay_win::style_overlay(hwnd, false);
+            sigil_overlay_win::no_frame(hwnd);
             sigil_overlay_win::place_client(hwnd, x, y);
         }
         cx.new(|_| RateBar { open, hovered: false, rates: None, icons: [None, None, None, None], full })

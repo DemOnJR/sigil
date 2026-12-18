@@ -513,6 +513,15 @@ mod imp {
     static WINDOW_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Show or hide a window of Sigil's in screen captures and screen sharing.
+    /// Take away the thin frame line Windows 11 draws along the edge of a window: a
+    /// see-through strip would show it over the game.
+    pub fn no_frame(hwnd: RawHwnd) {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute};
+        let none: u32 = DWMWA_COLOR_NONE;
+        // SAFETY: a 4-byte attribute read from a live local, on a window we own.
+        unsafe { DwmSetWindowAttribute(hwnd as HWND, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4) };
+    }
+
     pub fn set_capture_excluded(hwnd: RawHwnd, excluded: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
         // SAFETY: display affinity of a window we own.
@@ -642,6 +651,7 @@ mod imp {
     pub fn set_window_capture(_: bool) {}
     pub fn window_capture_supported() -> bool { false }
     pub fn set_capture_excluded(_: RawHwnd, _: bool) {}
+    pub fn no_frame(_: RawHwnd) {}
     pub fn game_rect_of(_: RawHwnd) -> Option<Rect> { None }
     pub fn chat_command(_: &str) -> bool { false }
 }

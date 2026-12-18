@@ -202,6 +202,11 @@ impl PriceApi {
 
     /// Send a problem report written in the price popup. The error is one to show the player.
     pub async fn report_problem(&self, report: &serde_json::Value) -> std::result::Result<(), String> {
+        // A report carries what the player wrote: it never travels unencrypted, whatever
+        // address the settings name.
+        if !self.base.starts_with("https://") {
+            return Err("reports are only sent over HTTPS".into());
+        }
         let url = format!("{}/v1/reports", self.base);
         match self.http.post(url).json(report).send().await {
             Ok(resp) if resp.status().is_success() => Ok(()),
@@ -552,7 +557,14 @@ impl PriceApi {
     /// The pictures of the Divine, Exalted and Chaos Orbs, for the buttons that choose a
     /// currency. Looked up in the catalog once, then read from `cache_dir/icons/`.
     pub async fn orb_icons(&self, league: &str, cache_dir: &std::path::Path) -> [Option<std::path::PathBuf>; 3] {
-        const ORBS: [&str; 3] = ["Divine Orb", "Exalted Orb", "Chaos Orb"];
+        let found = self.named_icons(league, cache_dir, &["Divine Orb", "Exalted Orb", "Chaos Orb"]).await;
+        <[Option<std::path::PathBuf>; 3]>::try_from(found).unwrap_or([None, None, None])
+    }
+
+    /// The pictures of currency items by name, in the order asked.
+    pub async fn named_icons(&self, league: &str, cache_dir: &std::path::Path, names: &[&str]) -> Vec<Option<std::path::PathBuf>> {
+        #[allow(non_snake_case)]
+        let ORBS = names;
         let file = |name: &str| cache_dir.join("icons").join(format!("orb-{}.png", name.split(' ').next().unwrap_or(name).to_ascii_lowercase()));
         if ORBS.iter().any(|n| !file(n).exists()) {
             #[derive(serde::Deserialize)]
@@ -584,7 +596,7 @@ impl PriceApi {
                 }
             }
         }
-        ORBS.map(|n| Some(file(n)).filter(|f| f.exists()))
+        ORBS.iter().map(|n| Some(file(n)).filter(|f| f.exists())).collect()
     }
 
     /// An icon image, downloaded once into `cache_dir/icons/` and read from there afterwards.

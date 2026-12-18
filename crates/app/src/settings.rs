@@ -599,6 +599,12 @@ impl SettingsView {
             )
             .into_any_element(),
             Self::row(
+                "Exchange rates bar",
+                "A strip at the bottom of the game: a Mirror in Divine, a Divine in Exalted and Chaos. Its own button folds it.",
+                Self::toggle("rates-bar", config.rates_bar, cx, |c| c.rates_bar = !c.rates_bar),
+            )
+            .into_any_element(),
+            Self::row(
                 "Tablet and waystone prices",
                 "Prices a tablet or waystone from its tooltip: one trade search per item.",
                 Self::toggle("tooltip-prices", config.tooltip_prices, cx, |c| c.tooltip_prices = !c.tooltip_prices),

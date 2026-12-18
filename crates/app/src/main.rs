@@ -9,6 +9,7 @@ mod hotkeys;
 mod icon;
 mod overlay;
 mod panel;
+mod ratebar;
 mod settings;
 mod tooltip;
 mod updater;
@@ -389,6 +390,7 @@ fn main() {
         }
         if cx.global::<Settings>().0.screen_prices {
             overlay::start(cx, services.clone());
+            ratebar::start(cx, services.clone());
         }
         tracing::info!(
             hotkey = %cx.global::<Settings>().0.hotkey_price_check,

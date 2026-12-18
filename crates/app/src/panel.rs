@@ -211,6 +211,13 @@ pub fn set_placed(at: Option<(i32, i32)>) {
     *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = at;
 }
 
+/// Add pasted text to a one-line field of at most `max` characters: line breaks and tabs
+/// become spaces, other control characters are dropped.
+fn paste_into(text: &mut String, pasted: &str, max: usize) {
+    let room = max.saturating_sub(text.chars().count());
+    text.extend(pasted.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).take(room));
+}
+
 pub struct Panel {
     /// Where the mouse was at the price check: an equipped item's price goes on its slot.
     at: Option<(i32, i32)>,
@@ -1262,9 +1269,17 @@ impl Panel {
     /// Digits, `.` and `-` type; Backspace deletes; Tab moves to the next field;
     /// Enter searches; Escape stops editing.
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // Ctrl+V: the clipboard's text, as if typed.
+        let pasted = (event.keystroke.modifiers.control && event.keystroke.key == "v")
+            .then(|| cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default());
         if self.report.is_some() {
             cx.stop_propagation();
             match event.keystroke.key.as_str() {
+                _ if pasted.is_some() => {
+                    if let Some(text) = self.report.as_mut() {
+                        paste_into(text, pasted.as_deref().unwrap_or(""), REPORT_MAX);
+                    }
+                }
                 "enter" => self.send_report(cx),
                 "escape" => self.cancel_typing(cx),
                 "backspace" => {
@@ -1299,10 +1314,10 @@ impl Panel {
                 self.edited(row);
             }
             _ => {
-                let typed = event.keystroke.key_char.as_deref().unwrap_or("");
-                if !typed.is_empty() && typed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
+                let typed = pasted.as_deref().map(str::trim).or(event.keystroke.key_char.as_deref()).unwrap_or("");
+                if !typed.is_empty() && typed.len() <= 9 && typed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
                     if let Some(text) = self.field_mut(row, is_max) {
-                        if text.len() < 9 {
+                        if text.len() + typed.len() <= 9 {
                             text.push_str(typed);
                         }
                     }
@@ -2861,6 +2876,15 @@ mod tests {
 
     fn anchor() -> Anchor {
         Anchor { game: sigil_overlay_win::Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1.0 }
+    }
+
+    #[test]
+    fn pasted_text_is_one_line_and_fits_the_field() {
+        let mut text = "a".to_owned();
+        paste_into(&mut text, "line one\r\nline\ttwo\u{7}", 100);
+        assert_eq!(text, "aline one  line two");
+        paste_into(&mut text, &"x".repeat(500), 30);
+        assert_eq!(text.chars().count(), 30);
     }
 
     #[test]

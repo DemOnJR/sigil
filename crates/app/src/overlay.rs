@@ -100,6 +100,17 @@ pub fn pin_checked(at: (i32, i32), exalted: f64) {
     CHECKED.lock().unwrap_or_else(|e| e.into_inner()).push((at, exalted));
 }
 
+/// Tooltips priced while the mouse was on them: where the mouse was (screen) and the value.
+static TIP_AT: std::sync::Mutex<Vec<((i32, i32), f64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The tooltip under the mouse at screen `at` was valued at `exalted`: on a piece of worn
+/// gear the price stays on its slot, as after a price check. No key needs pressing.
+fn pin_hovered(at: (i32, i32), exalted: f64) {
+    let mut hovered = TIP_AT.lock().unwrap_or_else(|e| e.into_inner());
+    hovered.clear();
+    hovered.push((at, exalted));
+}
+
 /// A slot whose item was priced from its tooltip. The price stays on it until the slot's
 /// picture changes (`hash` is taken once the mouse has left, since hovering tints the slot).
 struct Pin {
@@ -205,6 +216,8 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
         let mut scenes = scene_rx;
         let mut layer: Option<(WindowHandle<Layer>, sigil_overlay_win::Rect)> = None;
         let mut tips: HashMap<String, Tip> = HashMap::new();
+        // Where the mouse was when each tooltip was last seen (screen).
+        let mut tip_at: HashMap<String, (i32, i32)> = HashMap::new();
         let mut tip_ctx: Option<(String, &'static str)> = None;
         let mut last: Option<(Scene, HashMap<ItemId, Price>)> = None;
         // Unique names of the league, to tell which unique a card's title is.
@@ -253,6 +266,11 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
                 }
                 Msg::Priced(key, exalted, retry) => {
                     let failed = retry.is_some();
+                    // The mouse may have moved on while the search ran: the price still
+                    // belongs to the slot the tooltip was on.
+                    if let (Some(exalted), Some(at)) = (exalted, tip_at.get(&key)) {
+                        pin_hovered(*at, exalted);
+                    }
                     tips.insert(key, Tip::Done { exalted, failed, retry: retry.unwrap_or(TIP_FRESH), at: Instant::now() });
                     match &last {
                         Some((scene, prices)) => (scene.clone(), Some(prices.clone())),
@@ -273,9 +291,11 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
                     (c.tooltip_prices, c.share_checks)
                 });
                 if stale && enabled && let Some(rare) = tip.query.rare.clone() {
-                    // A rare: no search, only what players' searches of similar items found.
+                    // A rare: what players' searches of similar items found; failing that,
+                    // its own search, of which hovering starts one every few seconds at most.
                     tips.insert(key.clone(), Tip::Pending);
                     let (services, tx) = (services.clone(), priced_tx.clone());
+                    let status = cx.update(|cx| cx.global::<crate::settings::Settings>().0.trade_status);
                     services.clone().rt.spawn(async move {
                         const AGAIN: Duration = Duration::from_secs(10 * 60);
                         let league = services.league();
@@ -285,10 +305,58 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
                             None => None,
                         };
                         tracing::info!(base = %rare.base, ?band, found = found.is_some(), "rare tooltip estimate");
-                        let _ = match found {
-                            Some(alike) => tx.send(Msg::Priced(key, Some(alike.estimate_ex), None)),
-                            None => tx.send(Msg::Priced(key, None, Some(AGAIN))),
+                        if let Some(alike) = found {
+                            tx.send(Msg::Priced(key, Some(alike.estimate_ex), None)).ok();
+                            return;
+                        }
+                        let search = services.trade.clone().zip(services.stats.get().and_then(|stats| Some((rare.item(stats)?, stats))));
+                        let Some((trade, (mut item, stats))) = search else {
+                            tx.send(Msg::Priced(key, None, Some(AGAIN))).ok();
+                            return;
                         };
+                        // The tooltip writes the base in capitals; the trade site wants its
+                        // name. A base not known (misread) is not searched at all.
+                        let known = crate::api::PriceApi::bases_now(&crate::config::dir())
+                            .and_then(|bases| bases.keys().find(|name| name.eq_ignore_ascii_case(&item.base)).cloned());
+                        let Some(base) = known else {
+                            tracing::info!(base = %item.base, "rare tooltip: base not known, no search");
+                            tx.send(Msg::Priced(key, None, Some(AGAIN))).ok();
+                            return;
+                        };
+                        item.base = base;
+                        if let Some(wait) = hover_search_wait() {
+                            tx.send(Msg::Priced(key, None, Some(wait))).ok();
+                            return;
+                        }
+                        // Items with at least 90% of each mod that tells this one apart: what
+                        // the popup's "-10%" search asks, so both show the same price.
+                        let chosen: Vec<sigil_trade::ModFilter> = sigil_trade::identity(&item, stats)
+                            .into_iter()
+                            .map(|index| sigil_trade::ModFilter { index, min: sigil_trade::suggested_min(&item.mods[index], 0.1), max: None })
+                            .collect();
+                        let body = sigil_trade::build_query(&item, stats, &chosen, status);
+                        let mut out = price_tooltip_report(&services, &trade, &body, share).await;
+                        // Nothing listed has all of its mods: what items with all but one of
+                        // them are listed for. Shown as an estimate ("~"), and not filed as a
+                        // search of similar items, which it is not.
+                        let mut loose = false;
+                        if matches!(out, Ok((None, _))) && let Some(wider) = all_but_one(&body) {
+                            loose = true;
+                            out = price_tooltip_report(&services, &trade, &wider, share).await.map(|(value, _)| (value, None));
+                        }
+                        tracing::info!(base = %rare.base, loose, value = ?out.as_ref().ok().and_then(|o| o.0), "rare tooltip search");
+                        if let Err(err) = &out {
+                            tracing::warn!(%err, "rare tooltip search failed");
+                        }
+                        let retry = match &out {
+                            Ok(_) => None,
+                            Err(sigil_trade::TradeError::RateLimited(d)) => Some((*d).clamp(Duration::from_secs(2), TIP_RETRY)),
+                            Err(_) => Some(TIP_RETRY),
+                        };
+                        if let (Ok((_, Some(report))), Some(band), true) = (&out, &band, share) {
+                            services.api.report_similar(&league, band, report).await;
+                        }
+                        tx.send(Msg::Priced(key, out.ok().and_then(|(value, _)| value), retry)).ok();
                     });
                 } else if stale && enabled && let Some(trade) = services.trade.clone() {
                     tips.insert(key.clone(), Tip::Pending);
@@ -324,6 +392,18 @@ catalog_tx.send((Catalog::new(&icons), n)).ok();
             }
             let Some((handle, _)) = &layer else { continue };
 
+            if let Some(tip) = &scene.tooltip
+                && let Some(at) = sigil_overlay_win::cursor_pos()
+            {
+                let key = tip.query.key();
+                if let Some(Tip::Done { exalted: Some(exalted), failed: false, .. }) = tips.get(&key) {
+                    pin_hovered(at, *exalted);
+                }
+                if tip_at.len() > 64 {
+                    tip_at.clear();
+                }
+                tip_at.insert(key, at);
+            }
             let labels = if !has_any {
                 // A tooltip search finishing later must not bring back labels of this old scene.
                 last = None;
@@ -1237,6 +1317,21 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         in_grid.push((mx, my, exalted));
                     }
                 }
+                // A tooltip priced while the mouse was on a worn item: the same, without a key.
+                for ((sx, sy), exalted) in std::mem::take(&mut *TIP_AT.lock().unwrap_or_else(|e| e.into_inner())) {
+                    let (mx, my) = ((sx - game.x) as f32, (sy - game.y) as f32);
+                    let hit = (0..EQUIP_SLOTS.len()).find(|&i| {
+                        let r = slot_rect(i);
+                        mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3
+                    });
+                    if let Some(slot) = hit
+                        && !equip.iter().any(|e| e.slot == slot && (e.exalted - exalted).abs() < 0.005)
+                    {
+                        equip.retain(|e| e.slot != slot);
+                        equip.push(Equip { slot, exalted, look: None });
+                        changed = true;
+                    }
+                }
                 let on_slot = (0..EQUIP_SLOTS.len()).any(|i| under(&slot_rect(i)));
                 equip.retain_mut(|e| {
                     let (x, y, w, h) = slot_rect(e.slot);
@@ -1819,12 +1914,55 @@ async fn price_tooltip(
     body: &serde_json::Value,
     share: bool,
 ) -> Result<Option<f64>, sigil_trade::TradeError> {
+    price_tooltip_report(services, trade, body, share).await.map(|(value, _)| value)
+}
+
+/// The same search asking for all but one of its mods, whichever: for an item nothing
+/// listed matches in full. `None` with fewer than four mods, where one fewer says too little.
+fn all_but_one(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut wider = body.clone();
+    let group = wider["query"]["stats"].as_array_mut()?.iter_mut().find(|g| g["type"] == "and")?;
+    let mods = group["filters"].as_array()?.len();
+    if mods < 4 {
+        return None;
+    }
+    group["type"] = serde_json::json!("count");
+    group["value"] = serde_json::json!({ "min": mods - 1 });
+    Some(wider)
+}
+
+/// When the last search started by hovering a rare began.
+static HOVER_SEARCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Hovering starts a search of the trade site this often at most, however many items the
+/// mouse passes over: the site's allowance stays with the price check the player asks for.
+const HOVER_SEARCH_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a search started by hovering must still wait; `None` takes the turn.
+fn hover_search_wait() -> Option<Duration> {
+    let mut last = HOVER_SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+    match last.map(|at| at.elapsed()) {
+        Some(since) if since < HOVER_SEARCH_EVERY => Some(HOVER_SEARCH_EVERY - since),
+        _ => {
+            *last = Some(Instant::now());
+            None
+        }
+    }
+}
+
+/// [`price_tooltip`], with the summary of the live search when there was one (none when
+/// the price came from a shared check).
+async fn price_tooltip_report(
+    services: &Services,
+    trade: &sigil_trade::TradeClient,
+    body: &serde_json::Value,
+    share: bool,
+) -> Result<(Option<f64>, Option<crate::api::CheckReport>), sigil_trade::TradeError> {
     let league = services.league();
     // Another Sigil user priced the same tablet or waystone in the last hour: no trade search.
     let key = sigil_trade::check_key(&league, body);
     if let Some(hit) = services.api.shared_check(&league, &key).await {
         tracing::info!(minutes = hit.minutes_ago(), reports = hit.reports, "tooltip price from a shared check");
-        return Ok(hit.estimate_ex);
+        return Ok((hit.estimate_ex, None));
     }
     // Tablet and waystone prices are automatic: they leave the last searches of the trade
     // site's window to Alt+E, which the user asked for.
@@ -1834,10 +1972,11 @@ async fn price_tooltip(
     let search = trade.search(&league, body).await?;
     let first: Vec<String> = search.result.iter().take(10).cloned().collect();
     if first.is_empty() {
+        let report = crate::api::CheckReport::of(None, 0, &[]);
         if share {
-            services.api.report_check(&league, &key, &crate::api::CheckReport::of(None, 0, &[])).await;
+            services.api.report_check(&league, &key, &report).await;
         }
-        return Ok(None);
+        return Ok((None, Some(report)));
     }
     let listings = trade.fetch(&search.id, &first).await?;
     let mut rates: HashMap<String, Option<f64>> = HashMap::new();
@@ -1859,10 +1998,11 @@ async fn price_tooltip(
         }
     }
     let value = sigil_trade::estimate(&values, search.total).map(|e| e.value);
+    let report = crate::api::CheckReport::of(value, search.total, &values);
     if share && value.is_some() {
-        services.api.report_check(&league, &key, &crate::api::CheckReport::of(value, search.total, &values)).await;
+        services.api.report_check(&league, &key, &report).await;
     }
-    Ok(value)
+    Ok((value, value.is_some().then_some(report)))
 }
 
 /// The tooltip's price, top right in its title bar (`?` grey: nothing listed).
@@ -2305,6 +2445,22 @@ mod tests {
 
     /// Reads the cards of a saved capture of the uniques collection tab:
     /// `SIGIL_TEST_PNG=<file> cargo test -p sigil cards_of_a_capture -- --ignored --nocapture`.
+    #[test]
+    fn a_search_with_no_match_is_widened_by_one_mod() {
+        let f = |n: usize| serde_json::json!({ "query": { "stats": [
+            { "type": "count", "value": { "min": 1 }, "filters": [{ "id": "a" }, { "id": "b" }] },
+            { "type": "and", "filters": (0..n).map(|i| serde_json::json!({ "id": format!("s{i}"), "value": { "min": 1 } })).collect::<Vec<_>>() },
+        ] } });
+        let wider = super::all_but_one(&f(5)).unwrap();
+        assert_eq!(wider["query"]["stats"][1]["type"], "count");
+        assert_eq!(wider["query"]["stats"][1]["value"]["min"], 4);
+        // The "either stat" group and every bound stay as they were.
+        assert_eq!(wider["query"]["stats"][0], f(5)["query"]["stats"][0]);
+        assert_eq!(wider["query"]["stats"][1]["filters"], f(5)["query"]["stats"][1]["filters"]);
+        // Three mods: two of them say too little about a price.
+        assert!(super::all_but_one(&f(3)).is_none());
+    }
+
     #[test]
     #[ignore = "needs a capture and Windows text recognition"]
     fn cards_of_a_capture() {

@@ -31,6 +31,10 @@ pub struct Config {
     /// Where the player dragged the price popup to, from the game's top-left corner
     /// (physical px); unset = top middle.
     pub popup_at: Option<[i32; 2]>,
+    /// The strip at the bottom of the game with the Mirror and Divine rates.
+    pub rates_bar: bool,
+    /// Whether that strip is unfolded (its own button folds it).
+    pub rates_bar_open: bool,
     /// How the price popup prefills each mod's Min: Exact, −10%, −50% or Any.
     pub popup_mode: PopupMode,
     /// The price popup's last choice of how new listings may be and what they are priced
@@ -81,6 +85,8 @@ impl Default for Config {
             trade_status: sigil_trade::TradeStatus::Securable,
             popup_extra: [0.0, 0.0],
             popup_at: None,
+            rates_bar: true,
+            rates_bar_open: true,
             popup_mode: PopupMode::Minus10,
             popup_listed: String::new(),
             popup_priced: String::new(),

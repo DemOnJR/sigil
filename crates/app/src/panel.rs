@@ -85,10 +85,23 @@ impl TradeView {
 }
 
 /// Column the listing table is sorted by (locally; sorting never searches again).
+/// Which of the filter dropdowns is open.
+#[derive(Clone, Copy, PartialEq)]
+enum Menu {
+    Listed,
+    Priced,
+    Status,
+}
+
+/// What the filter buttons show for each choice of `sigil_trade::LISTED` and `PRICED`.
+const LISTED_SHORT: [&str; 6] = ["Time", "3h", "12h", "1d", "3d", "1w"];
+const PRICED_SHORT: [&str; 5] = ["Currency", "Exalted", "Divine", "Ex / Div", "Chaos"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortKey {
     Price,
     Seller,
+    Level,
     Age,
 }
 
@@ -200,6 +213,8 @@ pub struct Panel {
     /// The item as searched: `item` with resistances, life and attributes folded into
     /// totals. The mod rows, their ticks and Min/Max fields index its mods.
     search: Item,
+    /// `search` without the single mods behind its totals: what similar items are told by.
+    folded: Item,
     league: String,
     services: Services,
     anchor: Option<Anchor>,
@@ -219,7 +234,10 @@ pub struct Panel {
     /// Which listings to search (Instant Buyout, In Person, ...); starts at the Settings default.
     status: TradeStatus,
     /// The status dropdown is open.
-    status_open: bool,
+    menu: Option<Menu>,
+    /// Show the filters that start unticked too (mods the search leaves out, the item's
+    /// own properties): hidden until asked for, to keep the popup short.
+    show_hidden: bool,
     /// Keyboard focus of the popup (key presses go to the field being edited).
     focus: FocusHandle,
     trade: Load<TradeView>,
@@ -233,6 +251,14 @@ pub struct Panel {
     default_chosen: Vec<bool>,
     /// Filters changed since the last search.
     dirty: bool,
+    /// Ask for corrupted listings only (a corrupted item's default); off asks for either.
+    match_corrupted: bool,
+    /// The item's own properties a search can ask for, and which are asked.
+    props: Vec<(sigil_trade::Property, bool)>,
+    /// Listings made within this time only: an index of `sigil_trade::LISTED`.
+    listed: usize,
+    /// Listings priced in this currency only: an index of `sigil_trade::PRICED`.
+    priced: usize,
     /// Size last applied to the window (`None` = resize and place on the next frame).
     applied: Rc<Cell<Option<(f32, f32)>>>,
     /// The player moved or resized this popup: stop placing it beside the tooltip.
@@ -254,6 +280,10 @@ pub struct Panel {
     sort: (SortKey, bool),
     /// A short note shown in place of a listing's seller: (listing, text, success).
     row_note: Option<(usize, &'static str, bool)>,
+    /// The listing whose eye the mouse is on: its item shows in the card.
+    peek: Option<usize>,
+    /// Ends a look when the mouse leaves the window (no hover event comes then).
+    peek_task: Option<Task<()>>,
     /// Whisper being typed into game chat (one at a time: one click → one message).
     whisper_task: Option<Task<()>>,
     /// What sits in each socket (`item.socketed_with`, once the rune effects are known, so
@@ -329,11 +359,16 @@ impl Panel {
         let stats = services.stats.get();
 
         // Uniques are found by name, with their own mods to compare rolls: no totals.
-        let search = if item.priced_by_name() || item.rarity == Some(Rarity::Unique) {
+        let folded = if item.priced_by_name() || item.rarity == Some(Rarity::Unique) {
             item.clone()
         } else {
             sigil_trade::combined(&item)
         };
+        // After the totals, the single mods they are made of: unticked, for a search that
+        // wants one of them by itself (cold resistance rather than any resistance).
+        let mut search = folded.clone();
+        let parts: Vec<_> = item.mods.iter().filter(|m| !folded.mods.contains(m)).cloned().collect();
+        search.mods.extend(parts);
         let searchable: Vec<bool> = search
             .mods
             .iter()
@@ -345,8 +380,10 @@ impl Panel {
             .mods
             .iter()
             .zip(&searchable)
-            .map(|(m, ok)| {
+            .enumerate()
+            .map(|(i, (m, ok))| {
                 by_mods
+                    && i < folded.mods.len()
                     && *ok
                     && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Pseudo)
                     && !sigil_trade::minor(m)
@@ -414,6 +451,8 @@ impl Panel {
             }
         });
 
+        let props: Vec<_> =
+            if item.priced_by_name() { Vec::new() } else { sigil_trade::properties(&search).into_iter().map(|p| (p, false)).collect() };
         let item_socketed = item.socketed();
         let mut panel = Self {
             pinned: false,
@@ -423,6 +462,7 @@ impl Panel {
             at: sigil_overlay_win::cursor_pos(),
             item,
             search,
+            folded,
             league,
             services,
             anchor,
@@ -435,10 +475,21 @@ impl Panel {
             maxs,
             editing: None,
             status: cx.global::<crate::settings::Settings>().0.trade_status,
-            status_open: false,
+            menu: None,
+            show_hidden: false,
             focus: cx.focus_handle(),
             trade: Load::Skipped,
             dirty: false,
+            match_corrupted: true,
+            props,
+            listed: {
+                let id = &cx.global::<crate::settings::Settings>().0.popup_listed;
+                sigil_trade::LISTED.iter().position(|c| c.0 == id.as_str()).unwrap_or(0)
+            },
+            priced: {
+                let id = &cx.global::<crate::settings::Settings>().0.popup_priced;
+                sigil_trade::PRICED.iter().position(|c| c.0 == id.as_str()).unwrap_or(0)
+            },
             applied: Rc::new(Cell::new(None)),
             user_placed: Rc::new(Cell::new(false)),
             extra: {
@@ -458,6 +509,8 @@ impl Panel {
             more_task: None,
             sort: (SortKey::Price, false),
             row_note: None,
+            peek: None,
+            peek_task: None,
             whisper_task: None,
             list_scroll: ScrollHandle::new(),
             socketed: item_socketed,
@@ -527,8 +580,36 @@ impl Panel {
     /// The shared-check key of the search the popup would run now.
     fn check_key(&self) -> Option<String> {
         let stats = self.services.stats.get()?;
-        let query = sigil_trade::build_query(&self.search, stats, &self.chosen_filters(), self.status);
-        Some(sigil_trade::check_key(&self.league, &query))
+        Some(sigil_trade::check_key(&self.league, &self.query(stats)))
+    }
+
+    /// Keep the popup's choices for the next item: the mode, the listing type, how new and
+    /// priced in what.
+    fn remember(&self, cx: &mut Context<Self>) {
+        let (mode, status) = (self.mode, self.status);
+        let (listed, priced) = (sigil_trade::LISTED[self.listed].0, sigil_trade::PRICED[self.priced].0);
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.0.popup_mode = mode;
+            s.0.trade_status = status;
+            s.0.popup_listed = listed.to_owned();
+            s.0.popup_priced = priced.to_owned();
+            s.0.save();
+        });
+    }
+
+    /// The search as the popup stands.
+    fn query(&self, stats: &sigil_trade::StatIndex) -> serde_json::Value {
+        let mut query = sigil_trade::build_query(&self.search, stats, &self.chosen_filters(), self.status);
+        if self.search.corrupted && !self.match_corrupted {
+            sigil_trade::any_corruption(&mut query);
+        }
+        let tolerance = self.mode.tolerance().unwrap_or(0.0);
+        for (p, _) in self.props.iter().filter(|(_, on)| *on) {
+            sigil_trade::require(&mut query, p.group, p.key, p.min(tolerance));
+        }
+        sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
+        sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
+        query
     }
 
     /// The band of similar items this popup may read or add to: the mods it opened with,
@@ -538,13 +619,17 @@ impl Panel {
             return None;
         }
         let stats = self.services.stats.get()?;
-        sigil_trade::band_key(&self.league, &self.search, stats, &sigil_trade::identity(&self.search, stats))
+        sigil_trade::band_key(&self.league, &self.folded, stats, &sigil_trade::identity(&self.folded, stats))
     }
 
     /// Whether the search about to run prices this item itself: the opening mods at Exact or
     /// −10% of their values, no Max typed. Only then is its result filed for similar items.
     fn band_to_report(&self) -> Option<String> {
         let tight = matches!(self.mode, Mode::Exact | Mode::Minus10)
+            && self.match_corrupted
+            && self.listed == 0
+            && self.priced == 0
+            && self.props.iter().all(|(_, on)| !on)
             && self.mins == prefill_mins(&self.search, self.mode)
             && self.maxs.iter().all(|m| m.trim().is_empty());
         if tight { self.band_key() } else { None }
@@ -568,7 +653,11 @@ impl Panel {
         }
         let (league, s) = (self.league.clone(), self.services.clone());
         let band = self.band_key();
-        tracing::debug!(base = %self.item.base, ?band, "price check band");
+        if let Some(stats) = self.services.stats.get() {
+            let text = sigil_trade::band_text(&self.league, &self.folded, stats, &sigil_trade::identity(&self.folded, stats));
+            let mods: Vec<String> = self.search.mods.iter().map(|m| format!("{:?} {}", m.kind, m.text)).collect();
+            tracing::debug!(base = %self.item.base, ?band, ?text, ?mods, "price check band");
+        }
         self.trade = Load::Loading;
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let api = s.api.clone();
@@ -651,8 +740,8 @@ impl Panel {
             self.trade = Load::Failed("trade stat list still loading, try Search again".into());
             return;
         };
-        let chosen = self.chosen_filters();
-        let key = sigil_trade::check_key(&self.league, &sigil_trade::build_query(&self.search, &stats, &chosen, self.status));
+        let query = self.query(&stats);
+        let key = sigil_trade::check_key(&self.league, &query);
         self.held = None;
         self.similar = None;
         let band = self.band_to_report();
@@ -670,7 +759,7 @@ impl Panel {
             return;
         }
         let share = cx.global::<crate::settings::Settings>().0.share_checks;
-        let (item, league, s, status) = (self.search.clone(), self.league.clone(), self.services.clone(), self.status);
+        let (league, s) = (self.league.clone(), self.services.clone());
         let api = s.api.clone();
         self.shared = None;
         self.trade = Load::Loading;
@@ -682,7 +771,7 @@ impl Panel {
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let result = s
                 .run(async move {
-                    let check = client.price_check(&league, &item, &stats, &chosen, status).await?;
+                    let check = client.price_check_query(&league, &query).await?;
                     let mut rates = HashMap::new();
                     let currencies: Vec<String> = check.listings.iter().map(|l| l.currency.clone()).collect();
                     add_rates(&api, &league, currencies, &mut rates).await;
@@ -1055,6 +1144,8 @@ impl Panel {
                 v(a).total_cmp(&v(b))
             }),
             SortKey::Seller => order.sort_by_key(|&i| l[i].seller.to_lowercase()),
+            // Highest item level first.
+            SortKey::Level => order.sort_by_key(|&i| std::cmp::Reverse(l[i].item.as_ref().and_then(|it| it.item_level).unwrap_or(0))),
             // Newest first.
             SortKey::Age => order.sort_by_key(|&i| std::cmp::Reverse(l[i].indexed_at().unwrap_or(0))),
         }
@@ -1079,6 +1170,10 @@ impl Panel {
                     cx.notify();
                 }))
         };
+        // Gear has an item level worth a column, and a card for the eye to show the item in.
+        let eyes = has_card(&self.item);
+        let levels = eyes && view.check.listings.iter().any(|l| l.item.as_ref().is_some_and(|it| it.item_level.is_some()));
+        let actions = if eyes { 78. } else { 56. };
         let head = div()
             .flex()
             .items_center()
@@ -1090,8 +1185,9 @@ impl Panel {
             .border_color(rgba(BORDER))
             .child(div().w(px(118.)).flex_shrink_0().child(header("sort-price", "Price", SortKey::Price)))
             .child(div().flex_1().min_w(px(0.)).child(header("sort-seller", "Seller", SortKey::Seller)))
+            .when(levels, |d| d.child(div().w(px(28.)).flex_shrink_0().child(header("sort-level", "iLvl", SortKey::Level))))
             .child(div().w(px(34.)).flex_shrink_0().child(header("sort-age", "Listed", SortKey::Age)))
-            .child(div().w(px(56.)).flex_shrink_0());
+            .child(div().w(px(actions)).flex_shrink_0());
 
         let rows = self.sorted_listings(view).into_iter().map(|i| {
             let l = &view.check.listings[i];
@@ -1141,14 +1237,58 @@ impl Panel {
                             }
                         })),
                 )
+                .when(levels, |d| {
+                    let level = l.item.as_ref().and_then(|it| it.item_level).map(|v| v.to_string()).unwrap_or_default();
+                    d.child(div().w(px(28.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(level))
+                })
                 .child(div().w(px(34.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(format_age(l.indexed_at())))
                 .child(
                     div()
-                        .w(px(56.))
+                        .w(px(actions))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
                         .gap_1()
+                        // The eye: while the mouse is on it, the card shows this seller's item.
+                        .when(l.item.is_some() && eyes, |d| {
+                            d.child(
+                                div()
+                                    .id(("eye", i))
+                                    .size(px(18.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(rgba(0xffffff14)))
+                                    .child(eye_icon(self.peek == Some(i)))
+                                    .on_hover(cx.listener(move |p, on: &bool, _, cx| {
+                                        let peek = if *on { Some(i) } else { p.peek.filter(|at| *at != i) };
+                                        if p.peek != peek {
+                                            p.peek = peek;
+                                            let from = sigil_overlay_win::cursor_pos();
+                                            p.peek_task = peek.zip(from).map(|(_, (x0, y0))| {
+                                                cx.spawn(async move |this, cx| {
+                                                    loop {
+                                                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                                                        let away = sigil_overlay_win::cursor_pos().is_none_or(|(x, y)| (x - x0).abs().max((y - y0).abs()) > 40);
+                                                        if away {
+                                                            this.update(cx, |p, cx| {
+                                                                p.peek = None;
+                                                                p.peek_task = None;
+                                                                cx.notify();
+                                                            })
+                                                            .ok();
+                                                            break;
+                                                        }
+                                                    }
+                                                })
+                                            });
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         // One click → one chat message (the whisper), like the hideout key.
                         // Message icon: sends the listing's "Hi, I would like to buy your …"
                         // whisper to the seller. Instant Buyout listings come without a whisper
@@ -1345,14 +1485,8 @@ impl Render for Panel {
             })
             .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price()))
             .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
-            .when(self.wants_trade() && !self.item.mods.is_empty(), |d| d.child(self.render_mods(cx)))
-            .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Sigil isn't affiliated with or endorsed by Grinding Gear Games."),
-            );
+            .when(self.wants_trade() && !(self.item.mods.is_empty() && self.props.is_empty()), |d| d.child(self.render_mods(cx)))
+            .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)));
 
         // One window, two touching columns: the pinned item card (the game hides its own
         // tooltip once the mouse leaves the item) and the Evaluate column. They open, move
@@ -1401,13 +1535,15 @@ impl Panel {
         let item = &self.item;
         let color = rarity_color(item.rarity);
         let mut facts: Vec<String> = Vec::new();
-        if let Some(l) = item.item_level {
+        // The card beside the popup already shows the level, quality and sockets.
+        let carded = has_card(item);
+        if let Some(l) = item.item_level.filter(|_| !carded) {
             facts.push(format!("Item Level {l}"));
         }
-        if let Some(q) = item.quality.filter(|q| *q > 0) {
+        if let Some(q) = item.quality.filter(|q| *q > 0 && !carded) {
             facts.push(format!("Quality +{q}%"));
         }
-        if item.sockets > 0 {
+        if item.sockets > 0 && !carded {
             facts.push(format!("{} socket{}", item.sockets, if item.sockets == 1 { "" } else { "s" }));
         }
         if let Some(n) = item.stack_size.filter(|n| *n > 1) {
@@ -1446,7 +1582,6 @@ impl Panel {
                 d.when_some(item.name.clone(), |d, n| d.child(name_line(n).text_base())).child(name_line(item.base.clone()))
             })
             .child(div().text_xs().text_color(rgb(MUTED)).child(facts.join(" · ")))
-            .when(item.corrupted, |d| d.child(div().text_xs().text_color(rgb(0xd20000)).child("Corrupted")))
             .when(item.unidentified, |d| d.child(div().text_xs().text_color(rgb(DOWN)).child("Unidentified")))
             .when_some(item.dps().filter(|d| d.total() > 0.), |d, dps| {
                 let stat = |label: &'static str, v: f64, c: u32| {
@@ -1543,7 +1678,13 @@ impl Panel {
     /// A copy of the game's tooltip from the advanced copy: properties, implicits, and every
     /// mod with its roll range, Prefix/Suffix in the margin and its tier at the end.
     fn render_card(&self) -> impl IntoElement {
-        let item = &self.item;
+        // The item of the listing being looked at, in place of the player's own.
+        let peeked = self.peek.and_then(|i| match &self.trade {
+            Load::Ready(view) => view.check.listings.get(i)?.item.as_ref(),
+            _ => None,
+        });
+        let own = peeked.is_none();
+        let item = peeked.unwrap_or(&self.item);
         let color = rarity_color(item.rarity);
         let separator = || div().my_1p5().h(px(1.)).w_full().bg(color.opacity(0.35));
         let centered = |text: String| div().w_full().flex().justify_center().child(text);
@@ -1604,7 +1745,8 @@ impl Panel {
             )
             .child(div().mt_1().w_full().flex().justify_center().text_color(rgb(MUTED)).child(item.class.clone()))
             // The item's picture at its inventory size (30 px a cell), whole, never cropped.
-            .when_some(self.picture.clone(), |d, (file, w, h)| {
+            .when(!own, |d| d.child(div().mt_1().w_full().flex().justify_center().text_color(rgb(ACCENT)).child("Seller's item")))
+            .when_some(self.picture.clone().filter(|_| own), |d, (file, w, h)| {
                 d.child(
                     div().w_full().flex().justify_center().pt_2().child(
                         gpui::img(file)
@@ -1623,7 +1765,8 @@ impl Panel {
                 .child(separator())
                 .when_some(item.item_level, |d, l| d.child(property(&format!("Item Level: {l}"))))
                 .children(requirements.into_iter().map(property))
-                .when(item.sockets > 0, |d| d.child(self.render_sockets()));
+                .when(item.sockets > 0 && own, |d| d.child(self.render_sockets()))
+                .when(item.sockets > 0 && !own, |d| d.child(property(&format!("Sockets: {}", item.sockets))));
         }
 
         let mod_line = |m: &sigil_item::Mod, text_color: u32| {
@@ -1659,7 +1802,8 @@ impl Panel {
         ];
         for (kinds, text_color) in groups {
             let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| kinds.contains(&m.kind)).collect();
-            if !mods.is_empty() {
+            // The player's own mods are the rows of the popup: the card lists only a seller's.
+            if !mods.is_empty() && !own {
                 card = card.child(separator()).children(mods.into_iter().map(|m| {
                     let c = match m.kind {
                         ModKind::Fractured => 0xa29162,
@@ -1683,15 +1827,13 @@ impl Panel {
         let body = match &self.price {
             Load::Loading => div().text_color(rgb(MUTED)).child("Loading price…"),
             Load::Failed(e) => div().text_color(rgb(DOWN)).child(format!("Price API: {e}")),
-            Load::Skipped | Load::Ready(None) => div().text_xs().text_color(rgb(MUTED)).child(
-                if self.item.rarity == Some(Rarity::Unique) {
-                    "No cached price for this unique: search live listings below."
-                } else if self.item.priced_by_name() {
-                    "No exchange trades for this item yet."
-                } else {
-                    "Priced by its modifiers: pick the ones that matter and search."
-                },
-            ),
+            // An item priced by its mods has nothing to say here: the mod list is the answer.
+            Load::Skipped | Load::Ready(None) if !(self.item.rarity == Some(Rarity::Unique) || self.item.priced_by_name()) => div(),
+            Load::Skipped | Load::Ready(None) => div().text_xs().text_color(rgb(MUTED)).child(if self.item.rarity == Some(Rarity::Unique) {
+                "No cached price for this unique: search live listings below."
+            } else {
+                "No exchange trades for this item yet."
+            }),
             Load::Ready(Some(p)) => {
                 let change = p.change * 100.0;
                 let age_min = now().saturating_sub(p.as_of) / 60;
@@ -1747,9 +1889,15 @@ impl Panel {
     fn render_mods(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_0p5();
         let mut last_kind = None;
+        let mut hidden = 0;
         for (i, m) in self.search.mods.iter().enumerate() {
             let searchable = self.searchable.get(i).copied().unwrap_or(false);
             let checked = self.chosen.get(i).copied().unwrap_or(false);
+            // A mod that opened unticked and still is: out of sight until asked for.
+            if !checked && !self.default_chosen.get(i).copied().unwrap_or(false) && !self.show_hidden {
+                hidden += 1;
+                continue;
+            }
             // A thin rule between implicits and the explicit block, like the game's separators.
             if last_kind.is_some_and(|k| (k == ModKind::Explicit) != (m.kind == ModKind::Explicit)) {
                 list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
@@ -1794,7 +1942,9 @@ impl Panel {
                             }
                         }))
                     })
-                    .child(checkbox(checked, searchable))
+                    // Ticked by a click on the row itself: a chosen mod is lit, the others dim.
+                    .when(checked, |d| d.bg(rgba(0xffffff0d)))
+                    .when(!checked, |d| d.opacity(if searchable { 0.5 } else { 0.3 }))
                     .child(
                         div()
                             .w(px(30.))
@@ -1829,34 +1979,158 @@ impl Panel {
             .text_color(rgb(MUTED))
             .child(div().w(px(42.)).flex().justify_center().child("Min"))
             .child(div().w(px(42.)).flex().justify_center().child("Max"));
+        // A corrupted item is compared with corrupted ones; unticked, with either kind.
+        if self.search.corrupted {
+            let on = self.match_corrupted;
+            list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER))).child(
+                div()
+                    .id("corrupted")
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)))
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.match_corrupted = !p.match_corrupted;
+                        p.dirty = true;
+                        cx.notify();
+                    }))
+                    .when(on, |d| d.bg(rgba(0xffffff0d)))
+                    .when(!on, |d| d.opacity(0.5))
+                    .child(div().w(px(30.)).flex_shrink_0())
+                    .child(div().flex_1().text_color(if on { rgb(0xd20000) } else { rgb(MUTED) }).child(if on { "Corrupted" } else { "Corrupted or not" })),
+            );
+        }
+        // The item's own properties: unticked until asked for.
+        hidden += self.props.iter().filter(|(_, on)| !on && !self.show_hidden).count();
+        if self.props.iter().any(|(_, on)| *on || self.show_hidden) {
+            let tolerance = self.mode.tolerance().unwrap_or(0.0);
+            list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
+            for (i, (p, on)) in self.props.iter().enumerate() {
+                let on = *on;
+                if !on && !self.show_hidden {
+                    continue;
+                }
+                list = list.child(
+                    div()
+                        .id(("prop", i))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)))
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            if let Some((_, on)) = p.props.get_mut(i) {
+                                *on = !*on;
+                                p.dirty = true;
+                                cx.notify();
+                            }
+                        }))
+                        .when(on, |d| d.bg(rgba(0xffffff0d)))
+                        .when(!on, |d| d.opacity(0.5))
+                        .child(div().w(px(30.)).flex_shrink_0())
+                        .child(div().flex_1().min_w(px(0.)).text_color(rgb(TEXT)).child(p.label))
+                        .child(
+                            div()
+                                .w(px(92.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .pr_1()
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(format!("≥ {}", format_bound(p.min(tolerance)))),
+                        ),
+                );
+            }
+        }
+        if hidden > 0 || self.show_hidden {
+            let label = if self.show_hidden { "Hide unused filters".to_owned() } else { format!("Show {hidden} more filter{}", if hidden == 1 { "" } else { "s" }) };
+            list = list.child(
+                div()
+                    .id("hidden")
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)).text_color(rgb(TEXT)))
+                    .child(label)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.show_hidden = !p.show_hidden;
+                        cx.notify();
+                    })),
+            );
+        }
         div().flex().flex_col().gap_0p5().child(head).child(list)
     }
 
-    /// Exact / Broad toggle and the Search button.
-    /// The listing-status dropdown: a compact button; its options open below the controls.
-    fn render_status_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.status_open;
+    /// A dropdown button of the filter row: its choice, lit when it narrows the search.
+    fn menu_button(&self, id: &'static str, menu: Menu, label: &'static str, any: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.menu == Some(menu);
         div()
-            .id("status")
+            .id(id)
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
+            .px_1p5()
             .py_1()
             .rounded_lg()
             .text_xs()
             .cursor_pointer()
             .bg(rgba(SURFACE))
             .border_1()
-            .border_color(if open { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
-            .text_color(rgb(TEXT))
+            // Lit when it narrows the search; the listing type always holds a choice.
+            .border_color(if open || (!any && menu != Menu::Status) { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
+            .text_color(if any { rgb(MUTED) } else { rgb(TEXT) })
             .hover(|s| s.bg(rgba(0xffffff14)))
-            .child(short_status(self.status))
-            .child(chevron(open))
-            .on_click(cx.listener(|p, _, _, cx| {
-                p.status_open = !p.status_open;
+            .child(label)
+            .on_click(cx.listener(move |p, _, _, cx| {
+                p.menu = if p.menu == Some(menu) { None } else { Some(menu) };
                 cx.notify();
             }))
+    }
+
+    /// The open dropdown's choices for the time or the currency of listings.
+    fn render_choice_menu(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
+        let (labels, current): (Vec<&'static str>, usize) = match menu {
+            Menu::Listed => (sigil_trade::LISTED.iter().map(|c| c.1).collect(), self.listed),
+            _ => (sigil_trade::PRICED.iter().map(|c| c.1).collect(), self.priced),
+        };
+        div().flex().flex_col().p_0p5().rounded_lg().bg(rgba(SURFACE)).border_1().border_color(rgba(BORDER)).children(
+            labels.into_iter().enumerate().map(|(i, label)| {
+                let on = i == current;
+                div()
+                    .id(("choice", i))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if on { rgb(ACCENT) } else { rgb(TEXT) })
+                    .hover(|s| s.bg(rgba(0xffffff14)))
+                    .child(label)
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        let slot = if menu == Menu::Listed { &mut p.listed } else { &mut p.priced };
+                        if *slot != i {
+                            *slot = i;
+                            p.dirty = true;
+                            p.remember(cx);
+                        }
+                        p.menu = None;
+                        cx.notify();
+                    }))
+            }),
+        )
     }
 
     fn render_status_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1884,8 +2158,9 @@ impl Panel {
                         if p.status != status {
                             p.status = status;
                             p.dirty = true;
+                            p.remember(cx);
                         }
-                        p.status_open = false;
+                        p.menu = None;
                         cx.notify();
                     }))
             }))
@@ -1896,7 +2171,7 @@ impl Panel {
             let active = self.mode == mode;
             div()
                 .id(id)
-                .px_2p5()
+                .px_1()
                 .py_1()
                 .rounded_md()
                 .text_xs()
@@ -1910,6 +2185,7 @@ impl Panel {
                         p.mode = mode;
                         p.mins = prefill_mins(&p.search, mode);
                         p.dirty = true;
+                        p.remember(cx);
                         cx.notify();
                     }
                 }))
@@ -1920,10 +2196,11 @@ impl Panel {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .p_0p5()
                     .rounded_lg()
                     .bg(rgba(SURFACE))
@@ -1935,11 +2212,14 @@ impl Panel {
                     .child(segment("any", Mode::Any)),
             )
             .child(div().flex_1())
-            .child(self.render_status_button(cx))
+            .child(self.menu_button("listed", Menu::Listed, LISTED_SHORT[self.listed], self.listed == 0, cx))
+            .child(self.menu_button("priced", Menu::Priced, PRICED_SHORT[self.priced], self.priced == 0, cx))
+            .child(self.menu_button("status", Menu::Status, short_status(self.status), false, cx))
             .child(
                 div()
                     .id("search")
-                    .px_4()
+                    .flex_shrink_0()
+                    .px_2()
                     .py_1p5()
                     .rounded_lg()
                     .text_xs()
@@ -1957,7 +2237,10 @@ impl Panel {
                     .when(!enabled, |d| d.bg(rgba(SURFACE)).text_color(rgb(MUTED)))
                     .child(if busy { "Searching…" } else { "Search" }),
             );
-        div().flex().flex_col().gap_1().child(row).when(self.status_open, |d| d.child(self.render_status_menu(cx)))
+        div().flex().flex_col().gap_1().child(row).when_some(self.menu, |d, menu| match menu {
+            Menu::Status => d.child(self.render_status_menu(cx)),
+            menu => d.child(self.render_choice_menu(menu, cx)),
+        })
     }
 
     fn render_trade(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2169,31 +2452,12 @@ fn pin_icon(pinned: bool) -> impl IntoElement {
 /// The status as it fits on the popup's button.
 fn short_status(status: TradeStatus) -> &'static str {
     match status {
-        TradeStatus::Available => "Buyout + In Person",
-        TradeStatus::Securable => "Instant Buyout",
-        TradeStatus::OnlineLeague => "In Person (League)",
+        TradeStatus::Available => "Both",
+        TradeStatus::Securable => "Instant",
+        TradeStatus::OnlineLeague => "League",
         TradeStatus::Online => "In Person",
-        TradeStatus::Any => "Any status",
+        TradeStatus::Any => "Any",
     }
-}
-
-/// A small painted chevron, pointing down (or up when `open`).
-fn chevron(open: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
-            let (a, m) = if open { (0.65, 0.35) } else { (0.35, 0.65) };
-            let mut v = PathBuilder::stroke(px(1.3));
-            v.move_to(at(0.15, a));
-            v.line_to(at(0.5, m));
-            v.line_to(at(0.85, a));
-            if let Ok(path) = v.build() {
-                window.paint_path(path, rgb(MUTED));
-            }
-        },
-    )
-    .size(px(9.))
 }
 
 /// Height of the seller list's own scroll area: about 7 rows.
@@ -2228,6 +2492,38 @@ fn scrollbar(handle: ScrollHandle) -> impl IntoElement {
 }
 
 /// A small speech-bubble icon, painted (no icon font needed).
+/// An eye: look at a listing's item.
+fn eye_icon(on: bool) -> impl IntoElement {
+    let color = if on { rgb(ACCENT) } else { rgb(MUTED) };
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+            let mut lids = PathBuilder::stroke(px(1.2));
+            lids.move_to(at(0.04, 0.5));
+            lids.line_to(at(0.28, 0.24));
+            lids.line_to(at(0.72, 0.24));
+            lids.line_to(at(0.96, 0.5));
+            lids.line_to(at(0.72, 0.76));
+            lids.line_to(at(0.28, 0.76));
+            lids.close();
+            if let Ok(path) = lids.build() {
+                window.paint_path(path, color);
+            }
+            let mut pupil = PathBuilder::fill();
+            pupil.move_to(at(0.5, 0.34));
+            pupil.line_to(at(0.64, 0.5));
+            pupil.line_to(at(0.5, 0.66));
+            pupil.line_to(at(0.36, 0.5));
+            pupil.close();
+            if let Ok(path) = pupil.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+}
+
 fn message_icon(enabled: bool) -> impl IntoElement {
     let color = if enabled { rgb(ACCENT) } else { rgba(0xffffff30) };
     canvas(
@@ -2249,36 +2545,6 @@ fn message_icon(enabled: bool) -> impl IntoElement {
         },
     )
     .size(px(13.))
-}
-
-/// A 14 px checkbox; the tick is a painted path (no glyph or icon font needed).
-fn checkbox(checked: bool, enabled: bool) -> impl IntoElement {
-    div()
-        .mt(px(2.))
-        .size(px(14.))
-        .flex_shrink_0()
-        .rounded_sm()
-        .border_1()
-        .when(checked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)))
-        .when(!checked, |d| d.border_color(if enabled { rgba(0xffffff40) } else { rgba(0xffffff1a) }))
-        .when(checked, |d| {
-            d.child(
-                canvas(
-                    |_, _, _| (),
-                    |b, _, window, _| {
-                        let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
-                        let mut tick = PathBuilder::stroke(px(1.8));
-                        tick.move_to(at(0.2, 0.52));
-                        tick.line_to(at(0.42, 0.74));
-                        tick.line_to(at(0.8, 0.28));
-                        if let Ok(path) = tick.build() {
-                            window.paint_path(path, rgb(0x111318));
-                        }
-                    },
-                )
-                .size_full(),
-            )
-        })
 }
 
 fn render_chart(history: &History) -> impl IntoElement {

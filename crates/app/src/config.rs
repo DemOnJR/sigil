@@ -30,6 +30,10 @@ pub struct Config {
     pub popup_extra: [f32; 2],
     /// How the price popup prefills each mod's Min: Exact, −10%, −50% or Any.
     pub popup_mode: PopupMode,
+    /// The price popup's last choice of how new listings may be and what they are priced
+    /// in (the trade site's names; empty for any). Kept from one item to the next.
+    pub popup_listed: String,
+    pub popup_priced: String,
     /// Price tablets and waystones from their tooltip (one trade search per item).
     pub tooltip_prices: bool,
     /// Upload the summary of each live trade search (prices and counts only) so other Sigil
@@ -74,6 +78,8 @@ impl Default for Config {
             trade_status: sigil_trade::TradeStatus::Securable,
             popup_extra: [0.0, 0.0],
             popup_mode: PopupMode::Minus10,
+            popup_listed: String::new(),
+            popup_priced: String::new(),
             tooltip_prices: true,
             share_checks: true,
             screen_prices: true,
@@ -131,7 +137,7 @@ impl<'de> Deserialize<'de> for Show {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PriceUnit {
-    /// Exalted below 1 divine, divine from there up.
+    /// Exalted up to 100 exalted, divine above.
     #[default]
     Auto,
     Divine,

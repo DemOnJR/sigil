@@ -450,9 +450,12 @@ pub fn parse(text: &str) -> Result<Item, ParseError> {
         }
         // In the advanced copy a `{ ... }` header line describes the mod lines that follow it.
         let mut header: (Option<Affix>, Option<u8>, Option<String>) = (None, None, None);
+        // The advanced copy names an implicit in its header and leaves the suffix off.
+        let mut implied = false;
         for line in section {
             if line.starts_with('{') {
                 header = parse_mod_header(line);
+                implied = line.contains("Implicit Modifier");
                 continue;
             }
             // Reminder text such as `(Bleeding deals Physical Damage over time)`.
@@ -461,6 +464,9 @@ pub fn parse(text: &str) -> Result<Item, ParseError> {
             }
             if let Some(mut m) = parse_mod(line) {
                 (m.affix, m.tier) = (header.0, header.1);
+                if implied && m.kind == ModKind::Explicit {
+                    m.kind = ModKind::Implicit;
+                }
                 if m.kind == ModKind::Rune && header.0.is_none() {
                     m.source = header.2.clone();
                 }
@@ -585,6 +591,15 @@ pub fn template(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_implicit_named_only_by_its_header_is_an_implicit() {
+        let text = "Item Class: Body Armours\nRarity: Rare\nViper Curtain\nCorvus Mantle\n--------\nItem Level: 68\n--------\n{ Implicit Modifier - Minion }\nTemporary Minion Skills have +2(1-2) to Limit of Minions summoned\n--------\n{ Prefix Modifier \"Stout\" (Tier: 9) - Life }\n+79(60-79) to maximum Life\n";
+        let item = parse(text).unwrap();
+        assert_eq!(item.mods[0].kind, ModKind::Implicit);
+        assert_eq!(item.mods[1].kind, ModKind::Explicit);
+        assert_eq!(item.mods[1].tier, Some(9));
+    }
 
     const RARE: &str = "Item Class: Rings\r\nRarity: Rare\r\nGloom Loop\r\nSapphire Ring\r\n--------\r\nRequires: Level 40\r\n--------\r\nItem Level: 75\r\n--------\r\n+20% to Cold Resistance (implicit)\r\n--------\r\n+32 to maximum Life\r\n+15% to Fire Resistance\r\nAdds 3 to 7 Physical Damage to Attacks\r\n--------\r\nCorrupted\r\n";
 

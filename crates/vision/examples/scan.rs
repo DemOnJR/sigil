@@ -31,6 +31,11 @@ fn main() {
             .iter()
             .map(|i| (u64::from_str_radix(i["id"].as_str().unwrap(), 16).unwrap(), i["name"].as_str().unwrap().to_owned()))
             .collect();
+        // Priced items the icon set has no picture for: they can never be recognised.
+        let have: std::collections::HashSet<u64> = set.icons.iter().map(|p| p.item.0).collect();
+        let mut without: Vec<&str> = by_id.iter().filter(|(id, _)| !have.contains(id)).map(|(_, n)| n.as_str()).collect();
+        without.sort_unstable();
+        println!("no picture for {} of {} catalog items: {}", without.len(), by_id.len(), without.join(" | "));
         for p in set.icons {
             names.insert(p.item.0, by_id.get(&p.item.0).cloned().unwrap_or_else(|| format!("(no price) {:x}", p.item.0)));
             icons.push(Icon { item: p.item.0, w: p.w, h: p.h, px: p.px });

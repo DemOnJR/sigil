@@ -326,6 +326,83 @@ pub fn combined(item: &Item) -> Item {
     out
 }
 
+/// A property of the item itself that the trade site can filter on: its level, quality,
+/// defences, sockets or damage per second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Property {
+    pub label: &'static str,
+    /// The trade site's filter group and key (`equipment_filters`, `ar`).
+    pub group: &'static str,
+    pub key: &'static str,
+    pub value: f64,
+    /// Asked for as it is (a level, a socket count) rather than within the search's tolerance.
+    pub exact: bool,
+}
+
+impl Property {
+    /// The minimum to ask for at a tolerance (0.1 = 10% below the item's own).
+    pub fn min(&self, tolerance: f64) -> f64 {
+        if self.exact { self.value } else { (self.value * (1.0 - tolerance)).floor() }
+    }
+}
+
+/// The properties of an item a search can ask for, in the order the item shows them.
+pub fn properties(item: &Item) -> Vec<Property> {
+    let mut out = Vec::new();
+    let mut push = |label, group, key, value: f64, exact| {
+        if value > 0.0 {
+            out.push(Property { label, group, key, value, exact });
+        }
+    };
+    let shown = |name: &str| {
+        item.properties.iter().find_map(|line| {
+            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+            let digits: String = rest.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            digits.parse::<f64>().ok()
+        })
+    };
+    if let Some(dps) = item.dps() {
+        push("Physical DPS", "equipment_filters", "pdps", dps.physical, false);
+        push("Elemental DPS", "equipment_filters", "edps", dps.elemental, false);
+        push("Total DPS", "equipment_filters", "dps", dps.total(), false);
+    }
+    push("Armour", "equipment_filters", "ar", shown("Armour").unwrap_or(0.0), false);
+    push("Evasion Rating", "equipment_filters", "ev", shown("Evasion Rating").unwrap_or(0.0), false);
+    push("Energy Shield", "equipment_filters", "es", shown("Energy Shield").unwrap_or(0.0), false);
+    push("Spirit", "equipment_filters", "spirit", shown("Spirit").unwrap_or(0.0), false);
+    push("Quality", "type_filters", "quality", f64::from(item.quality.unwrap_or(0)), true);
+    push("Item Level", "type_filters", "ilvl", f64::from(item.item_level.unwrap_or(0)), true);
+    push("Rune Sockets", "equipment_filters", "rune_sockets", f64::from(item.sockets), true);
+    out
+}
+
+/// Ask a search for a minimum of one of the item's properties.
+pub fn require(query: &mut Value, group: &str, key: &str, min: f64) {
+    query["query"]["filters"][group]["filters"][key] = json!({ "min": min });
+}
+
+/// How long ago a listing may have been made, as the trade site names it.
+pub const LISTED: [(&str, &str); 6] =
+    [("", "Any time"), ("3hours", "3 hours"), ("12hours", "12 hours"), ("1day", "1 day"), ("3days", "3 days"), ("1week", "1 week")];
+
+/// The currency a listing may be priced in, as the trade site names it.
+pub const PRICED: [(&str, &str); 5] =
+    [("", "Any currency"), ("exalted", "Exalted"), ("divine", "Divine"), ("exalted_divine", "Exalted or Divine"), ("chaos", "Chaos")];
+
+/// Ask a search for listings priced in a currency (an id of [`PRICED`]; empty for any).
+pub fn priced_in(query: &mut Value, id: &str) {
+    if !id.is_empty() {
+        query["query"]["filters"]["trade_filters"]["filters"]["price"] = json!({ "option": id });
+    }
+}
+
+/// Ask a search for listings made within a time (an id of [`LISTED`]; empty for any).
+pub fn listed_within(query: &mut Value, id: &str) {
+    if !id.is_empty() {
+        query["query"]["filters"]["trade_filters"]["filters"]["indexed"] = json!({ "option": id });
+    }
+}
+
 /// Suggested minimum for a mod: its rolled value lowered by `tolerance` (0.1 = −10%),
 /// rounded down. `None` for mods without numbers.
 pub fn suggested_min(m: &sigil_item::Mod, tolerance: f64) -> Option<f64> {
@@ -404,6 +481,102 @@ pub struct Listing {
     /// The ready-to-send trade whisper (`@Character Hi, I would like to buy your ...`),
     /// filled in the same way the trade website fills it.
     pub whisper: Option<String>,
+    /// The item on sale, as the trade site describes it: to look at before buying.
+    pub item: Option<Item>,
+}
+
+/// The trade site marks game terms as `[Tag]` or `[Tag|shown text]`: keep what is shown.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find(']') else {
+            rest = &rest[open..];
+            break;
+        };
+        let inner = &rest[open + 1..open + close];
+        out.push_str(inner.rsplit('|').next().unwrap_or(inner));
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A listed item from the trade site's own description of it (`fetch`'s `item`).
+pub fn listed_item(v: &Value) -> Option<Item> {
+    let text = |key: &str| v[key].as_str().map(plain).filter(|s| !s.is_empty());
+    let base = text("typeLine").or_else(|| text("baseType"))?;
+    let rarity = match v["rarity"].as_str().unwrap_or("") {
+        "Normal" => Some(Rarity::Normal),
+        "Magic" => Some(Rarity::Magic),
+        "Rare" => Some(Rarity::Rare),
+        "Unique" => Some(Rarity::Unique),
+        _ => None,
+    };
+    // "Quality: +20%", "Requires: Level 65, 42 Str".
+    let line = |p: &Value| {
+        let name = plain(p["name"].as_str()?);
+        let values: Vec<String> =
+            p["values"].as_array().into_iter().flatten().filter_map(|pair| pair[0].as_str().map(plain)).collect();
+        Some((name, values))
+    };
+    let mut properties: Vec<String> = v["properties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(line)
+        .map(|(name, values)| if values.is_empty() { name } else { format!("{name}: {}", values.join(", ")) })
+        .collect();
+    let class = if properties.first().is_some_and(|p| !p.contains(": ")) { properties.remove(0) } else { String::new() };
+    let needs: Vec<String> =
+        v["requirements"].as_array().into_iter().flatten().filter_map(line).map(|(name, values)| {
+            let value = values.join(" ");
+            if name == "Level" { format!("Level {value}") } else { format!("{value} {name}") }
+        }).collect();
+    properties.extend(v["grantedSkills"].as_array().into_iter().flatten().filter_map(line).map(|(name, values)| format!("{name}: {}", values.join(", "))));
+    if !needs.is_empty() {
+        properties.push(format!("Requires: {}", needs.join(", ")));
+    }
+    let mut mods = Vec::new();
+    for (key, kind) in [
+        ("enchantMods", ModKind::Enchant),
+        ("runeMods", ModKind::Rune),
+        ("implicitMods", ModKind::Implicit),
+        ("fracturedMods", ModKind::Fractured),
+        ("explicitMods", ModKind::Explicit),
+        ("desecratedMods", ModKind::Desecrated),
+        ("craftedMods", ModKind::Crafted),
+    ] {
+        for m in v[key].as_array().into_iter().flatten() {
+            // A line of text, or the line with the modifiers behind it ("P2": a prefix of tier 2).
+            let Some(line) = m.as_str().or_else(|| m["description"].as_str()) else { continue };
+            let rolled = m["mods"][0]["tier"].as_str().unwrap_or("");
+            let affix = match rolled.chars().next() {
+                Some('P') => Some(sigil_item::Affix::Prefix),
+                Some('S') => Some(sigil_item::Affix::Suffix),
+                _ => None,
+            };
+            let tier = rolled.get(1..).and_then(|t| t.parse::<u8>().ok());
+            for part in plain(line).lines() {
+                let text = part.to_owned();
+                mods.push(sigil_item::Mod { display: text.clone(), text, kind, values: Vec::new(), affix, tier, source: None });
+            }
+        }
+    }
+    Some(Item {
+        class,
+        rarity,
+        name: text("name"),
+        base,
+        item_level: v["ilvl"].as_u64().map(|l| l as u32).filter(|l| *l > 0),
+        corrupted: v["corrupted"].as_bool().unwrap_or(false),
+        unidentified: v["identified"].as_bool() == Some(false),
+        sockets: v["sockets"].as_array().map_or(0, |s| s.len() as u32),
+        properties,
+        mods,
+        ..Item::default()
+    })
 }
 
 impl Listing {
@@ -448,9 +621,24 @@ pub struct TradeClient {
     search_limit: Mutex<Limiter>,
     fetch_limit: Mutex<Limiter>,
     data_limit: Mutex<Limiter>,
+    /// Where a search lockout is kept (the Unix second it ends), so a restart does not
+    /// search straight into it.
+    lock_file: Option<std::path::PathBuf>,
 }
 
 impl TradeClient {
+    /// Keep search lockouts in `file` and obey one that is still running.
+    pub fn with_lock_file(mut self, file: std::path::PathBuf) -> Self {
+        let until = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // A lockout never lasts longer than half an hour: anything more is a bad clock.
+        if until > now && until - now <= 1800 {
+            self.search_limit.get_mut().block_for(Instant::now(), Duration::from_secs(until - now));
+        }
+        self.lock_file = Some(file);
+        self
+    }
+
     /// `user_agent` must identify the tool and a contact, as GGG asks of every tool,
     /// e.g. `Sigil/0.1.0 (contact: maintainers@example.org)`.
     pub fn new(user_agent: &str) -> Result<Self, TradeError> {
@@ -463,6 +651,7 @@ impl TradeClient {
             search_limit: Mutex::new(Limiter::new()),
             fetch_limit: Mutex::new(Limiter::new()),
             data_limit: Mutex::new(Limiter::new()),
+            lock_file: None,
         })
     }
 
@@ -486,16 +675,9 @@ impl TradeClient {
         #[derive(Deserialize)]
         struct Root { result: Vec<Option<Entry>> }
         #[derive(Deserialize)]
-        struct Entry { listing: RawListing, item: Option<RawItem> }
+        struct Entry { listing: RawListing, item: Option<Value> }
         #[derive(Deserialize)]
         struct RawListing { indexed: String, price: Option<RawPrice>, account: Account, whisper: Option<String> }
-        #[derive(Deserialize)]
-        struct RawItem {
-            #[serde(default)]
-            name: String,
-            #[serde(rename = "typeLine", default)]
-            type_line: String,
-        }
         #[derive(Deserialize)]
         struct RawPrice { amount: f64, currency: String }
         #[derive(Deserialize)]
@@ -507,7 +689,8 @@ impl TradeClient {
             let root: Root = self.send(&self.fetch_limit, self.http.get(url)).await?.json().await?;
             out.extend(root.result.into_iter().flatten().filter_map(|e| {
                 let price = e.listing.price?;
-                let item_name = e.item.map(|i| format!("{} {}", i.name, i.type_line).trim().to_owned()).unwrap_or_default();
+                let item_name = e.item.as_ref().map(|i| format!("{} {}", i["name"].as_str().unwrap_or(""), i["typeLine"].as_str().unwrap_or("")).trim().to_owned()).unwrap_or_default();
+                let item = e.item.as_ref().and_then(listed_item);
                 let whisper = e.listing.whisper.map(|w| fill_whisper(&w, &item_name, price.amount, &price.currency));
                 Some(Listing {
                     amount: price.amount,
@@ -515,6 +698,7 @@ impl TradeClient {
                     seller: e.listing.account.name,
                     indexed: e.listing.indexed,
                     whisper,
+                    item,
                 })
             }));
         }
@@ -530,8 +714,12 @@ impl TradeClient {
         chosen: &[ModFilter],
         status: TradeStatus,
     ) -> Result<PriceCheck, TradeError> {
-        let query = build_query(item, stats, chosen, status);
-        let search = self.search(league, &query).await?;
+        self.price_check_query(league, &build_query(item, stats, chosen, status)).await
+    }
+
+    /// [`TradeClient::price_check`] for a search body already built.
+    pub async fn price_check_query(&self, league: &str, query: &Value) -> Result<PriceCheck, TradeError> {
+        let search = self.search(league, query).await?;
         let first: Vec<String> = search.result.iter().take(FETCH_CHUNK).cloned().collect();
         let listings = if first.is_empty() { Vec::new() } else { self.fetch(&search.id, &first).await? };
         Ok(PriceCheck {
@@ -540,7 +728,7 @@ impl TradeClient {
             url: trade_url(league, &search.id),
             query_id: search.id,
             hashes: search.result,
-            query,
+            query: query.clone(),
             league: league.to_owned(),
         })
     }
@@ -555,6 +743,7 @@ impl TradeClient {
     }
 
     async fn send(&self, limiter: &Mutex<Limiter>, req: reqwest::RequestBuilder) -> Result<reqwest::Response, TradeError> {
+        let searching = std::ptr::eq(limiter, &self.search_limit);
         // Hold the limiter for the whole request so concurrent calls queue in order.
         let mut limiter = limiter.lock().await;
         let wait = limiter.delay(Instant::now());
@@ -573,7 +762,14 @@ impl TradeClient {
                 .and_then(|v| v.to_str().ok()?.parse().ok())
                 .map_or(Duration::from_secs(60), Duration::from_secs);
             limiter.block_for(now, retry);
-            return Err(TradeError::RateLimited(retry));
+        }
+        // A lockout, told by the status or by the headers of a good answer: remember it.
+        if searching && let (Some(left), Some(file)) = (limiter.blocked_for(now), &self.lock_file) {
+            let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + left.as_secs();
+            std::fs::write(file, until.to_string()).ok();
+        }
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(TradeError::RateLimited(limiter.blocked_for(now).unwrap_or(Duration::from_secs(60))));
         }
         if !resp.status().is_success() {
             #[derive(Deserialize)]
@@ -665,6 +861,13 @@ pub fn check_key(league: &str, body: &Value) -> String {
 /// or folded into a total); everything else by base type, whose defences or damage differ.
 pub fn band_key(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) -> Option<String> {
     use sha2::{Digest, Sha256};
+    let text = band_text(league, item, stats, chosen)?;
+    Some(Sha256::digest(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// What [`band_key`] hashes: the league, the item's kind, whether it is corrupted and
+/// each mod's stat with its band.
+pub fn band_text(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) -> Option<String> {
     let mut mods: Vec<String> = chosen
         .iter()
         .filter_map(|i| {
@@ -684,8 +887,7 @@ pub fn band_key(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize]) 
         .into_iter()
         .find(|j| base.split_whitespace().any(|w| w == *j))
         .map_or_else(|| base.chars().filter(char::is_ascii_alphabetic).collect::<String>(), str::to_owned);
-    let text = format!("{league}\n{kind}\n{}\n{}", item.corrupted, mods.join(","));
-    Some(Sha256::digest(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect())
+    Some(format!("{league}\n{kind}\n{}\n{}", item.corrupted, mods.join(",")))
 }
 
 /// JSON text with object keys sorted and arrays (filter lists) sorted by their own canonical
@@ -746,6 +948,14 @@ fn parse_rfc3339(s: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se).ok()
 }
 
+/// Drop the corrupted filter from a query of [`build_query`]: corrupted and uncorrupted
+/// listings both match.
+pub fn any_corruption(query: &mut Value) {
+    if let Some(filters) = query["query"]["filters"]["misc_filters"]["filters"].as_object_mut() {
+        filters.remove("corrupted");
+    }
+}
+
 pub fn trade_url(league: &str, query_id: &str) -> String {
     format!("{TRADE_ORIGIN}/trade2/search/poe2/{}/{}", encode(league), encode(query_id))
 }
@@ -756,6 +966,42 @@ fn encode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_listed_item_reads_as_the_site_describes_it() {
+        let v = serde_json::json!({
+            "rarity": "Rare", "name": "Hypnotic Gnarl", "typeLine": "Rattling Sceptre", "ilvl": 82, "corrupted": true,
+            "properties": [{ "name": "Sceptre", "values": [] }, { "name": "[Spirit]", "values": [["130", 1]] }],
+            "requirements": [{ "name": "Level", "values": [["64", 0]] }, { "name": "[Intelligence|Int]", "values": [["65", 0]] }],
+            "sockets": [{ "type": "rune" }],
+            "implicitMods": ["Allies in your [Presence] deal 40% increased Damage"],
+            "explicitMods": ["+190 to maximum [Mana]", { "description": "+4 to Level of all [Minion] [Skill|Skills]", "mods": [{ "name": "x", "tier": "P1" }] }],
+        });
+        let item = super::listed_item(&v).unwrap();
+        assert_eq!((item.name.as_deref(), item.base.as_str(), item.class.as_str()), (Some("Hypnotic Gnarl"), "Rattling Sceptre", "Sceptre"));
+        assert_eq!(item.properties, ["Spirit: 130", "Requires: Level 64, 65 Int"]);
+        assert_eq!((item.item_level, item.sockets, item.corrupted), (Some(82), 1, true));
+        assert_eq!((item.mods[2].affix, item.mods[2].tier), (Some(sigil_item::Affix::Prefix), Some(1)));
+        let lines: Vec<_> = item.mods.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(lines, ["Allies in your Presence deal 40% increased Damage", "+190 to maximum Mana", "+4 to Level of all Minion Skills"]);
+    }
+
+    #[test]
+    fn an_items_own_properties_can_be_asked_for() {
+        let text = "Item Class: Gloves\nRarity: Rare\nMaelström Fist\nSignet Cuffs\n--------\nQuality: +20% (augmented)\nArmour: 101 (augmented)\nEnergy Shield: 29 (augmented)\n--------\nRequires: Level 65, 42 Str, 42 Int\n--------\nSockets: S \n--------\nItem Level: 83\n--------\n+44% to Cold Resistance\n--------\nCorrupted\n";
+        let item = sigil_item::parse(text).unwrap();
+        let props = super::properties(&item);
+        let seen: Vec<_> = props.iter().map(|p| (p.key, p.value)).collect();
+        assert_eq!(seen, [("ar", 101.0), ("es", 29.0), ("quality", 20.0), ("ilvl", 83.0), ("rune_sockets", 1.0)]);
+        assert_eq!(props[0].min(0.1), 90.0);
+        assert_eq!(props[3].min(0.1), 83.0, "a level is asked for as it is");
+        let mut query = serde_json::json!({ "query": { "filters": {} } });
+        super::require(&mut query, "equipment_filters", "ar", 90.0);
+        super::listed_within(&mut query, "1day");
+        super::listed_within(&mut query, "");
+        assert_eq!(query["query"]["filters"]["equipment_filters"]["filters"]["ar"]["min"], 90.0);
+        assert_eq!(query["query"]["filters"]["trade_filters"]["filters"]["indexed"]["option"], "1day");
+    }
+
     use super::*;
 
     const STATS: &str = r##"{"result":[
@@ -801,6 +1047,10 @@ mod tests {
         let filters = &q["query"]["filters"];
         assert_eq!(filters["misc_filters"]["filters"]["identified"]["option"], "false");
         assert_eq!(filters["misc_filters"]["filters"]["corrupted"]["option"], "true");
+        let mut either = build_query(&item, &StatIndex::default(), &[], TradeStatus::default());
+        any_corruption(&mut either);
+        assert!(either["query"]["filters"]["misc_filters"]["filters"].get("corrupted").is_none());
+        assert_eq!(either["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"], "false");
         assert_eq!(filters["type_filters"]["filters"]["rarity"]["option"], "unique");
     }
 

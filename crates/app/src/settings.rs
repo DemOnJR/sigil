@@ -358,7 +358,7 @@ impl SettingsView {
         }
         let units: Vec<(PriceUnit, &'static str)> = PriceUnit::ALL.iter().map(|u| (*u, u.label())).collect();
         let hint = match config.price_unit {
-            PriceUnit::Auto => "Exalted below 1 divine, divine above: 75E, 2.7D",
+            PriceUnit::Auto => "Exalted up to 100, divine above: 75E, .7D, 2.7D",
             PriceUnit::Divine => "Everything in divine: .12D, 2.7D",
             PriceUnit::Exalted => "Everything in exalted: 75E, 580E",
             PriceUnit::Chaos => "Everything in chaos: 12C, 900C",

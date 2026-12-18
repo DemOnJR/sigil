@@ -36,6 +36,9 @@ pub struct Limiter {
     rules: Vec<Rule>,
     sent: VecDeque<Instant>,
     blocked_until: Option<Instant>,
+    /// When the server last counted requests that were not ours: another tool or a browser
+    /// tab is searching from this IP, unseen until our next response.
+    foreign: Option<Instant>,
 }
 
 /// Safety margin: treat each rule as one request smaller than the server says.
@@ -60,8 +63,13 @@ impl Limiter {
         }
         self.prune(now);
         let mut wait = Duration::ZERO;
+        // Someone else searches from this IP: their requests between ours are invisible, so
+        // leave them a quarter of each window instead of one request.
+        let longest = self.rules.iter().map(|r| r.period).max().unwrap_or_default();
+        let shared = self.foreign.is_some_and(|at| now - at < longest);
         for rule in &self.rules {
-            let allowed = rule.max.saturating_sub(MARGIN).max(1) as usize;
+            let margin = if shared { MARGIN.max(rule.max / 4) } else { MARGIN };
+            let allowed = rule.max.saturating_sub(margin).max(1) as usize;
             let in_window: Vec<_> = self.sent.iter().filter(|t| now - **t < rule.period).collect();
             if in_window.len() >= allowed {
                 // Wait until enough old requests leave the window.
@@ -86,6 +94,11 @@ impl Limiter {
             let name = name.to_ascii_lowercase();
             let parsed = get(&format!("x-rate-limit-{name}")).map(parse_triples).unwrap_or_default();
             let state = get(&format!("x-rate-limit-{name}-state")).map(parse_triples).unwrap_or_default();
+            // Shortest window first: what a longer window counted beyond the shorter ones
+            // happened before those began, and must not fill them.
+            let mut parsed = parsed;
+            parsed.sort_by_key(|(_, period, _)| *period);
+            let mut shorter = Duration::ZERO;
             for (max, period, penalty) in &parsed {
                 let rule = Rule {
                     max: *max as u32,
@@ -96,10 +109,13 @@ impl Limiter {
                 // a browser tab on the trade site), add placeholders so we slow down too.
                 if let Some((used, _, _)) = state.iter().find(|(_, p, _)| p == period) {
                     let ours = self.sent.iter().filter(|t| now - **t < rule.period).count() as u64;
+                    let at = now.checked_sub(shorter).unwrap_or(now);
                     for _ in ours..*used {
-                        self.sent.push_back(now);
+                        self.sent.push_back(at);
+                        self.foreign = Some(now);
                     }
                 }
+                shorter = rule.period;
                 rules.push(rule);
             }
             for (_, _, restricted) in &state {
@@ -108,6 +124,7 @@ impl Limiter {
                 }
             }
         }
+        self.sent.make_contiguous().sort();
         if !rules.is_empty() {
             self.rules = rules;
         }
@@ -117,6 +134,11 @@ impl Limiter {
     pub fn block_for(&mut self, now: Instant, duration: Duration) {
         let until = now + duration;
         self.blocked_until = Some(self.blocked_until.map_or(until, |u| u.max(until)));
+    }
+
+    /// How long a lockout still lasts.
+    pub fn blocked_for(&self, now: Instant) -> Option<Duration> {
+        self.blocked_until.filter(|until| *until > now).map(|until| until - now)
     }
 
     pub fn budget(&mut self, now: Instant) -> Option<Budget> {
@@ -149,6 +171,39 @@ fn parse_triples(s: &str) -> Vec<(u64, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_windows_count_does_not_fill_the_short_ones() {
+        // Six hours in, so the earlier requests have a time to sit at.
+        let now = Instant::now() + Duration::from_secs(30_000);
+        let mut limiter = Limiter::new();
+        limiter.record(now);
+        // As the site answered: 134 searches in six hours, 21 of them in the last five minutes.
+        let headers = [
+            ("x-rate-limit-rules", "Ip"),
+            ("x-rate-limit-ip", "5:10:60,15:60:300,30:300:1800,600:21600:3600"),
+            ("x-rate-limit-ip-state", "1:10:0,3:60:0,21:300:0,134:21600:0"),
+        ];
+        limiter.update(now, |name| headers.iter().find(|(k, _)| *k == name).map(|(_, v)| *v));
+        assert_eq!(limiter.delay(now), Duration::ZERO, "nine of the thirty are still free");
+        assert_eq!(limiter.budget(now).map(|b| (b.remaining, b.max)), Some((4, 5)));
+    }
+
+    #[test]
+    fn another_tool_on_the_same_ip_gets_room() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new();
+        limiter.record(now);
+        // The server has counted 9 of 15 in the minute; we sent one.
+        let headers = [("x-rate-limit-rules", "Ip"), ("x-rate-limit-ip", "15:60:300"), ("x-rate-limit-ip-state", "9:60:0")];
+        limiter.update(now, |name| headers.iter().find(|(k, _)| *k == name).map(|(_, v)| *v));
+        // A quarter of the window (3 of 15) stays free for the other tool: 12 allowed, 9 used.
+        for _ in 0..3 {
+            assert_eq!(limiter.delay(now), Duration::ZERO);
+            limiter.record(now);
+        }
+        assert!(limiter.delay(now) > Duration::from_secs(50), "the 13th waits for the window");
+    }
+
     use super::*;
 
     fn headers<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<&'a str> {

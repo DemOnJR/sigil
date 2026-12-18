@@ -372,6 +372,12 @@ fn snap_to_known(img: &Image, grid: &mut Grid) {
     if KNOWN.contains(&(grid.cols, grid.rows)) {
         return;
     }
+    // The paged grids of special tabs (tablets, trials, wombgifts) are 12 × 8 and end there.
+    // Their cells are smaller than any other grid's (48.6 px at 1080p; the stash has 52.5).
+    let share = grid.cell / img.height as f32;
+    if (grid.cols, grid.rows) == (12, 8) && (0.0440..0.0460).contains(&share) {
+        return;
+    }
     // A merchant's 12 × 12 shop with its first rows red (items you can't afford) can show
     // only 10 of its rows: when a grid line is clearly drawn one row past an end, the bigger size
     // is the one.

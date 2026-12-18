@@ -44,6 +44,8 @@ pub struct SlotHit {
 /// What a slot must reach to count as filled (its picture at full brightness). Empty slots
 /// show it dimmed. Tuned on captures: see the debug log line "stash slots".
 pub const FILLED_BRIGHTNESS: f32 = 0.7;
+/// How unlike its picture a filled slot may look and still be its item (see `read_stash`).
+const FILLED_MAX: f32 = SMALL_MAX * 2.0;
 /// Share of a layout's slots that must show their own picture for it to be the open tab.
 const OPEN_SHARE: f32 = 0.35;
 /// Slots looked at before a layout is read in full.
@@ -88,6 +90,11 @@ pub fn read_stash(img: &Image, layouts: &StashLayouts, catalog: &Catalog) -> Opt
                 let Some((distance, brightness)) = catalog.compare(img, r, s.item) else { continue };
                 if distance <= SMALL_MAX {
                     shown += 1;
+                    hits.push(SlotHit { rect: r, item: s.item, distance, brightness });
+                } else if distance <= FILLED_MAX && brightness >= FILLED_BRIGHTNESS {
+                    // A filled slot whose stack number hides much of a small picture: the
+                    // slot names its item, so a looser likeness is enough. It does not
+                    // count towards telling which tab is open.
                     hits.push(SlotHit { rect: r, item: s.item, distance, brightness });
                 }
             }

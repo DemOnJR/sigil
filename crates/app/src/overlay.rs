@@ -51,6 +51,8 @@ struct Scene {
     equipped: Vec<((f32, f32, f32, f32), f32, f64, bool)>,
     /// Cards of the uniques collection tab: (picture area, cell, the title as read).
     cards: Vec<((f32, f32, f32, f32), f32, String, u8)>,
+    /// Reward rows that give a random unique of a class: (label place, cell, class key).
+    classes: Vec<((f32, f32, f32, f32), f32, String)>,
 }
 
 /// An equipped item priced by a price check. Its mods set its price, and only the copied text
@@ -201,6 +203,8 @@ pub fn start(cx: &mut App, services: Services) {
         let mut last: Option<(Scene, HashMap<ItemId, Price>)> = None;
         // Unique names of the league, to tell which unique a card's title is.
         let mut uniques: Option<(String, Vec<(String, ItemId)>)> = None;
+        // What a random unique of each class is worth, for reward lists; an hour old at most.
+        let mut class_values: Option<(String, Instant, HashMap<String, (f32, f32)>)> = None;
         while let Some(msg) = scenes.recv().await {
             let (scene, fresh_prices) = match msg {
                 Msg::Scene(scene) => {
@@ -211,6 +215,17 @@ pub fn start(cx: &mut App, services: Services) {
                         tip_ctx = Some(now_ctx);
                     }
                     let mut scene = scene;
+                    if !scene.classes.is_empty() {
+                        let league = services.league();
+                        if class_values.as_ref().is_none_or(|(l, at, _)| *l != league || at.elapsed() > Duration::from_secs(3600)) {
+                            let (api, lg) = (services.api.clone(), league.clone());
+                            match services.run(async move { api.unique_classes(&lg, &crate::config::dir()).await }).await {
+                                Some(Ok(values)) => class_values = Some((league, Instant::now(), values)),
+                                Some(Err(err)) => tracing::warn!(%err, "no prices by unique class"),
+                                None => {}
+                            }
+                        }
+                    }
                     if !scene.cards.is_empty() {
                         let league = services.league();
                         if uniques.as_ref().is_none_or(|(l, _)| *l != league) {
@@ -289,7 +304,7 @@ pub fn start(cx: &mut App, services: Services) {
                     });
                 }
             }
-            let has_any = !scene.seen.is_empty() || scene.tooltip.is_some() || !scene.pinned.is_empty() || !scene.equipped.is_empty();
+            let has_any = !scene.seen.is_empty() || scene.tooltip.is_some() || !scene.pinned.is_empty() || !scene.equipped.is_empty() || !scene.classes.is_empty();
             // Window over the game's client area, recreated when the game moves or resizes.
             if has_any && layer.as_ref().is_none_or(|(_, r)| *r != scene.game) {
                 if let Some((old, _)) = layer.take() {
@@ -313,6 +328,7 @@ pub fn start(cx: &mut App, services: Services) {
                 labels.extend(tooltip_label(&scene, &tips, &prices, unit));
                 labels.extend(pinned_labels(&scene, &tips, &prices, unit));
                 labels.extend(equipped_labels(&scene, &prices, unit));
+                labels.extend(class_labels(&scene, class_values.as_ref().map(|(_, _, v)| v), &prices, unit));
                 labels
             } else {
                 let mut ids: Vec<ItemId> = scene.seen.iter().flat_map(|s| s.items.iter().copied()).collect();
@@ -336,9 +352,11 @@ pub fn start(cx: &mut App, services: Services) {
                 labels.extend(tooltip_label(&scene, &tips, &prices, unit));
                 labels.extend(pinned_labels(&scene, &tips, &prices, unit));
                 labels.extend(equipped_labels(&scene, &prices, unit));
+                labels.extend(class_labels(&scene, class_values.as_ref().map(|(_, _, v)| v), &prices, unit));
                 last = Some((scene, prices));
                 labels
             };
+            tracing::debug!(labels = labels.len(), "labels drawn");
             let _ = handle.update(cx, |layer, _, cx| {
                 layer.labels = labels;
                 cx.notify();
@@ -543,11 +561,30 @@ fn reward_line(text: &str) -> Option<(f32, &str)> {
 /// Rows of a reward list written on parchment at the left of the screen: where to put each
 /// row's label (just left of its text), the item and how many. Read again only when the
 /// list's picture changes; the page is told by its colour before any text is read.
+/// "Unique Ring" → "ring": a row that gives a random unique of a class.
+fn reward_class(text: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("unique") {
+        return None;
+    }
+    let class: String = words.flat_map(|w| w.chars()).filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect();
+    (class.len() >= 3).then_some(class)
+}
+
+/// What a row of a reward list gives.
+#[derive(Debug, Clone, PartialEq)]
+enum Reward {
+    /// An item and how many.
+    Item(ItemId, f32),
+    /// A random unique of a class.
+    Class(String),
+}
+
 fn reward_rows(
     ocr: &sigil_overlay_win::ocr::Ocr,
     frame: &sigil_overlay_win::Frame,
-    last: &mut (u64, Vec<((f32, f32, f32, f32), ItemId, f32)>),
-) -> Vec<((f32, f32, f32, f32), ItemId, f32)> {
+    last: &mut (u64, Vec<((f32, f32, f32, f32), Reward)>),
+) -> Vec<((f32, f32, f32, f32), Reward)> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
     let (x0, y0) = (fh * 37 / 1000, fh * 10 / 100);
     let (w, h) = (fh * 48 / 100, fh * 53 / 100);
@@ -575,9 +612,12 @@ fn reward_rows(
         .read(&crop(frame, x0, y0, w, h), w as u32, h as u32)
         .into_iter()
         .filter_map(|line| {
-            let (qty, name) = reward_line(&line.text)?;
+            let reward = match reward_line(&line.text) {
+                Some((qty, name)) => Reward::Item(item_id(name), qty),
+                None => Reward::Class(reward_class(&line.text)?),
+            };
             let (x, y) = (line.rect.0 + x0 as f32, line.rect.1 + y0 as f32);
-            Some(((x - side - side * 0.2, y - 2.0, side, line.rect.3 + 4.0), item_id(name), qty))
+            Some(((x - side - side * 0.2, y - 2.0, side, line.rect.3 + 4.0), reward))
         })
         .collect::<Vec<_>>();
     *last = (hash, rows.clone());
@@ -771,11 +811,12 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let layouts = stash_layouts();
     // The last tooltip read: its picture's hash and what it was.
     let mut last_tip: (u64, Option<TipSeen>) = (0, None);
-    let mut last_rare: (u64, Option<(TipSeen, (f32, f32, f32, f32))>) = (0, None);
+    #[allow(clippy::type_complexity)]
+    let mut last_rare: ((usize, usize, usize, usize), Vec<u8>, Option<(TipSeen, (f32, f32, f32, f32))>) = ((0, 0, 0, 0), Vec::new(), None);
     let mut pins: Vec<Pin> = Vec::new();
     let mut last_title: (u64, u8) = (0, 0);
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
-    let mut last_rewards: (u64, Vec<((f32, f32, f32, f32), ItemId, f32)>) = (0, Vec::new());
+    let mut last_rewards: (u64, Vec<((f32, f32, f32, f32), Reward)>) = (0, Vec::new());
     let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
     let mut last_cursor = None;
     let (mut was_hovering, mut last_left) = (false, 0u8);
@@ -796,7 +837,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 last_hash = 0;
                 // Empty scene: hide the labels while the game is in the background.
                 let game = sigil_overlay_win::game_rect().unwrap_or(sigil_overlay_win::Rect { x: 0, y: 0, width: 0, height: 0 });
-                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new(), cards: Vec::new() })).is_err() {
+                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new(), cards: Vec::new(), classes: Vec::new() })).is_err() {
                     return;
                 }
             }
@@ -926,11 +967,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     cards = find_cards(ocr, &frame, &mut last_cards).into_iter().map(|(rect, title)| (rect, cell, title, place)).collect();
                 }
             }
+            let mut classes = Vec::new();
             // A reward list on parchment (Runeshape Combinations): rows of "3x Exalted Orb".
             if hidden & IN_OTHER == 0 && let Some(ocr) = ocr.as_ref() {
                 let cell = img.height as f32 * 0.0487;
-                for (rect, item, qty) in reward_rows(ocr, &frame, &mut last_rewards) {
-                    seen.push(Seen { rect, cell, items: vec![item], place: IN_OTHER | LISTED, qty });
+                for (rect, reward) in reward_rows(ocr, &frame, &mut last_rewards) {
+                    match reward {
+                        Reward::Item(item, qty) => seen.push(Seen { rect, cell, items: vec![item], place: IN_OTHER | LISTED, qty }),
+                        Reward::Class(class) => classes.push((rect, cell, class)),
+                    }
                 }
             }
             // The game paints the hovered item's slot green, so it may not match while the mouse
@@ -995,17 +1040,21 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             let tooltip = match (tooltip, &ocr) {
                 (None, Some(ocr)) if by_items => match rare_mask(&frame) {
                     Some(found) => {
-                        if found.hash != last_rare.0 {
-                            last_rare = (found.hash, read_rare_mask(ocr, &frame, &found));
+                        if !found.same_as(last_rare.0, &last_rare.1) {
+                            last_rare = (found.title, found.look.clone(), read_rare_mask(ocr, &frame, &found));
                         }
-                        if let Some((_, area)) = &last_rare.1 {
+                        if let Some((_, area)) = &last_rare.2 {
                             let (x, y, w, h) = *area;
                             seen.retain(|s| !(s.rect.0 < x + w && s.rect.0 + s.rect.2 > x && s.rect.1 < y + h && s.rect.1 + s.rect.3 > y));
                             tip_box = Some(*area);
                         }
-                        last_rare.1.as_ref().map(|(tip, _)| tip.clone())
+                        last_rare.2.as_ref().map(|(tip, _)| tip.clone())
                     }
-                    None => None,
+                    None => {
+                        // The next tooltip is read afresh, whatever it looks like.
+                        last_rare.1.clear();
+                        None
+                    }
                 },
                 (tip, _) => tip,
             };
@@ -1219,7 +1268,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             }
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
             showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty() || !cards.is_empty();
-            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards })).is_err() {
+            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards, classes })).is_err() {
                 return;
             }
         }
@@ -1263,7 +1312,8 @@ fn find_rare_tip(frame: &sigil_overlay_win::Frame) -> Option<((usize, usize, usi
         let i = (y * fw + x) * 4;
         let (b, g, r) = (i32::from(frame.bgra[i]), i32::from(frame.bgra[i + 1]), i32::from(frame.bgra[i + 2]));
         // A rare's name: (240, 224, 80) and close to it.
-        r > 205 && g > 180 && (0..=45).contains(&(r - g)) && (40..120).contains(&b)
+        // The gold of window headers has more blue: (216, 184, 112).
+        r > 205 && g > 180 && (0..=45).contains(&(r - g)) && (40..98).contains(&b)
     };
     // Title-yellow pixels counted in coarse cells; a title is a connected patch of them
     // (words and its two lines are less than two cells apart).
@@ -1326,10 +1376,17 @@ fn find_rare_tip(frame: &sigil_overlay_win::Frame) -> Option<((usize, usize, usi
     let (tx, ty, tw, th, _) = best?;
     // The title bar is opaque and dark: it runs out from the text to the frame's ornaments.
     let mid = ty + th / 2;
-    let dark = |x: usize| {
-        let i = (mid * fw + x) * 4;
-        frame.bgra[i].max(frame.bgra[i + 1]).max(frame.bgra[i + 2]) < 48 || yellow(x, mid)
+    // The bar has a lighter upper half and the row between the two lines may fall in it:
+    // of the rows around the middle, follow the darkest.
+    let level = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        frame.bgra[i].max(frame.bgra[i + 1]).max(frame.bgra[i + 2])
     };
+    let mid = [mid.saturating_sub(3), mid, (mid + 3).min(fh - 1)]
+        .into_iter()
+        .min_by_key(|y| (tx.saturating_sub(12)..tx).map(|x| u32::from(level(x, *y))).sum::<u32>())
+        .unwrap_or(mid);
+    let dark = |x: usize| level(x, mid) < 48 || yellow(x, mid);
     let mut left = tx;
     while left > 0 && dark(left - 1) {
         left -= 1;
@@ -1348,6 +1405,7 @@ fn find_rare_tip(frame: &sigil_overlay_win::Frame) -> Option<((usize, usize, usi
 /// Read a rare item's tooltip. The body is read from its mod text alone (the game's
 /// mod blue, white on black for the reader): whatever shows through the tooltip from the
 /// world behind it is left out. `None` when there is no such tooltip.
+#[cfg(test)]
 fn read_rare_tip(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame) -> Option<(TipSeen, (f32, f32, f32, f32))> {
     read_rare_mask(ocr, frame, &rare_mask(frame)?)
 }
@@ -1359,8 +1417,17 @@ struct RareMask {
     mask: Vec<u8>,
     red_mask: Vec<u8>,
     red: usize,
-    /// Of the title and the text: the world moving behind the tooltip does not change it.
-    hash: u64,
+    /// Bright pixels of any colour in each row of the body: where text is.
+    bright: Vec<u16>,
+    /// Where the text is, coarsely: the world moving behind the tooltip does not change it.
+    look: Vec<u8>,
+}
+
+impl RareMask {
+    /// The same tooltip as the one that gave `look`?
+    fn same_as(&self, title: (usize, usize, usize, usize), look: &[u8]) -> bool {
+        self.title == title && self.look.len() == look.len() && self.look.iter().zip(look).filter(|(a, b)| a != b).count() <= 2
+    }
 }
 
 fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
@@ -1370,7 +1437,10 @@ fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
     let mut mask = vec![0u8; bw * bh * 4];
     let mut red_mask = vec![0u8; bw * bh * 4];
     let mut red = 0usize;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ ((title.0 as u64) << 40 | (title.1 as u64) << 20 | title.2 as u64);
+    let mut bright = vec![0u16; bh];
+    // Lit text pixels in cells of 16 by 8.
+    let (cw, ch) = (bw.div_ceil(16), bh.div_ceil(8));
+    let mut lit_in = vec![0u16; cw * ch];
     for y in 0..bh {
         for x in 0..bw {
             let i = ((by + y) * fw + bx + x) * 4;
@@ -1379,21 +1449,24 @@ fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
             let blue = b > 120 && (r - g).abs() < 16 && r * 100 > b * 40 && r * 100 < b * 66;
             // Mods of socketed runes are a paler blue: (184, 216, 240).
             let pale = b > 140 && g * 100 > b * 84 && g * 100 < b * 96 && r * 100 > b * 68 && r * 100 < b * 84;
-            let is_red = r > 170 && g < 60 && b < 60;
+            // A fractured or desecrated mod is gold: (160, 144, 96).
+            let gold = (120..190).contains(&r) && g * 100 > r * 84 && g * 100 < r * 96 && b * 100 > r * 52 && b * 100 < r * 67;
+            // "Corrupted": (208, 88, 88).
+            let is_red = r > 130 && g * 100 < r * 50 && b * 100 < r * 50 && (g - b).abs() < 14;
             red += usize::from(is_red);
-            // Only firmly lit pixels count for the hash: edges flicker with the world behind.
-            let lit = (blue || pale) && b > 200;
-            if lit || is_red {
-                hash = (hash ^ ((y * bw + x) as u64)).wrapping_mul(0x100_0000_01b3);
+            bright[y] += u16::from(r.max(g).max(b) > 165);
+            if (blue || pale) && b > 200 || gold && r > 150 || is_red && r > 190 {
+                lit_in[(y / 8) * cw + x / 16] += 1;
             }
-            let v = if blue || pale { (b + 40).min(255) as u8 } else { 0 };
+            let v = if blue || pale { (b + 40).min(255) as u8 } else if gold { (r + 70).min(255) as u8 } else { 0 };
             let o = (y * bw + x) * 4;
             mask[o..o + 4].copy_from_slice(&[v, v, v, 255]);
             let v = if is_red { 255 } else { 0 };
             red_mask[o..o + 4].copy_from_slice(&[v, v, v, 255]);
         }
     }
-    Some(RareMask { title, body, mask, red_mask, red, hash })
+    let look = lit_in.iter().map(|n| u8::from(*n >= 4)).collect();
+    Some(RareMask { title, body, mask, red_mask, red, bright, look })
 }
 
 fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, found: &RareMask) -> Option<(TipSeen, (f32, f32, f32, f32))> {
@@ -1417,13 +1490,37 @@ fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::
         let cut = lines.windows(2).position(|w| w[1].1 - w[0].1 > usual * 6.0).map(|i| i + 1);
         lines.truncate(cut.unwrap_or(lines.len()));
     }
+    // Every row of text among the mods must be a line that was read: a mod in a colour
+    // not known here, or one the reader dropped, would be missing from the price.
+    let wordy = |t: &str| t.split_whitespace().filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2).count() >= 2;
+    let mut unread: Vec<f32> = Vec::new();
+    if let (Some(usual), Some(first), Some(last)) = (gaps.get(gaps.len() / 2).copied(), lines.iter().find(|l| wordy(&l.0)).map(|l| l.1), lines.last().map(|l| l.1)) {
+        let (from, to) = ((first - usual * 0.2).max(0.0) as usize, ((last + usual * 1.35) as usize).min(bh));
+        let mut y = from;
+        while y < to {
+            if found.bright[y] < 10 {
+                y += 1;
+                continue;
+            }
+            let top = y;
+            while y < bh && found.bright[y] >= 10 {
+                y += 1;
+            }
+            let (mid, height) = ((top + y) as f32 / 2.0, (y - top) as f32);
+            // Rules and bars are thinner than text; the world past the tooltip's end is taller.
+            if height >= 7.0 && height <= usual * 1.1 && !lines.iter().any(|l| mid >= l.1 - usual * 0.35 && mid <= l.1 + usual) {
+                tracing::debug!(top, height, "rare tooltip: a row of text was not read");
+                unread.push(mid);
+            }
+        }
+    }
     // "Corrupted" is written in red under the mods (other red may be anything).
     if red > 60 && ocr.read(red_mask, bw as u32, bh as u32).iter().any(|l| l.text.to_ascii_lowercase().contains("corrupt")) {
         lines.push(("Corrupted".to_owned(), lines.last().map_or(0.0, |l| l.1 + 1.0)));
     }
-    tracing::debug!(%base, ?lines, took = ?t.elapsed(), "rare tooltip read");
+    tracing::debug!(%base, ?lines, ?unread, took = ?t.elapsed(), "rare tooltip read");
     let bottom = lines.last().map_or(by as f32, |l| by as f32 + l.1 + th as f32);
-    let rare = crate::tooltip::RareTip { base: base.clone(), lines };
+    let rare = crate::tooltip::RareTip { base: base.clone(), lines, unread };
     let bar = (tx as f32, ty as f32, tw as f32, th as f32);
     let area = (tx as f32, ty as f32, tw as f32, bottom - ty as f32);
     Some((TipSeen { title: bar, query: crate::tooltip::Query { kind: base, filters: Vec::new(), rare: Some(rare) } }, area))
@@ -1724,6 +1821,31 @@ impl Rates {
     }
 }
 
+/// Rows that give a random unique of a class: what such a unique is usually worth and the
+/// most one is worth, as `~2E-609D`. The usual one is the middle price, not the average,
+/// which a single chase unique would carry far above what the row will give.
+fn class_labels(scene: &Scene, values: Option<&HashMap<String, (f32, f32)>>, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
+    let Some(values) = values else { return Vec::new() };
+    let s = scene.scale;
+    let rates = Rates::from(prices);
+    scene
+        .classes
+        .iter()
+        .filter_map(|((x, y, w, h), cell, class)| {
+            let (usual, best) = *values.get(class)?;
+            let tier = Tier::of(usual, rates.divine.map_or(0.0, |d| usual / d));
+            Some(Label {
+                rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
+                dot: (cell / 36.0).round().max(1.0) / s,
+                text: format!("~{}-{}", format_value(usual, unit, rates), format_value(best, unit, rates)),
+                color: tier_text(tier),
+                border: None,
+                alpha: 1.0,
+            })
+        })
+        .collect()
+}
+
 fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
     let s = scene.scale;
     let rates = Rates::from(prices);
@@ -1772,7 +1894,8 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
 fn format_value(exalted: f32, unit: PriceUnit, rates: Rates) -> String {
     let (v, letter) = match unit {
         PriceUnit::Auto => match rates.divine {
-            Some(d) if exalted >= d => (exalted / d, 'D'),
+            // Over a hundred exalted the number is easier read in divine: 150E is .7D.
+            Some(d) if exalted > 100.0 => (exalted / d, 'D'),
             _ => (exalted, 'E'),
         },
         PriceUnit::Divine => rates.divine.map_or((exalted, 'E'), |d| (exalted / d, 'D')),
@@ -1829,6 +1952,8 @@ fn glyph(c: char) -> [u8; 7] {
         '?' => [6, 9, 1, 2, 4, 0, 4],
         // "About": in front of an estimate from similar items.
         '~' => [0, 0, 5, 10, 0, 0, 0],
+        // "To": between the usual and the best price of a class of uniques.
+        '-' => [0, 0, 0, 7, 0, 0, 0],
         _ => [0; 7],
     }
 }
@@ -1901,6 +2026,15 @@ mod tests {
         assert_eq!(reward_line("3x Orb of Alchemy"), Some((3.0, "Orb of Alchemy")));
         assert_eq!(reward_line("IX Lesser Ward Rune"), Some((1.0, "Lesser Ward Rune")));
         assert_eq!(reward_line("Unique Jewellery"), None);
+        assert_eq!(super::reward_class("Unique Jewellery").as_deref(), Some("jewellery"));
+        assert_eq!(super::reward_class("Unique Body Armour").as_deref(), Some("bodyarmour"));
+        assert_eq!(super::reward_class("3x Orb of Alchemy"), None);
+        let values = crate::api::class_values(
+            [("Belt", 1.0), ("Belt", 2.0), ("Belt", 139_300.0), ("Ring", 3.0), ("Ring", 5.0), ("Amulet", 2.0)].into_iter().map(|(c, v)| (c.to_owned(), v)),
+        );
+        assert_eq!(values["belt"], (2.0, 139_300.0));
+        assert_eq!(values["jewellery"], (2.5, 139_300.0));
+        assert!(!values.contains_key("ring"), "two rings are too few to speak of a usual one");
         assert_eq!(reward_line("Runeshape Combinations"), None);
     }
 
@@ -1986,8 +2120,8 @@ mod tests {
                 }
             }
         }
-        for (rect, item, qty) in super::reward_rows(&ocr, &frame, &mut (0, Vec::new())) {
-            println!("reward {rect:?} {qty} x {:016x}", item.0);
+        for (rect, reward) in super::reward_rows(&ocr, &frame, &mut (0, Vec::new())) {
+            println!("reward {rect:?} {reward:?}");
         }
         let started = std::time::Instant::now();
         let cards = super::find_cards(&ocr, &frame, &mut (0, Vec::new()));
@@ -2003,6 +2137,9 @@ mod tests {
     fn every_price_names_its_currency() {
         assert_eq!(format_value(75.53, PriceUnit::Auto, R), "76E");
         assert_eq!(format_value(568.0, PriceUnit::Auto, R), "2.7D");
+        assert_eq!(format_value(100.0, PriceUnit::Auto, R), "100E");
+        assert_eq!(format_value(150.0, PriceUnit::Auto, R), ".7D");
+        assert_eq!(format_value(150.0, PriceUnit::Auto, Rates::default()), "150E");
         assert_eq!(format_value(0.25, PriceUnit::Auto, R), ".25E");
         assert_eq!(format_value(1.0, PriceUnit::Auto, R), "1E");
         assert_eq!(format_value(21.4, PriceUnit::Divine, R), ".1D");

@@ -300,7 +300,7 @@ fn main() {
         api: Arc::new(PriceApi::new(&config.api_url, &config.user_agent()).expect("http client")),
         trade: config
             .trade_search
-            .then(|| TradeClient::new(&config.user_agent()).ok().map(Arc::new))
+            .then(|| TradeClient::new(&config.user_agent()).ok().map(|c| Arc::new(c.with_lock_file(config::dir().join("trade-lock")))))
             .flatten(),
         stats: Arc::new(OnceLock::new()),
         league: Arc::new(RwLock::new(if config.league.is_empty() { "Standard".into() } else { config.league.clone() })),

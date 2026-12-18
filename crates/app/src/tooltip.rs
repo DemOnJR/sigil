@@ -55,6 +55,8 @@ pub struct Query {
 pub struct RareTip {
     pub base: String,
     pub lines: Vec<(String, f32)>,
+    /// Where the tooltip shows a row of text that was not read (its middle).
+    pub unread: Vec<f32>,
 }
 
 impl RareTip {
@@ -74,6 +76,8 @@ impl RareTip {
         let usual = gaps.get(gaps.len() / 2).copied()?;
         // (block, mod or the unread line's text)
         let mut read: Vec<(usize, Result<Mod, String>)> = Vec::new();
+        // Where the lines read as mods are.
+        let mut places: Vec<f32> = Vec::new();
         let (mut block, mut i) = (0, 0);
         while i < self.lines.len() {
             if i > 0 && self.lines[i].1 - self.lines[i - 1].1 > usual * 1.2 {
@@ -86,16 +90,26 @@ impl RareTip {
             });
             match (one, wrapped) {
                 (None, Some(m)) => {
+                    places.push(self.lines[i + 1].1);
                     read.push((block, Ok(m)));
                     i += 2;
                 }
                 (one, _) => {
+                    if one.is_some() {
+                        places.push(self.lines[i].1);
+                    }
                     read.push((block, one.ok_or_else(|| self.lines[i].0.clone())));
                     i += 1;
                 }
             }
         }
         let explicit = read.iter().rev().find(|(_, m)| m.is_ok()).map(|(b, _)| *b)?;
+        // A row of text that was not read, from the first mod to one line past the last:
+        // a mod is missing.
+        let (first, last) = (places.iter().copied().fold(f32::MAX, f32::min), places.iter().copied().fold(f32::MIN, f32::max));
+        if self.unread.iter().any(|y| *y >= first - usual * 0.2 && *y <= last + usual * 1.35) {
+            return None;
+        }
         let mut mods = Vec::new();
         for (b, line) in read {
             match line {
@@ -120,6 +134,9 @@ impl RareTip {
     /// The band of similar items for this tooltip (`sigil_trade::band_key`).
     pub fn band(&self, league: &str, stats: &sigil_trade::StatIndex) -> Option<String> {
         let item = self.item(stats)?;
+        let text = sigil_trade::band_text(league, &item, stats, &sigil_trade::identity(&item, stats));
+        let mods: Vec<String> = item.mods.iter().map(|m| format!("{:?} {}", m.kind, m.text)).collect();
+        tracing::debug!(base = %self.base, ?text, ?mods, "tooltip band");
         sigil_trade::band_key(league, &item, stats, &sigil_trade::identity(&item, stats))
     }
 }
@@ -190,7 +207,7 @@ impl Query {
     pub fn key(&self) -> String {
         if let Some(rare) = &self.rare {
             let lines: Vec<&str> = rare.lines.iter().map(|(l, _)| l.as_str()).collect();
-            return format!("rare|{}|{}", rare.base, lines.join("|"));
+            return format!("rare|{}|{}{}", rare.base, lines.join("|"), if rare.unread.is_empty() { String::new() } else { format!("|?{}", rare.unread.len()) });
         }
         let mut k = self.kind.clone();
         for (id, v) in &self.filters {
@@ -408,6 +425,7 @@ mod tests {
                 .into_iter()
                 .map(|(l, y)| (l.to_owned(), y))
                 .collect(),
+            unread: Vec::new(),
         };
         let item = tip("+15% to Fire Resistance").item(&stats).unwrap();
         let texts: Vec<&str> = item.mods.iter().map(|m| m.text.as_str()).collect();
@@ -420,6 +438,13 @@ mod tests {
         assert_eq!(tip("+15% to Fire Resistance").band("L", &stats), checked);
         // A number that did not read as one: no estimate at all.
         assert_eq!(tip("+l5% to Fire Resistance").band("L", &stats), None);
+        // A row of text among the mods that was not read (a mod in another colour): none either.
+        let mut gap = tip("+15% to Fire Resistance");
+        gap.unread = vec![68.0];
+        assert_eq!(gap.band("L", &stats), None);
+        // Text under the tooltip is not its concern.
+        gap.unread = vec![230.0];
+        assert_eq!(gap.band("L", &stats), checked);
     }
 
     #[test]

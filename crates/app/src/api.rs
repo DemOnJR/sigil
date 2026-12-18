@@ -29,6 +29,34 @@ pub struct Art {
     pub c: String,
 }
 
+/// Middle and highest price per class and group, from (class, price) pairs.
+pub fn class_values(priced: impl Iterator<Item = (String, f32)>) -> HashMap<String, (f32, f32)> {
+    let mut by: HashMap<String, Vec<f32>> = HashMap::new();
+    for (class, ex) in priced {
+        let key: String = class.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect();
+        let group = match key.as_str() {
+            "ring" | "amulet" | "belt" => Some("jewellery"),
+            "bodyarmour" | "helmet" | "gloves" | "boots" | "focus" | "buckler" | "targe" | "towershield" | "crestshield" => Some("armour"),
+            "quiver" | "jewel" => None,
+            k if k.ends_with("flask") => None,
+            _ => Some("weapon"),
+        };
+        if let Some(group) = group {
+            by.entry(group.to_owned()).or_default().push(ex);
+        }
+        by.entry(key).or_default().push(ex);
+    }
+    by.into_iter()
+        // Too few to speak of a typical one.
+        .filter(|(_, v)| v.len() >= 3)
+        .map(|(k, mut v)| {
+            v.sort_by(f32::total_cmp);
+            let mid = if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 };
+            (k, (mid, v[v.len() - 1]))
+        })
+        .collect()
+}
+
 /// A live search's summary as the API keeps it: never an account, a whisper or item data.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CheckReport {
@@ -265,6 +293,40 @@ impl PriceApi {
             std::fs::write(&tag_file, tag).ok();
         }
         Ok(set)
+    }
+
+    /// What a random unique of each item class is worth: (the middle price, the highest), in
+    /// exalted, keyed by the class in lower-case letters ("ring", "bodyarmour") plus the
+    /// groups "jewellery", "weapon" and "armour". From the league's catalog and `/v1/bases`.
+    pub async fn unique_classes(&self, league: &str, cache_dir: &std::path::Path) -> Result<HashMap<String, (f32, f32)>> {
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            items: Vec<Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            #[serde(default)]
+            cat: String,
+            base: Option<String>,
+            ex: Option<f32>,
+        }
+        let bases = self.bases(cache_dir).await?;
+        let resp = self
+            .http
+            .get(format!("{}/v1/{}/catalog", self.base, encode(league)))
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("catalog returned {}", resp.status());
+        }
+        let catalog: Catalog = resp.json().await?;
+        let priced = catalog.items.into_iter().filter(|e| e.cat.starts_with("Unique")).filter_map(|e| {
+            let class = bases.get(e.base.as_deref()?)?.c.clone();
+            Some((class, e.ex.filter(|v| *v > 0.0)?))
+        });
+        Ok(class_values(priced))
     }
 
     /// Every equipment base's picture, size and class (`/v1/bases`), kept on disk and refreshed
@@ -531,6 +593,22 @@ mod live_api_tests {
         assert_eq!((hit.estimate_ex, hit.listed, hit.reports), (Some(42.0), 7, 1));
         assert_eq!(hit.prices_ex, [40.0, 42.0, 50.0]);
         assert_eq!(hit.minutes_ago(), 0);
+    }
+
+    /// Against the live API: `SIGIL_TEST_API=https://poe2.pbcv.dev cargo test -p sigil unique_classes -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn unique_classes_from_the_live_catalog() {
+        let Ok(base) = std::env::var("SIGIL_TEST_API") else { return };
+        let api = PriceApi::new(&base, "sigil-test").unwrap();
+        let dir = std::env::temp_dir().join(format!("sigil-test-{}", std::process::id()));
+        let values = api.unique_classes("Conquerors of Wraeclast", &dir).await.unwrap();
+        for class in ["ring", "belt", "amulet", "jewellery"] {
+            let (usual, best) = values[class];
+            println!("{class}: usual {usual} ex, best {best} ex");
+            assert!(usual > 0.0 && best >= usual);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Against the live API: `SIGIL_TEST_API=https://poe2.pbcv.dev cargo test -p sigil merged_runes -- --ignored`.

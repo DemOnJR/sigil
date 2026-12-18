@@ -243,6 +243,8 @@ pub struct Panel {
     maxs: Vec<String>,
     /// The Min/Max field being typed in: (mod index, is the Max field).
     editing: Option<(usize, bool)>,
+    /// The whole number of the field being edited is selected: the next key replaces it.
+    selected: bool,
     /// A problem report being written (None: the box is closed).
     report: Option<String>,
     report_state: ReportState,
@@ -295,6 +297,8 @@ pub struct Panel {
     sort: (SortKey, bool),
     /// A short note shown in place of a listing's seller: (listing, text, success).
     row_note: Option<(usize, &'static str, bool)>,
+    /// The exalted amount the mouse is on: it shows in full instead of as `8.8k`.
+    full: Option<usize>,
     /// The listing whose eye the mouse is on: its item shows in the card.
     peek: Option<usize>,
     /// Ends a look when the mouse leaves the window (no hover event comes then).
@@ -539,6 +543,7 @@ impl Panel {
             mins,
             maxs,
             editing: None,
+            selected: false,
             report: None,
             report_state: ReportState::Idle,
             status: cx.global::<crate::settings::Settings>().0.trade_status,
@@ -576,6 +581,7 @@ impl Panel {
             more_task: None,
             sort: (SortKey::Price, false),
             row_note: None,
+            full: None,
             peek: None,
             peek_task: None,
             whisper_task: None,
@@ -1100,6 +1106,10 @@ impl Panel {
     /// Start typing in a Min/Max field: the popup takes the keyboard (otherwise the keys
     /// would go to the game and move the character).
     fn start_editing(&mut self, row: usize, is_max: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A click selects the number, so typing replaces it; a click on the field already
+        // being edited lets go of the selection, to add to the number instead.
+        self.selected = self.editing != Some((row, is_max)) || !self.selected;
+        self.selected &= self.field_mut(row, is_max).is_some_and(|t| !t.is_empty());
         self.editing = Some((row, is_max));
         window.focus(&self.focus, cx);
         if let Some(h) = self.hwnd {
@@ -1189,9 +1199,14 @@ impl Panel {
     fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let note = |text: String, color: Hsla| div().text_xs().text_color(color).child(text);
         let Some(text) = &self.report else {
+            let url = match &self.trade {
+                Load::Ready(view) => Some(view.check.url.clone()),
+                _ => None,
+            };
             return div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
@@ -1206,6 +1221,18 @@ impl Panel {
                             p.start_report(window, cx);
                         })),
                 )
+                .when_some(url, |d, url| {
+                    d.child(
+                        div()
+                            .id("open-trade")
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .child("Open this search on the trade site ↗")
+                            .on_click(move |_, _, cx: &mut App| cx.open_url(&url)),
+                    )
+                })
                 .when(self.report_state == ReportState::Sent, |d| d.child(note("Sent. Thank you.".into(), rgb(UP).into())));
         };
         let sending = self.report_state == ReportState::Sending;
@@ -1259,6 +1286,7 @@ impl Panel {
 
     /// Stop typing and hand the keyboard back to the game.
     fn stop_editing(&mut self) {
+        self.selected = false;
         if self.editing.take().is_some() {
             if let Some(game) = sigil_overlay_win::game_window() {
                 sigil_overlay_win::focus_window(game);
@@ -1305,18 +1333,34 @@ impl Panel {
             "escape" => self.stop_editing(),
             "tab" => {
                 let back = event.keystroke.modifiers.shift;
-                self.editing = Some(self.next_field(row, is_max, back));
+                let next = self.next_field(row, is_max, back);
+                self.editing = Some(next);
+                self.selected = self.field_mut(next.0, next.1).is_some_and(|t| !t.is_empty());
             }
-            "backspace" => {
+            "backspace" | "delete" => {
+                let all = std::mem::take(&mut self.selected) || event.keystroke.key == "delete";
                 if let Some(text) = self.field_mut(row, is_max) {
-                    text.pop();
+                    if all {
+                        text.clear();
+                    } else {
+                        text.pop();
+                    }
                 }
                 self.edited(row);
             }
+            // Ctrl+A selects the number; an arrow or End lets go of the selection.
+            "a" if event.keystroke.modifiers.control => {
+                self.selected = self.field_mut(row, is_max).is_some_and(|t| !t.is_empty());
+            }
+            "left" | "right" | "home" | "end" => self.selected = false,
             _ => {
                 let typed = pasted.as_deref().map(str::trim).or(event.keystroke.key_char.as_deref()).unwrap_or("");
                 if !typed.is_empty() && typed.len() <= 9 && typed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
+                    let replace = std::mem::take(&mut self.selected);
                     if let Some(text) = self.field_mut(row, is_max) {
+                        if replace {
+                            text.clear();
+                        }
                         if text.len() + typed.len() <= 9 {
                             text.push_str(typed);
                         }
@@ -1371,8 +1415,11 @@ impl Panel {
             .border_color(if active { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
             .cursor_text()
             .when(text.is_empty() && !active, |d| d.text_color(rgba(0xffffff30)).child(if is_max { "max" } else { "min" }))
-            .when(!text.is_empty(), |d| d.text_color(rgb(TEXT)).child(text.clone()))
-            .when(active, |d| d.child(div().ml_px().w(px(1.)).h(px(12.)).bg(rgb(ACCENT))))
+            .when(!text.is_empty(), |d| {
+                let chosen = active && self.selected;
+                d.text_color(rgb(TEXT)).child(div().when(chosen, |t| t.bg(rgb(ACCENT)).text_color(rgb(0x0b0d12)).rounded_sm().px_px()).child(text.clone()))
+            })
+            .when(active && !self.selected, |d| d.child(div().ml_px().w(px(1.)).h(px(12.)).bg(rgb(ACCENT))))
             .on_click(cx.listener(move |p, _, window, cx| {
                 cx.stop_propagation();
                 p.start_editing(row, is_max, window, cx);
@@ -1459,7 +1506,7 @@ impl Panel {
                         .items_baseline()
                         .gap_1()
                         .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} {}", format_amount(l.amount), l.currency)))
-                        .when_some(ex, |d, ex| d.child(div().text_xs().text_color(rgb(MUTED)).child(format!("≈{}", format_exalted(ex as f32))))),
+                        .when_some(ex, |d, ex| d.child(div().text_xs().text_color(rgb(MUTED)).child(self.exalted_text(100 + i, ex as f32, "≈", cx)))),
                 )
                 // Click the seller: copy the trade whisper, ready to paste in game chat.
                 .child(
@@ -1617,13 +1664,6 @@ impl Panel {
                         })),
                 )
             })
-            .child(
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Click a seller to copy the whisper · the message icon sends it in game chat · ↗ opens their listings on the trade site"),
-            )
     }
 }
 
@@ -1659,8 +1699,33 @@ fn mod_tier_color(tier: u8) -> u32 {
     }
 }
 
+/// The same amount in full, thousands set apart by dots: `8.778 ex`. Under a thousand it is
+/// the short form.
+pub fn format_exalted_full(ex: f32) -> String {
+    if ex < 999.5 {
+        return format_exalted(ex);
+    }
+    let digits = format!("{:.0}", ex);
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    format!("{out} ex")
+}
+
+/// An amount in exalted, short: thousands as `8.8k`, `29k`, millions as `1.2m`.
 pub fn format_exalted(ex: f32) -> String {
+    let short = |v: f32, unit: &str| {
+        // One decimal under ten of the unit, none above; never rounded up into the next unit.
+        let text = if v < 9.95 { format!("{v:.1}") } else { format!("{v:.0}") };
+        format!("{}{unit} ex", text.trim_end_matches(".0"))
+    };
     match ex {
+        v if v >= 999_500.0 => short(v / 1_000_000.0, "m"),
+        v if v >= 999.5 => short(v / 1000.0, "k"),
         v if v >= 100.0 => format!("{v:.0} ex"),
         v if v >= 1.0 => format!("{v:.1} ex"),
         v => format!("{v:.2} ex"),
@@ -1731,7 +1796,7 @@ impl Render for Panel {
                         .child("Quest item: it can't be traded or sold, so it has no price."),
                 )
             })
-            .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price()))
+            .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price(cx)))
             .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
             .when(self.wants_trade() && !(self.item.mods.is_empty() && self.props.is_empty()), |d| d.child(self.render_mods(cx)))
             .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)))
@@ -2077,7 +2142,7 @@ impl Panel {
         card
     }
 
-    fn render_price(&self) -> impl IntoElement {
+    fn render_price(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.price {
             Load::Loading => div().text_color(rgb(MUTED)).child("Loading price…"),
             Load::Failed(e) => div().text_color(rgb(DOWN)).child(format!("Price API: {e}")),
@@ -2107,7 +2172,7 @@ impl Panel {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(format_exalted(p.exalted)))
+                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.exalted_text(4, p.exalted, "", cx)))
                             .child(div().text_color(rgb(MUTED)).child(format!("{:.4} div", p.divine)))
                             .child(
                                 div()
@@ -2517,7 +2582,7 @@ impl Panel {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(estimate_box(&e, *divine))
+                        .child(self.estimate_box(&e, *divine, cx))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                             "From {} players' searches of similar items, newest {ago}. Not this exact item: press Search for live listings.",
                             alike.reports
@@ -2549,10 +2614,9 @@ impl Panel {
                 None => div().text_xs().text_color(rgb(DOWN)).child(format!("Trade: {e}")),
             },
             Load::Ready(view) => {
-                let url = view.check.url.clone();
                 let mut body = div().flex().flex_col().gap_2();
                 body = match &view.estimate {
-                    Some(e) => body.child(estimate_box(e, view.divine)),
+                    Some(e) => body.child(self.estimate_box(e, view.divine, cx)),
                     None if view.check.total == 0 => body.child(
                         div()
                             .text_xs()
@@ -2569,16 +2633,6 @@ impl Panel {
                     )),
                 )
                 .when(!view.check.listings.is_empty(), |d| d.child(self.render_listings(view, cx)))
-                .child(
-                    div()
-                        .id("open-trade")
-                        .text_xs()
-                        .text_color(rgb(ACCENT))
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .child("Open this search on the trade site ↗")
-                        .on_click(move |_, _, cx: &mut App| cx.open_url(&url)),
-                )
             }
         }
     }
@@ -2599,7 +2653,7 @@ impl Panel {
             .flex_col()
             .gap_2()
             .child(match &shown {
-                Some(e) => estimate_box(e, divine).into_any_element(),
+                Some(e) => self.estimate_box(e, divine, cx).into_any_element(),
                 None => div()
                     .text_xs()
                     .text_color(rgb(MUTED))
@@ -2632,49 +2686,62 @@ impl Panel {
     }
 }
 
-/// The estimate: value, divine equivalent, range and reliability.
-fn estimate_box(e: &Estimate, divine: Option<f64>) -> gpui::Div {
-    let in_div = divine.filter(|d| *d > 0. && e.value >= *d).map(|d| format!("{:.2} div", e.value / d));
-    let reliability_color = match e.reliability {
-        sigil_trade::Reliability::High => UP,
-        sigil_trade::Reliability::Medium => 0xe0b050,
-        sigil_trade::Reliability::Low => DOWN,
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .px_2p5()
-        .py_2()
-        .rounded_lg()
-        .bg(rgba(SURFACE))
-        .child(div().text_xs().text_color(rgb(MUTED)).child("Estimated value"))
-        .child(
-            div()
-                .flex()
-                .items_baseline()
-                .gap_2()
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child(format!("≈ {}", format_exalted(e.value as f32))),
-                )
-                .when_some(in_div, |d, v| d.child(div().text_color(rgb(MUTED)).child(v))),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child(format!(
-                    "{} – {} ·",
-                    format_exalted(e.low as f32),
-                    format_exalted(e.high as f32)
-                ))
-                .child(div().text_color(rgb(reliability_color)).child(e.reliability.label())),
-        )
+impl Panel {
+    /// The estimate: value, divine equivalent, range and reliability.
+    fn estimate_box(&self, e: &Estimate, divine: Option<f64>, cx: &mut Context<Self>) -> gpui::Div {
+        let in_div = divine.filter(|d| *d > 0. && e.value >= *d).map(|d| format!("{:.2} div", e.value / d));
+        let reliability_color = match e.reliability {
+            sigil_trade::Reliability::High => UP,
+            sigil_trade::Reliability::Medium => 0xe0b050,
+            sigil_trade::Reliability::Low => DOWN,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_2p5()
+            .py_2()
+            .rounded_lg()
+            .bg(rgba(SURFACE))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Estimated value"))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child(self.exalted_text(1, e.value as f32, "≈ ", cx)),
+                    )
+                    .when_some(in_div, |d, v| d.child(div().text_color(rgb(MUTED)).child(v))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.exalted_text(2, e.low as f32, "", cx))
+                    .child("–")
+                    .child(self.exalted_text(3, e.high as f32, "", cx))
+                    .child("·")
+                    .child(div().text_color(rgb(reliability_color)).child(e.reliability.label())),
+            )
+    }
+
+    /// An exalted amount: short (`8.8k ex`), and in full (`8.778 ex`) while the mouse is on it.
+    fn exalted_text(&self, id: usize, ex: f32, before: &'static str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let text = if self.full == Some(id) { format_exalted_full(ex) } else { format_exalted(ex) };
+        div().id(("exalted", id)).child(format!("{before}{text}")).on_hover(cx.listener(move |p, on: &bool, _, cx| {
+            let full = if *on { Some(id) } else { p.full.filter(|at| *at != id) };
+            if p.full != full {
+                p.full = full;
+                cx.notify();
+            }
+        }))
+    }
 }
 
 /// A push-pin icon, painted; accent-coloured when pinned.
@@ -2868,6 +2935,19 @@ mod tests {
     #[test]
     fn formats_prices_by_magnitude() {
         assert_eq!(format_exalted(412.4), "412 ex");
+        assert_eq!(format_exalted(999.0), "999 ex");
+        assert_eq!(format_exalted(1000.0), "1k ex");
+        assert_eq!(format_exalted(2040.0), "2k ex");
+        assert_eq!(format_exalted(8778.0), "8.8k ex");
+        assert_eq!(format_exalted(9960.0), "10k ex");
+        assert_eq!(format_exalted(29_400.0), "29k ex");
+        assert_eq!(format_exalted(65_835.0), "66k ex");
+        assert_eq!(format_exalted(999_800.0), "1m ex");
+        assert_eq!(format_exalted(1_240_000.0), "1.2m ex");
+        assert_eq!(format_exalted_full(8778.0), "8.778 ex");
+        assert_eq!(format_exalted_full(65_835.0), "65.835 ex");
+        assert_eq!(format_exalted_full(1_240_000.0), "1.240.000 ex");
+        assert_eq!(format_exalted_full(412.4), "412 ex");
         assert_eq!(format_exalted(15.25), "15.2 ex");
         assert_eq!(format_exalted(0.125), "0.12 ex");
         assert_eq!(format_amount(3.0), "3");

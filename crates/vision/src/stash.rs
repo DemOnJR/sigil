@@ -94,10 +94,16 @@ pub fn read_stash(img: &Image, layouts: &StashLayouts, catalog: &Catalog) -> Opt
             if !tab.slots.iter().all(fits) {
                 continue;
             }
-            // A quick look at the first slots: most layouts are ruled out here.
+            // A quick look at a few slots: most layouts are ruled out here. They are taken
+            // from all over the tab, not its first rows: a tooltip lying over one part of it
+            // must not make the whole tab unknown.
             let probe = tab.slots.len().min(PROBE);
-            let matched = tab.slots[..probe]
+            let step = (tab.slots.len() / probe.max(1)).max(1);
+            let matched = tab
+                .slots
                 .iter()
+                .step_by(step)
+                .take(probe)
                 .filter(|s| catalog.compare(img, rect(s), s.item).is_some_and(|(d, _)| d <= SMALL_MAX))
                 .count();
             if (matched as f32) < probe as f32 * OPEN_SHARE {

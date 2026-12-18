@@ -897,6 +897,10 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut calm: Vec<Seen> = Vec::new();
     // How bright each of `calm` was.
     let mut calm_light: Vec<u8> = Vec::new();
+    // Where items of more than one cell were last recognised (frame pixels). The hint the
+    // game shows beside a hovered item can lie over part of one: it is then not recognised,
+    // and its cells must not be read as small items.
+    let mut big: Vec<((f32, f32, f32, f32), Instant)> = Vec::new();
     let ocr = sigil_overlay_win::ocr::Ocr::new();
     if ocr.is_none() {
         tracing::warn!("Windows has no OCR language installed: no tablet or waystone prices");
@@ -992,7 +996,14 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 found.retain(|g| g.x >= half);
                 found.extend(gems);
             }
+            let scan_at = Instant::now();
+            let mouse = cursor_screen.map(|(mx, my)| ((mx - game.x) as f32, (my - game.y) as f32));
+            let mut mouse_on_grid = false;
             for (grid, is_free) in found.into_iter().map(|g| (g, false)).chain(free.into_iter().map(|g| (g, true))) {
+                let reach = grid.cell * 2.0;
+                mouse_on_grid |= mouse.is_some_and(|(mx, my)| {
+                    mx >= grid.x - reach && mx < grid.x + grid.cell * grid.cols as f32 + reach && my >= grid.y - reach && my < grid.y + grid.cell * grid.rows as f32 + reach
+                });
                 if let Some(read) = stash.as_ref().filter(|_| !is_free) {
                     let (gx, gy, gw, gh) = (grid.x, grid.y, grid.cell * grid.cols as f32, grid.cell * grid.rows as f32);
                     let (ax, ay, aw, ah) = read.area;
@@ -1010,6 +1021,16 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 let mut taken = vec![false; (grid.cols * grid.rows) as usize];
                 for hit in sigil_vision::recognise(&img, &grid, &catalog) {
+                    let at = grid.rect(hit.col, hit.row, hit.w as u32, hit.h as u32);
+                    if hit.w as u32 * hit.h as u32 > 1 {
+                        big.retain(|(r, _)| r.0 + r.2 <= at.0 + 2.0 || at.0 + at.2 <= r.0 + 2.0 || r.1 + r.3 <= at.1 + 2.0 || at.1 + at.3 <= r.1 + 2.0);
+                        big.push((at, scan_at));
+                    } else if hit.distance > sigil_vision::SMALL_SURE {
+                        let (cx, cy) = (at.0 + at.2 / 2.0, at.1 + at.3 / 2.0);
+                        if big.iter().any(|(r, _)| cx > r.0 && cx < r.0 + r.2 && cy > r.1 && cy < r.1 + r.3) {
+                            continue;
+                        }
+                    }
                     for (c, r) in (hit.col..hit.col + hit.w as u32).flat_map(|c| (hit.row..hit.row + hit.h as u32).map(move |r| (c, r))) {
                         taken[(r * grid.cols + c) as usize] = true;
                     }
@@ -1043,6 +1064,9 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 }
                 grids.push(grid);
             }
+            // Kept for a while as long as the mouse is on a window with items (a hint may be
+            // lying over them); with the mouse elsewhere, only what this scan saw counts.
+            big.retain(|(_, seen)| if mouse_on_grid { seen.elapsed() < Duration::from_secs(20) } else { *seen == scan_at });
             if let Some(read) = &stash {
                 tracing::debug!(
                     tab = %layouts.tabs[read.tab].kind,
@@ -1249,6 +1273,18 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     if let Some(c) = calm.iter().find(|c| (mid(&c.rect).0 - mx).abs() < s.cell * 0.25 && (mid(&c.rect).1 - my).abs() < s.cell * 0.25) {
                         s.items = c.items.clone();
                     }
+                }
+                // The item under the mouse is lit up, and a picture matched only just is then
+                // not matched at all: it is still the item it was, as long as its slot has
+                // not gone dark (picked up).
+                let mid = |r: &(f32, f32, f32, f32)| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+                let lost = calm.iter().zip(&calm_light).find(|(c, lit)| {
+                    under(&c.rect)
+                        && !seen.iter().any(|s| (mid(&s.rect).0 - mid(&c.rect).0).abs() < c.cell * 0.25 && (mid(&s.rect).1 - mid(&c.rect).1).abs() < c.cell * 0.25)
+                        && u32::from(light_of(&frame, c.rect)) * 5 >= u32::from(**lit) * 2
+                });
+                if let Some((c, _)) = lost {
+                    seen.push(c.clone());
                 }
             } else {
                 calm_light = seen.iter().map(|s| light_of(&frame, s.rect)).collect();

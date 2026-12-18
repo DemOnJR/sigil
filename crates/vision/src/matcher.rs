@@ -72,6 +72,8 @@ pub struct Hit {
 /// different items ≥ 0.5) and the margin the best must keep over a different-looking item.
 pub const SMALL_MAX: f32 = 0.42;
 pub const SMALL_MARGIN: f32 = 1.25;
+/// Up to this distance a one-cell match is taken whatever lies around it.
+pub const SMALL_SURE: f32 = 0.33;
 /// Same for multi-cell items (true matches 0.07–0.56, the best other ≥ 0.6).
 pub const LARGE_MAX: f32 = 0.62;
 pub const LARGE_MARGIN: f32 = 1.15;
@@ -492,6 +494,9 @@ pub fn recognise(img: &Image, grid: &Grid, catalog: &Catalog) -> Vec<Hit> {
     }
     // A multi-cell match whose art runs on across one of its edges cuts through a bigger item
     // (a 1×4 unique on one column of a 2×4 crossbow): an item's art never leaves its own cells.
-    hits.retain(|h| h.w as u32 * h.h as u32 == 1 || !art_crosses_edge(img, grid, h));
+    // The same for a one-cell match that is not a close one: a cell of a bigger item the
+    // catalog has no picture for (the tip of a two-handed sword read as an orb). A close
+    // match stays: neighbouring items' art may touch across a line.
+    hits.retain(|h| (h.w as u32 * h.h as u32 == 1 && h.distance <= SMALL_SURE) || !art_crosses_edge(img, grid, h));
     hits
 }

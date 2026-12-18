@@ -33,6 +33,9 @@ pub struct SettingsView {
     league_open: bool,
     status_open: bool,
     section: Section,
+    /// Pictures of the Divine, Exalted and Chaos Orbs, once loaded.
+    orbs: [Option<std::path::PathBuf>; 3],
+    _orbs_task: Option<gpui::Task<()>>,
 }
 
 /// The sidebar's sections.
@@ -98,6 +101,18 @@ pub fn open(
         cx.new(|cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
+            let s = services.clone();
+            let orbs_task = cx.spawn(async move |this, cx| {
+                let (api, league) = (s.api.clone(), s.league());
+                let found = s.run(async move { api.orb_icons(&league, &crate::config::dir()).await }).await;
+                if let Some(orbs) = found {
+                    this.update(cx, |v: &mut SettingsView, cx| {
+                        v.orbs = orbs;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            });
             SettingsView {
                 focus,
                 recording: None,
@@ -106,6 +121,8 @@ pub fn open(
                 league_open: false,
                 status_open: false,
                 section: Section::General,
+                orbs: [None, None, None],
+                _orbs_task: Some(orbs_task),
             }
         })
     });
@@ -274,6 +291,39 @@ impl SettingsView {
         )
     }
 
+    /// The currency of the price labels: ALL (each price in the currency that suits it), then
+    /// one button per orb with its picture. An orb whose picture is not here yet shows its name.
+    fn unit_buttons(&self, options: &[(PriceUnit, &'static str)], current: PriceUnit, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().p(px(2.)).gap(px(2.)).rounded_md().bg(rgb(BG)).border_1().border_color(rgb(BORDER)).children(options.iter().map(|&(value, label)| {
+            let on = value == current;
+            let picture = match value {
+                PriceUnit::Auto => None,
+                PriceUnit::Divine => self.orbs[0].clone(),
+                PriceUnit::Exalted => self.orbs[1].clone(),
+                PriceUnit::Chaos => self.orbs[2].clone(),
+            };
+            let button = div()
+                .id(label)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.))
+                .min_w(px(32.))
+                .px_1p5()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(rgb(if on { TEXT } else { MUTED }))
+                .when(on, |d| d.bg(rgb(BORDER)))
+                .when(!on, |d| d.opacity(0.7).hover(|s| s.opacity(0.9)))
+                .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |c| c.price_unit = value)));
+            match picture {
+                Some(file) => button.child(gpui::img(file).size(px(20.))),
+                None => button.child(if value == PriceUnit::Auto { "ALL" } else { label }),
+            }
+        }))
+    }
+
     /// A dropdown button; its options open as a list under the row.
     fn dropdown_button(id: &'static str, label: String, open: bool) -> gpui::Stateful<gpui::Div> {
         div()
@@ -364,8 +414,7 @@ impl SettingsView {
             PriceUnit::Chaos => "Everything in chaos: 12C, 900C",
         };
         rows.push(
-            Self::row("Prices on items in", hint, self.segmented(&units, config.price_unit, cx, |c, u| c.price_unit = u))
-                .into_any_element(),
+            Self::row("Prices on items in", hint, self.unit_buttons(&units, config.price_unit, cx)).into_any_element(),
         );
         rows.push(
             Self::row(

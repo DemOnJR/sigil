@@ -538,6 +538,44 @@ impl PriceApi {
         }
     }
 
+    /// The pictures of the Divine, Exalted and Chaos Orbs, for the buttons that choose a
+    /// currency. Looked up in the catalog once, then read from `cache_dir/icons/`.
+    pub async fn orb_icons(&self, league: &str, cache_dir: &std::path::Path) -> [Option<std::path::PathBuf>; 3] {
+        const ORBS: [&str; 3] = ["Divine Orb", "Exalted Orb", "Chaos Orb"];
+        let file = |name: &str| cache_dir.join("icons").join(format!("orb-{}.png", name.split(' ').next().unwrap_or(name).to_ascii_lowercase()));
+        if ORBS.iter().any(|n| !file(n).exists()) {
+            #[derive(serde::Deserialize)]
+            struct Catalog {
+                items: Vec<Entry>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Entry {
+                name: String,
+                icon: Option<String>,
+            }
+            let catalog = async {
+                let resp = self
+                    .http
+                    .get(format!("{}/v1/{}/catalog", self.base, encode(league)))
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await
+                    .ok()?;
+                resp.json::<Catalog>().await.ok()
+            }
+            .await;
+            for e in catalog.map(|c| c.items).unwrap_or_default() {
+                if let (true, Some(url)) = (ORBS.contains(&e.name.as_str()), &e.icon)
+                    && let Ok(cached) = self.icon_file(url, cache_dir).await
+                {
+                    let _ = std::fs::copy(cached, file(&e.name));
+                }
+            }
+        }
+        ORBS.map(|n| Some(file(n)).filter(|f| f.exists()))
+    }
+
     /// An icon image, downloaded once into `cache_dir/icons/` and read from there afterwards.
     pub async fn icon_file(&self, url: &str, cache_dir: &std::path::Path) -> Result<std::path::PathBuf> {
         let ext = if url.ends_with(".webp") { "webp" } else { "png" };

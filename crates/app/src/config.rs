@@ -146,7 +146,7 @@ pub enum PriceUnit {
 }
 
 impl PriceUnit {
-    pub const ALL: [PriceUnit; 4] = [PriceUnit::Auto, PriceUnit::Divine, PriceUnit::Exalted, PriceUnit::Chaos];
+    pub const ALL: [PriceUnit; 4] = [PriceUnit::Auto, PriceUnit::Exalted, PriceUnit::Chaos, PriceUnit::Divine];
 
     pub fn label(self) -> &'static str {
         match self {

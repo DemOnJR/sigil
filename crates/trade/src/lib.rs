@@ -331,12 +331,15 @@ pub fn combined(item: &Item) -> Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Property {
     pub label: &'static str,
-    /// The trade site's filter group and key (`equipment_filters`, `ar`).
+    /// The trade site's filter group and key (`equipment_filters`, `ar`), or `stat` and a
+    /// stat's id.
     pub group: &'static str,
     pub key: &'static str,
     pub value: f64,
     /// Asked for as it is (a level, a socket count) rather than within the search's tolerance.
     pub exact: bool,
+    /// Ticked when the popup opens: the price hangs on it (a tablet's level and uses).
+    pub wanted: bool,
 }
 
 impl Property {
@@ -351,7 +354,7 @@ pub fn properties(item: &Item) -> Vec<Property> {
     let mut out = Vec::new();
     let mut push = |label, group, key, value: f64, exact| {
         if value > 0.0 {
-            out.push(Property { label, group, key, value, exact });
+            out.push(Property { label, group, key, value, exact, wanted: false });
         }
     };
     let shown = |name: &str| {
@@ -373,12 +376,32 @@ pub fn properties(item: &Item) -> Vec<Property> {
     push("Quality", "type_filters", "quality", f64::from(item.quality.unwrap_or(0)), true);
     push("Item Level", "type_filters", "ilvl", f64::from(item.item_level.unwrap_or(0)), true);
     push("Rune Sockets", "equipment_filters", "rune_sockets", f64::from(item.sockets), true);
+    // A tablet is priced by how often it can still be used and by its level: one with a
+    // single use left, or of a low level, sells for a fraction of a full one.
+    if item.class == "Tablet" {
+        let uses = item.mods.iter().find_map(|m| {
+            let text = m.text.to_ascii_lowercase();
+            (text.contains("uses remaining") || text.contains("use remaining")).then(|| m.values.first().copied()).flatten()
+        });
+        push("Uses remaining", "stat", "pseudo.pseudo_number_of_uses_remaining", uses.unwrap_or(0.0), true);
+        for p in &mut out {
+            p.wanted = matches!(p.key, "ilvl" | "pseudo.pseudo_number_of_uses_remaining");
+        }
+    }
     out
 }
 
 /// Ask a search for a minimum of one of the item's properties.
 pub fn require(query: &mut Value, group: &str, key: &str, min: f64) {
-    query["query"]["filters"][group]["filters"][key] = json!({ "min": min });
+    if group != "stat" {
+        query["query"]["filters"][group]["filters"][key] = json!({ "min": min });
+        return;
+    }
+    let filter = json!({ "id": key, "value": { "min": min } });
+    match query["query"].get_mut("stats").and_then(|s| s.get_mut(0)).and_then(|s| s.get_mut("filters")).and_then(Value::as_array_mut) {
+        Some(filters) => filters.push(filter),
+        None => query["query"]["stats"] = json!([{ "type": "and", "filters": [filter] }]),
+    }
 }
 
 /// How long ago a listing may have been made, as the trade site names it.
@@ -983,6 +1006,17 @@ mod tests {
         assert_eq!((item.mods[2].affix, item.mods[2].tier), (Some(sigil_item::Affix::Prefix), Some(1)));
         let lines: Vec<_> = item.mods.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(lines, ["Allies in your Presence deal 40% increased Damage", "+190 to maximum Mana", "+4 to Level of all Minion Skills"]);
+    }
+
+    #[test]
+    fn a_tablet_is_searched_by_its_level_and_uses() {
+        let text = "Item Class: Tablet\r\nRarity: Magic\r\nDelirium Tablet of Mirrors\r\n--------\r\nItem Level: 80\r\n--------\r\n{ Implicit Modifier }\nAdds a Mirror of Delirium to a Map\n10 uses remaining\r\n--------\r\n{ Suffix Modifier \"of Mirrors\" (Tier: 1) }\nDelirium Fog in Map spawns 17(15-30)% increased Fracturing Mirrors\r\n--------\r\nCan be used in a personal Map Device to add modifiers to a Map.\r\n";
+        let item = sigil_item::parse(text).unwrap();
+        let wanted: Vec<_> = properties(&item).into_iter().filter(|p| p.wanted).map(|p| (p.label, p.value)).collect();
+        assert_eq!(wanted, vec![("Item Level", 80.0), ("Uses remaining", 10.0)]);
+        let mut q = json!({ "query": {} });
+        require(&mut q, "stat", "pseudo.pseudo_number_of_uses_remaining", 10.0);
+        assert_eq!(q["query"]["stats"][0]["filters"][0], json!({ "id": "pseudo.pseudo_number_of_uses_remaining", "value": { "min": 10.0 } }));
     }
 
     #[test]

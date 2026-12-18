@@ -222,12 +222,26 @@ impl Query {
             let filters: Vec<Value> = self
                 .filters
                 .iter()
-                .map(|(id, v)| json!({ "id": id, "value": { "min": (v * (1.0 - sigil_trade::BROAD)).floor() } }))
+                // Uses left are counted, not rolled: a tablet with fewer is another item.
+                .map(|(id, v)| if id == USES { json!({ "id": id, "value": { "min": v } }) } else { json!({ "id": id, "value": { "min": (v * (1.0 - sigil_trade::BROAD)).floor() } }) })
                 .collect();
             query["stats"] = json!([{ "type": "and", "filters": filters }]);
         }
         json!({ "query": query, "sort": { "price": "asc" } })
     }
+}
+
+/// The trade site's count of a tablet's uses left.
+const USES: &str = "pseudo.pseudo_number_of_uses_remaining";
+
+/// "10 USES REMAINING" among the upper-cased lines; the reader may take 1 and 0 for letters.
+fn uses_left(upper: &[String]) -> Option<u32> {
+    upper.iter().find_map(|l| {
+        let before = l[..l.find("USES REMAINING")?].trim_end();
+        let word = before.rsplit(' ').next()?;
+        let digits: String = word.chars().map(|c| match c { 'O' | 'Q' | 'D' => '0', 'I' | 'L' | '|' | '!' => '1', c => c }).collect();
+        digits.parse().ok().filter(|n| (1..=99).contains(n))
+    })
 }
 
 /// Is the title (OCR'd header lines) one of a tablet or a waystone? Cheap check before
@@ -285,6 +299,11 @@ pub fn parse(lines: &[String]) -> Option<Query> {
         } else {
             i += 1;
         }
+    }
+    // A tablet is worth what its uses are: without them read, the cheapest listing would be
+    // a used-up one and the price a wrong one.
+    if family == "tablet" {
+        filters.push((USES.to_owned(), f64::from(uses_left(&upper)?)));
     }
     Some(Query { kind, filters, rare: None })
 }
@@ -396,14 +415,24 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(q.kind, "Breach Tablet");
-        assert_eq!(q.filters, vec![("explicit.stat_57434274".to_owned(), 15.0)]);
-        assert_eq!(q.body(sigil_trade::TradeStatus::Securable)["query"]["stats"][0]["filters"][0]["value"]["min"], 13.0);
+        assert_eq!(q.filters, vec![("explicit.stat_57434274".to_owned(), 15.0), (USES.to_owned(), 8.0)]);
+        let body = q.body(sigil_trade::TradeStatus::Securable);
+        assert_eq!(body["query"]["stats"][0]["filters"][0]["value"]["min"], 13.0);
+        // Uses are asked for as they are, not ten per cent under.
+        assert_eq!(body["query"]["stats"][0]["filters"][1]["value"]["min"], 8.0);
+    }
+
+    #[test]
+    fn a_tablet_without_its_uses_read_has_no_price() {
+        assert!(parse(&lines(&["BREACH TABLET", "15% increased Experience gain in Map"])).is_none());
+        let q = parse(&lines(&["RITUAL TABLET", "Adds Ritual Altars to a Map", "IO uses remaining"])).unwrap();
+        assert_eq!(q.filters, vec![(USES.to_owned(), 10.0)]);
     }
 
     #[test]
     fn tolerates_ocr_noise() {
-        let q = parse(&lines(&["BREACH TABLET", "15% increased Experlence gain in Map"])).unwrap();
-        assert_eq!(q.filters.len(), 1);
+        let q = parse(&lines(&["BREACH TABLET", "15% increased Experlence gain in Map", "3 uses remaining"])).unwrap();
+        assert_eq!(q.filters.len(), 2);
     }
 
     #[test]

@@ -452,7 +452,7 @@ impl Panel {
         });
 
         let props: Vec<_> =
-            if item.priced_by_name() { Vec::new() } else { sigil_trade::properties(&search).into_iter().map(|p| (p, false)).collect() };
+            if item.priced_by_name() { Vec::new() } else { sigil_trade::properties(&search).into_iter().map(|p| { let on = p.wanted; (p, on) }).collect() };
         let item_socketed = item.socketed();
         let mut panel = Self {
             pinned: false,

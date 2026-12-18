@@ -60,6 +60,26 @@ pub struct StashRead {
     pub hits: Vec<SlotHit>,
 }
 
+/// The free slots of a special tab: framed cells that take any item of the tab's kind (the
+/// two rows of seven under the currency tab). Each is its own one-cell grid, since frames
+/// stand between them. Measured at 1080p from the tab's first slot: (left, top) of the first
+/// cell, the step to the next column and row, the cell's side, columns and rows.
+const FREE_SLOTS: [(&str, (f32, f32), (f32, f32), f32, u32, u32); 1] = [("Orbs", (87.5, 473.0), (60.75, 60.0), 52.0, 7, 2)];
+
+/// The free slots of the tab that was read, as one-cell grids in screen pixels.
+pub fn free_slots(img: &Image, layouts: &StashLayouts, read: &StashRead) -> Vec<crate::Grid> {
+    let k = img.height as f32 / 1080.0;
+    let kind = layouts.tabs[read.tab].kind.as_str();
+    FREE_SLOTS
+        .iter()
+        .filter(|f| f.0 == kind)
+        .flat_map(|&(_, (x, y), (dx, dy), side, cols, rows)| {
+            (0..rows).flat_map(move |r| (0..cols).map(move |c| (x + c as f32 * dx, y + r as f32 * dy, side)))
+        })
+        .map(|(x, y, side)| crate::Grid { x: read.area.0 + x * k, y: read.area.1 + y * k, cell: side * k, cols: 1, rows: 1 })
+        .collect()
+}
+
 /// The open special tab, if one is open.
 pub fn read_stash(img: &Image, layouts: &StashLayouts, catalog: &Catalog) -> Option<StashRead> {
     let k = img.height as f32 / layouts.reference_height;

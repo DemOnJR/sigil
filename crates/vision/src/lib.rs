@@ -12,7 +12,7 @@ mod tooltip;
 
 pub use grid::{Grid, find_grids};
 pub use matcher::{Catalog, Hit, Icon, SMALL_MARGIN, SMALL_MAX, recognise};
-pub use stash::{FILLED_BRIGHTNESS, Slot, SlotHit, StashLayouts, StashRead, TabLayout, read_stash};
+pub use stash::{FILLED_BRIGHTNESS, Slot, SlotHit, StashLayouts, StashRead, TabLayout, free_slots, read_stash};
 pub use tooltip::{Panel, find_tooltip};
 
 /// A picture of the game: 4 bytes per pixel in blue, green, red, unused order, rows top-down.

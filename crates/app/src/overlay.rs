@@ -53,6 +53,9 @@ struct Scene {
     cards: Vec<((f32, f32, f32, f32), f32, String, u8)>,
     /// Reward rows that give a random unique of a class: (label place, cell, class key).
     classes: Vec<((f32, f32, f32, f32), f32, String)>,
+    /// Where the stack size of an item ends, by the item's top-left corner: `(x, y, end)`.
+    /// A price that would run into it ("1940") is written without its trend mark.
+    crowded: Vec<(f32, f32, f32)>,
 }
 
 /// An equipped item priced by a price check. Its mods set its price, and only the copied text
@@ -804,6 +807,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last: Vec<Seen> = Vec::new();
     // What was seen the last time the mouse was on no item: the reference while it is on one.
     let mut calm: Vec<Seen> = Vec::new();
+    // How bright each of `calm` was.
+    let mut calm_light: Vec<u8> = Vec::new();
     let ocr = sigil_overlay_win::ocr::Ocr::new();
     if ocr.is_none() {
         tracing::warn!("Windows has no OCR language installed: no tablet or waystone prices");
@@ -838,7 +843,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 last_hash = 0;
                 // Empty scene: hide the labels while the game is in the background.
                 let game = sigil_overlay_win::game_rect().unwrap_or(sigil_overlay_win::Rect { x: 0, y: 0, width: 0, height: 0 });
-                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new(), cards: Vec::new(), classes: Vec::new() })).is_err() {
+                if tx.send(Msg::Scene(Scene { game, scale: 1.0, seen: Vec::new(), tooltip: None, pinned: Vec::new(), equipped: Vec::new(), cards: Vec::new(), classes: Vec::new(), crowded: Vec::new() })).is_err() {
                     return;
                 }
             }
@@ -888,6 +893,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             last_left = left;
             let half = img.width as f32 / 2.0;
             let mut found = sigil_vision::find_grids(&img);
+            // A special tab's free slots take any item: read like cells of a grid.
+            let free = stash.as_ref().map(|read| sigil_vision::free_slots(&img, &layouts, read)).unwrap_or_default();
             // The gem tab: rows of 12 smaller cells under headings, found by their own lines.
             let gem_cell = img.height as f32 * GEM_CELL;
             let known_left = found.iter().any(|g| g.x < half && matches!(g.cols, 12 | 24) && (g.cell / gem_cell - 1.0).abs() > 0.03);
@@ -897,8 +904,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 found.retain(|g| g.x >= half);
                 found.extend(gems);
             }
-            for grid in found {
-                if let Some(read) = &stash {
+            for (grid, is_free) in found.into_iter().map(|g| (g, false)).chain(free.into_iter().map(|g| (g, true))) {
+                if let Some(read) = stash.as_ref().filter(|_| !is_free) {
                     let (gx, gy, gw, gh) = (grid.x, grid.y, grid.cell * grid.cols as f32, grid.cell * grid.rows as f32);
                     let (ax, ay, aw, ah) = read.area;
                     if gx < ax + aw && gx + gw > ax && gy < ay + ah && gy + gh > ay {
@@ -1060,7 +1067,38 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     None => {
                         // The next tooltip is read afresh, whatever it looks like.
                         last_rare.1.clear();
-                        None
+                        // Over a bright window the body of any tooltip is see-through and no
+                        // black panel: it is found by its title bar, which is solid.
+                        match cursor.and_then(|at| find_title_bar(&frame, at)) {
+                            Some((x, top, w)) => {
+                                let title_h = fh_of(&frame) * 5 / 100;
+                                // The tooltip ends where the hovered item starts, when it is above it.
+                                let slot_top = cursor.and_then(|(mx, my)| {
+                                    grids.iter().find_map(|g| {
+                                        let (c, r) = (((mx - g.x) / g.cell).floor(), ((my - g.y) / g.cell).floor());
+                                        (c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32).then(|| (g.y + r * g.cell) as usize)
+                                    })
+                                });
+                                let longest = fh_of(&frame) * 50 / 100;
+                                let h = match slot_top {
+                                    Some(st) if st > top + title_h * 2 => (st - top).min(longest),
+                                    _ => longest.min(fh_of(&frame) - top),
+                                };
+                                let hash = region_hash(&frame, x, top, w, h);
+                                if hash != last_tip.0 {
+                                    last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, title_h, h));
+                                }
+                                if last_tip.1.is_some() {
+                                    seen.retain(|s| {
+                                        let (sx, sy, sw, sh) = s.rect;
+                                        !(sx < (x + w) as f32 && sx + sw > x as f32 && sy < (top + h) as f32 && sy + sh > top as f32)
+                                    });
+                                    tip_box = Some((x as f32, top as f32, w as f32, h as f32));
+                                }
+                                last_tip.1.clone()
+                            }
+                            None => None,
+                        }
                     }
                 },
                 (tip, _) => tip,
@@ -1098,9 +1136,34 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             if hovering {
                 seen.retain(|s| {
                     let big = s.rect.2 > s.cell * 1.5 || s.rect.3 > s.cell * 1.5;
-                    !big || calm.iter().any(|c| (c.rect.0 - s.rect.0).abs() < 3.0 && (c.rect.1 - s.rect.1).abs() < 3.0 && (c.rect.2 - s.rect.2).abs() < 3.0 && (c.rect.3 - s.rect.3).abs() < 3.0)
+                    let same = |c: &Seen| (c.rect.0 - s.rect.0).abs() < 3.0 && (c.rect.1 - s.rect.1).abs() < 3.0 && (c.rect.2 - s.rect.2).abs() < 3.0 && (c.rect.3 - s.rect.3).abs() < 3.0;
+                    let before = calm.iter().position(same);
+                    if big && before.is_none() {
+                        return false;
+                    }
+                    // A tooltip over a window is see-through: the items under it still match,
+                    // only darker. One that lost most of its light since the mouse came to
+                    // rest on an item is under the tooltip, and a label there would sit on
+                    // the tooltip's text.
+                    match before.and_then(|i| calm_light.get(i)) {
+                        Some(lit) => u32::from(light_of(&frame, s.rect)) * 5 >= u32::from(*lit) * 2,
+                        None => true,
+                    }
                 });
+                // The hint box beside a hovered item covers part of its neighbours, which then
+                // match some other picture. Nothing changes place while the mouse rests on
+                // an item: what a slot held before, it still holds.
+                for s in &mut seen {
+                    // By its middle: a half-covered item may be found by another way, with
+                    // edges a few pixels off.
+                    let mid = |r: &(f32, f32, f32, f32)| (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+                    let (mx, my) = mid(&s.rect);
+                    if let Some(c) = calm.iter().find(|c| (mid(&c.rect).0 - mx).abs() < s.cell * 0.25 && (mid(&c.rect).1 - my).abs() < s.cell * 0.25) {
+                        s.items = c.items.clone();
+                    }
+                }
             } else {
+                calm_light = seen.iter().map(|s| light_of(&frame, s.rect)).collect();
                 calm = seen.clone();
             }
             was_hovering = hovering;
@@ -1275,7 +1338,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             }
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
             showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty() || !cards.is_empty();
-            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards, classes })).is_err() {
+            let crowded = seen.iter().filter_map(|s| Some((s.rect.0, s.rect.1, count_end(&frame, s)?))).collect();
+            if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards, classes, crowded })).is_err() {
                 return;
             }
         }
@@ -1309,6 +1373,124 @@ fn read_tooltip(
     let query = crate::tooltip::parse(&lines)?;
     tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
     Some(TipSeen { title: bar, query })
+}
+
+/// Where the item's stack size (white digits, top left) ends: its right edge in the frame.
+fn count_end(frame: &sigil_overlay_win::Frame, seen: &Seen) -> Option<f32> {
+    let (x, y, w, h) = seen.rect;
+    // Only one-cell items stack.
+    if w > seen.cell * 1.5 || h > seen.cell * 1.5 || x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (x0, x1) = (x as usize, ((x + w * 0.8) as usize).min(fw));
+    let (y0, y1) = ((y + h * 0.06) as usize, ((y + h * 0.36) as usize).min(fh));
+    let lit = |xx: usize| {
+        (y0..y1)
+            .filter(|yy| {
+                let i = (yy * fw + xx) * 4;
+                frame.bgra[i] >= 180 && frame.bgra[i + 1] >= 180 && frame.bgra[i + 2] >= 180
+            })
+            .count()
+            >= 2
+    };
+    // Digits start near the left edge and follow each other closely.
+    let gap = (w * 0.12) as usize;
+    let first = (x0..x0 + (w * 0.25) as usize).find(|xx| *xx < fw && lit(*xx))?;
+    let (mut end, mut xx) = (first, first);
+    while xx < x1 && xx - end <= gap {
+        if lit(xx) {
+            end = xx;
+        }
+        xx += 1;
+    }
+    Some(end as f32)
+}
+
+/// Mean brightness of an item's place in the frame.
+fn light_of(frame: &sigil_overlay_win::Frame, rect: (f32, f32, f32, f32)) -> u8 {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    let (x0, y0) = ((rect.0.max(0.0) as usize).min(fw), (rect.1.max(0.0) as usize).min(fh));
+    let (x1, y1) = (((rect.0 + rect.2).max(0.0) as usize).min(fw), ((rect.1 + rect.3).max(0.0) as usize).min(fh));
+    let (mut sum, mut n) = (0u32, 0u32);
+    for y in (y0..y1).step_by(3) {
+        for x in (x0..x1).step_by(3) {
+            let i = (y * fw + x) * 4;
+            sum += u32::from(frame.bgra[i].max(frame.bgra[i + 1]).max(frame.bgra[i + 2]));
+            n += 1;
+        }
+    }
+    (sum / n.max(1)) as u8
+}
+
+fn fh_of(frame: &sigil_overlay_win::Frame) -> usize {
+    frame.height as usize
+}
+
+/// The title bar of a tooltip, found as what it is: a thin rule of one even colour along
+/// its top, a dark band under it with the item's name in it. `(left, top, width)` of the
+/// one nearest the mouse that spans it sideways. For tooltips whose body is see-through
+/// (over a bright window), which are no black panel.
+fn find_title_bar(frame: &sigil_overlay_win::Frame, cursor: (f32, f32)) -> Option<(usize, usize, usize)> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    if cursor.0 < 0.0 || cursor.1 < 0.0 || cursor.0 >= fw as f32 || cursor.1 >= fh as f32 {
+        return None;
+    }
+    let (cx, cy) = (cursor.0 as usize, cursor.1 as usize);
+    let level = |x: usize, y: usize| {
+        let i = (y * fw + x) * 4;
+        i32::from(frame.bgra[i].max(frame.bgra[i + 1]).max(frame.bgra[i + 2]))
+    };
+    // The band under the rule: this many rows, starting a few rows below it.
+    let (skip, band, min_w) = (fh * 6 / 1080, fh * 18 / 1080, fh / 4);
+    let mut rules: Vec<(usize, usize, usize)> = Vec::new();
+    for y in 0..fh.saturating_sub(skip + band + 1) {
+        let even = level(cx, y);
+        if !(60..=170).contains(&even) {
+            continue;
+        }
+        // The rule runs both ways from the mouse's column while it keeps its colour.
+        let same = |x: usize| (level(x, y) - even).abs() <= 6;
+        let (mut left, mut miss, mut x) = (cx, 0, cx);
+        while x > 0 && miss <= 2 {
+            x -= 1;
+            if same(x) { left = x; miss = 0 } else { miss += 1 }
+        }
+        let (mut right, mut miss, mut x) = (cx, 0, cx);
+        while x + 1 < fw && miss <= 2 {
+            x += 1;
+            if same(x) { right = x; miss = 0 } else { miss += 1 }
+        }
+        if right - left < min_w {
+            continue;
+        }
+        // Under it: dark, with the bright letters of a name and nothing else.
+        let (mut dark, mut bright, mut all) = (0usize, 0usize, 0usize);
+        for yy in (y + skip..y + skip + band).step_by(2) {
+            for xx in (left..=right).step_by(3) {
+                let v = level(xx, yy);
+                all += 1;
+                dark += usize::from(v < 40);
+                bright += usize::from(v > 150);
+            }
+        }
+        if dark * 100 < all * 75 || bright * 200 < all || bright * 4 > all {
+            continue;
+        }
+        rules.push((y, left, right));
+    }
+    // The nearest one to the mouse, above it rather than below. The bar's lower rule has
+    // the tooltip's first lines under it and passes too: of rules stacked closely with the
+    // same ends, the top one is the bar's.
+    let away = |y: usize| if y <= cy { cy - y } else { (y - cy) * 2 };
+    let mut bar = *rules.iter().min_by_key(|r| away(r.0))?;
+    while let Some(upper) = rules.iter().rev().find(|r| r.0 < bar.0 && bar.0 - r.0 <= fh * 60 / 1080 && r.1.abs_diff(bar.1) <= 8 && r.2.abs_diff(bar.2) <= 8) {
+        bar = *upper;
+    }
+    // The ornaments at the bar's two ends lie outside the rule.
+    let cap = fh * 30 / 1080;
+    let x0 = bar.1.saturating_sub(cap);
+    Some((x0, bar.0.saturating_sub(2), (bar.2 + cap).min(fw - 1) - x0))
 }
 
 /// A rare item's tooltip, found by its yellow two-line title: the title bar and the area
@@ -1527,9 +1709,17 @@ fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::
     }
     tracing::debug!(%base, ?lines, ?unread, took = ?t.elapsed(), "rare tooltip read");
     let bottom = lines.last().map_or(by as f32, |l| by as f32 + l.1 + th as f32);
-    let rare = crate::tooltip::RareTip { base: base.clone(), lines, unread };
     let bar = (tx as f32, ty as f32, tw as f32, th as f32);
     let area = (tx as f32, ty as f32, tw as f32, bottom - ty as f32);
+    // A rare tablet or waystone is searched like any other: by its kind and what it rolls.
+    if crate::tooltip::is_map_item(std::slice::from_ref(&base)) {
+        let mut all = vec![base];
+        all.extend(lines.into_iter().map(|l| l.0));
+        // Every row must have been read, or the search would be for a lesser item.
+        let query = crate::tooltip::parse(&all).filter(|_| unread.is_empty())?;
+        return Some((TipSeen { title: bar, query }, area));
+    }
+    let rare = crate::tooltip::RareTip { base: base.clone(), lines, unread };
     Some((TipSeen { title: bar, query: crate::tooltip::Query { kind: base, filters: Vec::new(), rare: Some(rare) } }, area))
 }
 
@@ -1881,6 +2071,15 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
             } else if cheapest.change <= -TREND {
                 text.push('v');
             }
+            // The plate of the text starts this far from the slot's right edge (see
+            // `paint_label`); where it would cover the stack size, the mark goes.
+            let dot = (seen.cell / 36.0).round().max(1.0);
+            let cols = |t: &str| t.chars().map(glyph_width).sum::<u32>() + t.chars().count().saturating_sub(1) as u32;
+            if text.ends_with(['^', 'v'])
+                && scene.crowded.iter().any(|c| c.0 == x && c.1 == y && c.2 + dot >= x + w - dot * (cols(&text) + 4) as f32)
+            {
+                text.pop();
+            }
             let tier = cheapest.tier();
             Some(Label {
                 rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
@@ -1917,8 +2116,12 @@ fn format_value(exalted: f32, unit: PriceUnit, rates: Rates) -> String {
         format!("{v:.1}").trim_end_matches(".0").to_owned()
     } else if v >= 0.01 {
         format!("{v:.2}").trim_start_matches('0').trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else if v >= 0.0005 {
+        // Under a hundredth of the unit (an Exalted item read in Divine): one more digit
+        // rather than a price of nothing.
+        format!("{v:.3}").trim_start_matches('0').to_owned()
     } else {
-        // Under a hundredth of the unit: it rounds to nothing.
+        // Under a thousandth: it rounds to nothing.
         "0".to_owned()
     };
     format!("{number}{letter}")
@@ -2096,6 +2299,16 @@ mod tests {
                 }
             }
         }
+        // A see-through tooltip, found by its title bar (SIGIL_TEST_MOUSE: "x,y" in the capture).
+        if let Some((mx, my)) = std::env::var("SIGIL_TEST_MOUSE").ok().and_then(|m| m.split_once(',').map(|(x, y)| (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap()))) {
+            let bar = super::find_title_bar(&frame, (mx, my));
+            println!("title bar {bar:?}");
+            if let Some((x, top, w)) = bar {
+                let title_h = frame.height as usize * 5 / 100;
+                let h = (my as usize).saturating_sub(top).max(title_h * 2);
+                println!("  read {:?}", super::read_tooltip(&ocr, &frame, x, top, w, title_h, h).map(|t| t.query));
+            }
+        }
         let mut title = (0, 0);
         println!("left window: {}", super::left_window(Some(&ocr), &frame, &mut title));
         for grid in super::gem_rows(&frame) {
@@ -2143,6 +2356,9 @@ mod tests {
     #[test]
     fn every_price_names_its_currency() {
         assert_eq!(format_value(75.53, PriceUnit::Auto, R), "76E");
+        // 1.1 exalted in divine is no "0D".
+        assert_eq!(format_value(1.1, PriceUnit::Divine, R), ".005D");
+        assert_eq!(format_value(0.05, PriceUnit::Divine, R), "0D");
         assert_eq!(format_value(568.0, PriceUnit::Auto, R), "2.7D");
         assert_eq!(format_value(100.0, PriceUnit::Auto, R), "100E");
         assert_eq!(format_value(150.0, PriceUnit::Auto, R), ".7D");
@@ -2153,7 +2369,7 @@ mod tests {
         assert_eq!(format_value(6.0, PriceUnit::Chaos, R), "12C");
         assert_eq!(format_value(150.0, PriceUnit::Exalted, Rates::default()), "150E");
         assert_eq!(format_value(150.0, PriceUnit::Divine, Rates::default()), "150E");
-        assert_eq!(format_value(0.5, PriceUnit::Divine, R), "0D");
+        assert_eq!(format_value(0.5, PriceUnit::Divine, R), ".002D");
         // Just under one rounds up to a whole number, never "1.E".
         assert_eq!(format_value(0.996, PriceUnit::Exalted, R), "1E");
     }

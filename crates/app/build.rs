@@ -14,7 +14,14 @@ fn main() {
     std::fs::write(&ico, ico_bytes(&[16, 24, 32, 48, 64, 256])).expect("write sigil.ico");
     let rc = out.join("sigil.rc");
     let path = ico.display().to_string().replace('\\', "\\\\");
-    std::fs::write(&rc, format!("1 ICON \"{path}\"\n")).expect("write sigil.rc");
+    // The version block gives the exe its name where Windows shows one (Task Manager, the
+    // file's properties): without it they show "sigil.exe".
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let commas = version.split('.').chain(["0"]).take(4).collect::<Vec<_>>().join(",");
+    let info = format!(
+        "1 VERSIONINFO\nFILEVERSION {commas}\nPRODUCTVERSION {commas}\nBEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n   VALUE \"FileDescription\", \"Sigil POE2\"\n   VALUE \"ProductName\", \"Sigil POE2\"\n   VALUE \"FileVersion\", \"{version}\"\n   VALUE \"ProductVersion\", \"{version}\"\n   VALUE \"OriginalFilename\", \"sigil.exe\"\n   VALUE \"LegalCopyright\", \"MIT licence. Not affiliated with or endorsed by Grinding Gear Games.\"\n  END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
+    );
+    std::fs::write(&rc, format!("1 ICON \"{path}\"\n{info}")).expect("write sigil.rc");
     embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().expect("embed the icon");
 }
 

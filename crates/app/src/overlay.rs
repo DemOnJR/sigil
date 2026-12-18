@@ -733,9 +733,38 @@ fn match_name(title: &str, names: &[(String, ItemId)]) -> Option<ItemId> {
     }
     let mut part = names.iter().filter(|(n, _)| n.contains(&t) && n.len() <= t.len() + 3);
     match (part.next(), part.next()) {
-        (Some((_, id)), None) => Some(*id),
+        (Some((_, id)), None) => return Some(*id),
+        (Some(_), Some(_)) => return None,
+        _ => {}
+    }
+    // Letters read wrongly over the card's ornate bar ("ISTONE OF I-AZHWAI"): the one name
+    // within a few letters of the title, when no other name comes anywhere near.
+    let t: Vec<char> = t.chars().collect();
+    let mut near: Vec<(usize, ItemId)> = names
+        .iter()
+        .filter(|(n, _)| n.chars().count().abs_diff(t.len()) <= 3)
+        .map(|(n, id)| (edits(&t, &n.chars().collect::<Vec<_>>()), *id))
+        .collect();
+    near.sort_unstable_by_key(|(d, _)| *d);
+    match (near.first(), near.get(1)) {
+        (Some((d, id)), second) if *d * 10 <= t.len() * 3 && second.is_none_or(|(s, _)| *s >= *d + 3) => Some(*id),
         _ => None,
     }
+}
+
+/// How many letters must be changed, added or dropped to turn one name into the other.
+fn edits(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diagonal + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            diagonal = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
 }
 
 /// The cards of the uniques collection tab: an orange frame with the unique's name in its
@@ -2482,6 +2511,19 @@ mod tests {
         assert_eq!(title_place("STASH"), IN_STASH);
         assert_eq!(title_place("Sl ASH"), IN_STASH);
         assert_eq!(title_place("MERCHANT"), IN_OTHER);
+    }
+
+    #[test]
+    fn a_card_title_read_badly_still_names_its_unique() {
+        use super::{letters, match_name};
+        use sigil_proto::{ItemId, item_id};
+        let names: Vec<(String, ItemId)> =
+            ["Stone of Lazhwar", "Stormweaver", "The Three Dragons", "Ming's Heart"].iter().map(|n| (letters(n), item_id(n))).collect();
+        assert_eq!(match_name("ISTONE OF I-AZHw\u{e6}i", &names), Some(item_id("Stone of Lazhwar")));
+        assert_eq!(match_name("TONE OF LAZHWA", &names), Some(item_id("Stone of Lazhwar")));
+        // Nothing like any name: no price rather than a wrong one.
+        assert_eq!(match_name("STORM OF LAZARUS", &names), None);
+        assert_eq!(match_name("ORNATE FRAME", &names), None);
     }
 
     /// Reads the cards of a saved capture of the uniques collection tab:

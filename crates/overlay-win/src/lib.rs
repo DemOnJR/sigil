@@ -522,6 +522,82 @@ mod imp {
         unsafe { DwmSetWindowAttribute(hwnd as HWND, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4) };
     }
 
+    /// Sigil's entry on the taskbar: a window that stays minimised and draws nothing. With
+    /// only click-through overlays the app would have no button there and Task Manager
+    /// would list it among the background processes. Opening the entry calls `on_open`
+    /// (the window itself stays minimised); closing it calls `on_close`. Call once, from
+    /// the thread that runs the message loop.
+    pub fn taskbar_entry(on_open: impl Fn() + Send + Sync + 'static, on_close: impl Fn() + Send + Sync + 'static) {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, LoadIconW, RegisterClassW, SC_MAXIMIZE, SC_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow,
+            WM_CLOSE, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        type Call = Box<dyn Fn() + Send + Sync>;
+        static CALLS: std::sync::OnceLock<(Call, Call)> = std::sync::OnceLock::new();
+        if CALLS.set((Box::new(on_open), Box::new(on_close))).is_err() {
+            return;
+        }
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+            let calls = CALLS.get();
+            match msg {
+                // Asked to open (a click on the taskbar button, Alt+Tab): stay minimised.
+                WM_QUERYOPEN => {
+                    if let Some((open, _)) = calls {
+                        open();
+                    }
+                    0
+                }
+                WM_SYSCOMMAND if matches!((wparam & 0xFFF0) as u32, SC_RESTORE | SC_MAXIMIZE) => {
+                    if let Some((open, _)) = calls {
+                        open();
+                    }
+                    0
+                }
+                WM_CLOSE => {
+                    if let Some((_, close)) = calls {
+                        close();
+                    }
+                    0
+                }
+                // SAFETY: the default handling of a message for our own window.
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (class, title) = (wide("SigilTaskbarEntry"), wide("Sigil"));
+        // SAFETY: a window class and a window of our own, made on the calling thread; the
+        // strings outlive the calls; icon resource 1 is the exe's own (a null icon is fine).
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(proc);
+            wc.hInstance = module;
+            wc.lpszClassName = class.as_ptr();
+            wc.hIcon = LoadIconW(module, 1 as *const u16);
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                320,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                module,
+                std::ptr::null(),
+            );
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+
     /// Cut a window down to its client area: whatever Windows draws around it (the frame
     /// line along the top, shown while the mouse is on the window) is then not drawn at all.
     /// The cut is generous to the right and below, so it holds when the window is resized.
@@ -673,6 +749,7 @@ mod imp {
     pub fn window_capture_supported() -> bool { false }
     pub fn set_capture_excluded(_: RawHwnd, _: bool) {}
     pub fn no_frame(_: RawHwnd) {}
+    pub fn taskbar_entry(_: impl Fn() + Send + Sync + 'static, _: impl Fn() + Send + Sync + 'static) {}
     pub fn clip_to_client(_: RawHwnd) {}
     pub fn game_rect_of(_: RawHwnd) -> Option<Rect> { None }
     pub fn chat_command(_: &str) -> bool { false }

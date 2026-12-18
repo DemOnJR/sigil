@@ -162,37 +162,31 @@ fn format_age(indexed_at: Option<u64>) -> String {
 /// Physical screen pixels, as Win32 reports them.
 #[derive(Debug, Clone, Copy)]
 pub struct Anchor {
-    cursor: (i32, i32),
     game: sigil_overlay_win::Rect,
     scale: f32,
 }
 
-/// Approximate width of the game's item tooltip as a share of the game's height (the game's
-/// UI scales with its height). The popup keeps at least this far from the cursor.
-const TOOLTIP_W: f32 = 0.46;
 const GAP: f32 = 8.;
 
 impl Anchor {
     pub fn capture() -> Option<Self> {
         Some(Self {
-            cursor: sigil_overlay_win::cursor_pos()?,
             game: sigil_overlay_win::game_rect()?,
             scale: sigil_overlay_win::game_scale(),
         })
     }
 
-    /// Top-left corner (physical pixels) for a popup of `w × h` logical pixels: beyond the
-    /// tooltip, on the side of the game away from the cursor, clamped to the game window.
-    pub fn origin(&self, w: f32, h: f32) -> (i32, i32) {
-        let (w, h) = (w * self.scale, h * self.scale);
+    /// Top-left corner (physical pixels) for a popup of `w` logical pixels: where the player
+    /// last dragged it, else the top middle of the game window. Always where its header can
+    /// be reached.
+    pub fn origin(&self, w: f32, _h: f32) -> (i32, i32) {
+        let w = (w * self.scale).round() as i32;
         let g = self.game;
-        let (cx, cy) = (self.cursor.0 as f32, self.cursor.1 as f32);
-        let tooltip = g.height as f32 * TOOLTIP_W + GAP * self.scale;
-        let center = g.x as f32 + g.width as f32 / 2.;
-        let x = if cx >= center { cx - tooltip - w } else { cx + tooltip };
-        let y = cy - h * 0.25;
-        let clamp = |v: f32, lo: i32, len: i32, size: f32| v.min((lo + len) as f32 - size).max(lo as f32);
-        (clamp(x, g.x, g.width, w).round() as i32, clamp(y, g.y, g.height, h).round() as i32)
+        let (x, y) = match placed() {
+            Some((dx, dy)) => (g.x + dx, g.y + dy),
+            None => (g.x + (g.width - w) / 2, g.y + (GAP * self.scale).round() as i32),
+        };
+        sigil_overlay_win::keep_reachable(g, x, y, w)
     }
 
     /// The same corner in GPUI's logical pixels, for opening the window.
@@ -204,6 +198,17 @@ impl Anchor {
     fn max_height(&self) -> f32 {
         self.game.height as f32 / self.scale * 0.8
     }
+}
+
+/// Where the player dragged the popup to (from the game's top-left corner, physical px).
+static PLACED: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+fn placed() -> Option<(i32, i32)> {
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_placed(at: Option<(i32, i32)>) {
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = at;
 }
 
 pub struct Panel {
@@ -231,6 +236,9 @@ pub struct Panel {
     maxs: Vec<String>,
     /// The Min/Max field being typed in: (mod index, is the Max field).
     editing: Option<(usize, bool)>,
+    /// A problem report being written (None: the box is closed).
+    report: Option<String>,
+    report_state: ReportState,
     /// Which listings to search (Instant Buyout, In Person, ...); starts at the Settings default.
     status: TradeStatus,
     /// The status dropdown is open.
@@ -328,6 +336,17 @@ fn format_bound(v: f64) -> String {
 fn parse_bound(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
+/// Longest problem report that can be typed.
+const REPORT_MAX: usize = 600;
+
+#[derive(Clone, PartialEq)]
+enum ReportState {
+    Idle,
+    Sending,
+    Sent,
+    Failed(String),
+}
+
 /// Width of the pinned item card shown to the left of the Evaluate column.
 pub const CARD_W: f32 = 340.;
 
@@ -453,12 +472,23 @@ impl Panel {
             sigil_overlay_win::escape_down();
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
+                // The popup was dragged and dropped: it opens there from now on.
+                if let Some(at) = sigil_overlay_win::take_drop() {
+                    set_placed(Some(at));
+                    cx.update(|cx| {
+                        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                            s.0.popup_at = Some([at.0, at.1]);
+                            s.0.save();
+                        })
+                    });
+                }
                 let down = sigil_overlay_win::escape_down();
                 let pressed = down && !was_down;
                 was_down = down;
                 let Ok(close) = this.update(cx, |p: &mut Panel, cx| {
                     let ours = cx.has_global::<crate::hotkeys::Hotkeys>() && cx.global::<crate::hotkeys::Hotkeys>().escape_taken();
-                    (pressed && !ours && !p.pinned && !p.hidden).then_some(p.hwnd).flatten()
+                    // While a field is typed in, Escape leaves the field (see `on_key`).
+                    (pressed && !ours && !p.pinned && !p.hidden && !p.typing()).then_some(p.hwnd).flatten()
                 }) else {
                     break;
                 };
@@ -502,6 +532,8 @@ impl Panel {
             mins,
             maxs,
             editing: None,
+            report: None,
+            report_state: ReportState::Idle,
             status: cx.global::<crate::settings::Settings>().0.trade_status,
             menu: None,
             show_hidden: false,
@@ -1069,6 +1101,155 @@ impl Panel {
         cx.notify();
     }
 
+    /// Whether a field of the popup has the keyboard.
+    pub fn typing(&self) -> bool {
+        self.editing.is_some() || self.report.is_some()
+    }
+
+    /// Leave the field being typed in and hand the keyboard back to the game.
+    pub fn cancel_typing(&mut self, cx: &mut Context<Self>) {
+        self.stop_editing();
+        if self.report.take().is_some() {
+            if let Some(game) = sigil_overlay_win::game_window() {
+                sigil_overlay_win::focus_window(game);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the box for a problem report; the popup takes the keyboard.
+    fn start_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_editing();
+        self.report = Some(String::new());
+        self.report_state = ReportState::Idle;
+        window.focus(&self.focus, cx);
+        if let Some(h) = self.hwnd {
+            sigil_overlay_win::focus_window(h);
+        }
+        cx.notify();
+    }
+
+    /// Send what was written, with the item's text and what the popup shows. Nothing about
+    /// the player goes with it.
+    fn send_report(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.report.as_ref().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else { return };
+        let trade = match &self.trade {
+            Load::Loading => "searching".to_owned(),
+            Load::Failed(e) => format!("failed: {e}"),
+            Load::Skipped => "not searched".to_owned(),
+            Load::Ready(_) => "shown".to_owned(),
+        };
+        let price = match &self.price {
+            Load::Ready(Some(p)) => format!("{} ex", p.exalted),
+            Load::Ready(None) => "none".to_owned(),
+            Load::Failed(e) => format!("failed: {e}"),
+            _ => "not asked".to_owned(),
+        };
+        let filters: Vec<String> = (0..self.search.mods.len())
+            .filter(|i| self.chosen.get(*i).copied().unwrap_or(false))
+            .map(|i| format!("{} [{}..{}]", self.search.mods[i].text, self.mins.get(i).map_or("", String::as_str), self.maxs.get(i).map_or("", String::as_str)))
+            .collect();
+        let context = format!("api price: {price}\ntrade: {trade}\nfilters: {}", filters.join(" | "));
+        let body = serde_json::json!({
+            "message": message,
+            "version": format!("{} {}", env!("CARGO_PKG_VERSION"), crate::updater::BUILD),
+            "league": self.league,
+            "item": self.item.raw.chars().take(7900).collect::<String>(),
+            "context": context.chars().take(3900).collect::<String>(),
+        });
+        self.report_state = ReportState::Sending;
+        let api = self.services.api.clone();
+        let sending = self.services.rt.spawn(async move { api.report_problem(&body).await });
+        cx.spawn(async move |this, cx| {
+            let result = sending.await.unwrap_or_else(|_| Err("the report was not sent".into()));
+            this.update(cx, |p, cx| {
+                match result {
+                    Ok(()) => {
+                        p.report_state = ReportState::Sent;
+                        p.cancel_typing(cx);
+                    }
+                    Err(why) => p.report_state = ReportState::Failed(why),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The last row of the popup: a link that opens a box to describe a problem.
+    fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |text: String, color: Hsla| div().text_xs().text_color(color).child(text);
+        let Some(text) = &self.report else {
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("report")
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(TEXT)).underline())
+                        .child("Report a problem")
+                        .on_click(cx.listener(|p, _, window, cx| {
+                            cx.stop_propagation();
+                            p.start_report(window, cx);
+                        })),
+                )
+                .when(self.report_state == ReportState::Sent, |d| d.child(note("Sent. Thank you.".into(), rgb(UP).into())));
+        };
+        let sending = self.report_state == ReportState::Sending;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .min_h(px(44.))
+                    .p_1p5()
+                    .rounded_md()
+                    .text_xs()
+                    .bg(rgba(0x00000040))
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .when(text.is_empty(), |d| d.text_color(rgba(0xffffff40)).child("What went wrong? (wrong price, no price, a label in the wrong place…)"))
+                    .when(!text.is_empty(), |d| d.text_color(rgb(TEXT)).child(format!("{text}▏"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(match &self.report_state {
+                        ReportState::Sending => note("Sending…".into(), rgb(MUTED).into()),
+                        ReportState::Failed(why) => note(format!("Not sent: {why}"), rgb(DOWN).into()),
+                        _ => note("Sent with this item's text. Enter sends, Esc cancels.".into(), rgb(MUTED).into()),
+                    })
+                    .child(
+                        div()
+                            .id("report-send")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .bg(rgba(0xffffff14))
+                            .when(!sending && !text.trim().is_empty(), |d| d.cursor_pointer().hover(|s| s.bg(rgba(0xffffff24))))
+                            .when(sending || text.trim().is_empty(), |d| d.text_color(rgb(MUTED)))
+                            .child("Send")
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                cx.stop_propagation();
+                                if p.report_state != ReportState::Sending {
+                                    p.send_report(cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
     /// Stop typing and hand the keyboard back to the game.
     fn stop_editing(&mut self) {
         if self.editing.take().is_some() {
@@ -1081,6 +1262,24 @@ impl Panel {
     /// Digits, `.` and `-` type; Backspace deletes; Tab moves to the next field;
     /// Enter searches; Escape stops editing.
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.report.is_some() {
+            cx.stop_propagation();
+            match event.keystroke.key.as_str() {
+                "enter" => self.send_report(cx),
+                "escape" => self.cancel_typing(cx),
+                "backspace" => {
+                    self.report.as_mut().map(String::pop);
+                }
+                _ => {
+                    let typed = event.keystroke.key_char.as_deref().unwrap_or("");
+                    if let Some(text) = self.report.as_mut().filter(|t| t.chars().count() + typed.chars().count() <= REPORT_MAX) {
+                        text.extend(typed.chars().filter(|c| !c.is_control()));
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         let Some((row, is_max)) = self.editing else { return };
         cx.stop_propagation();
         match event.keystroke.key.as_str() {
@@ -1520,7 +1719,8 @@ impl Render for Panel {
             .when(!matches!(self.price, Load::Skipped), |d| d.child(self.render_price()))
             .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
             .when(self.wants_trade() && !(self.item.mods.is_empty() && self.props.is_empty()), |d| d.child(self.render_mods(cx)))
-            .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)));
+            .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)))
+            .child(self.render_report(cx));
 
         // One window, two touching columns: the pinned item card (the game hides its own
         // tooltip once the mouse leaves the item) and the Evaluate column. They open, move
@@ -2659,21 +2859,25 @@ mod tests {
         assert_eq!(format_amount(1.50), "1.5");
     }
 
-    fn anchor(cursor: (i32, i32)) -> Anchor {
-        Anchor { cursor, game: sigil_overlay_win::Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1.0 }
+    fn anchor() -> Anchor {
+        Anchor { game: sigil_overlay_win::Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1.0 }
     }
 
     #[test]
-    fn popup_sits_beyond_the_tooltip_away_from_the_cursor() {
-        // Inventory (right half): the popup goes to the left, clear of the ~500 px tooltip.
-        let (x, y) = anchor((1700, 600)).origin(PANEL_W, 400.);
-        assert!(x as f32 + PANEL_W <= 1700. - 1080. * TOOLTIP_W);
-        assert_eq!(y, 500);
-        // Stash (left half): to the right.
-        let (x, _) = anchor((300, 600)).origin(PANEL_W, 400.);
-        assert!(x as f32 >= 300. + 1080. * TOOLTIP_W);
-        // Never leaves the game window.
-        let (x, y) = anchor((1000, 1070)).origin(PANEL_W, 800.);
-        assert!(x >= 0 && y >= 0 && y + 800 <= 1080);
+    fn popup_opens_top_middle_until_it_is_dragged_and_stays_reachable() {
+        set_placed(None);
+        let (x, y) = anchor().origin(PANEL_W, 400.);
+        assert_eq!((x, y), ((1920 - PANEL_W as i32) / 2, 8));
+        // Dropped somewhere: it opens there.
+        set_placed(Some((300, 200)));
+        assert_eq!(anchor().origin(PANEL_W, 400.), (300, 200));
+        // A place saved under another resolution, or far down: the header stays in reach.
+        set_placed(Some((5000, 5000)));
+        let (x, y) = anchor().origin(PANEL_W, 400.);
+        assert!(x + 120 <= 1920 && y + 48 <= 1080);
+        set_placed(Some((-5000, -50)));
+        let (x, y) = anchor().origin(PANEL_W, 400.);
+        assert!(x + PANEL_W as i32 >= 120 && y == 0);
+        set_placed(None);
     }
 }

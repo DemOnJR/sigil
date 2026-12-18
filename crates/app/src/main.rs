@@ -314,6 +314,7 @@ fn main() {
         // Shortcuts are registered on the UI thread, whose message loop delivers them.
         let first_run = config.first_run;
         cx.set_global(Hotkeys::new());
+        panel::set_placed(config.popup_at.map(|[x, y]| (x, y)));
         cx.set_global(Settings(config));
         settings::reapply(cx);
         {
@@ -407,10 +408,23 @@ fn main() {
                     }
                     Event::Hotkey(id) => {
                         if cx.update(|cx| cx.global::<Hotkeys>().is_escape(id)) {
-                            if let Some(handle) = popup.take() {
-                                handle.update(cx, |_, window, _| window.remove_window()).ok();
+                            // Escape first leaves a field being typed in, then closes the popup.
+                            let closed = popup.as_ref().and_then(|h| {
+                                h.update(cx, |p, window, cx| {
+                                    if p.typing() {
+                                        p.cancel_typing(cx);
+                                        false
+                                    } else {
+                                        window.remove_window();
+                                        true
+                                    }
+                                })
+                                .ok()
+                            });
+                            if closed != Some(false) {
+                                popup.take();
+                                cx.update(|cx| cx.global_mut::<Hotkeys>().set_escape(false));
                             }
-                            cx.update(|cx| cx.global_mut::<Hotkeys>().set_escape(false));
                             continue;
                         }
                         let Some((action, with_alt)) = cx.update(|cx| cx.global::<Hotkeys>().action(id)) else { continue };

@@ -223,12 +223,32 @@ mod imp {
                 // SAFETY: valid out-pointer.
                 if unsafe { GetCursorPos(&mut p) } != 0 && (p.x != last.x || p.y != last.y) {
                     last = p;
-                    move_window(hwnd, rect.left + p.x - start.x, rect.top + p.y - start.y);
+                    let (x, y) = (rect.left + p.x - start.x, rect.top + p.y - start.y);
+                    let (x, y) = game_rect().map_or((x, y), |g| super::keep_reachable(g, x, y, rect.right - rect.left));
+                    move_window(hwnd, x, y);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
+            // Where it was dropped, for the next popup (see `take_drop`).
+            let mut end = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: valid out-pointer; a closed window makes the call fail.
+            if (last.x != start.x || last.y != start.y) && unsafe { GetWindowRect(hwnd as HWND, &mut end) } != 0 {
+                if let Some(g) = game_rect() {
+                    *DROPPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((end.left - g.x, end.top - g.y));
+                }
+            }
         });
     }
+
+    /// Where the player last dropped a dragged window, from the game's top-left corner
+    /// (physical pixels). Read once.
+    pub fn take_drop() -> Option<(i32, i32)> {
+        DROPPED.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// A place for a window of this width from which it can still be dragged: its top edge
+    /// (where the header is) and a good part of its width stay inside the game window.
+
 
     /// Follow the mouse while the left button is held (after a press on a resize edge):
     /// `on_move(dx, dy)` gets the distance from the press in physical pixels, `on_end` runs
@@ -257,6 +277,8 @@ mod imp {
             on_end();
         });
     }
+
+    static DROPPED: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
     pub fn game_rect() -> Option<Rect> {
         game_rect_of(game_window()?)
@@ -603,6 +625,7 @@ mod imp {
     pub fn move_window(_: RawHwnd, _: i32, _: i32) {}
     pub fn place_client(_: RawHwnd, _: i32, _: i32) {}
     pub fn drag_window(_: RawHwnd) {}
+    pub fn take_drop() -> Option<(i32, i32)> { None }
     pub fn track_drag(_: impl Fn(i32, i32) + Send + 'static, on_end: impl FnOnce() + Send + 'static) { on_end() }
     pub fn hide_window(_: RawHwnd) {}
     pub fn close_window(_: RawHwnd) {}
@@ -624,6 +647,14 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// A place for a window of this width from which it can still be dragged: its top edge
+/// (where the header is) and a good part of its width stay inside the game window `g`.
+pub fn keep_reachable(g: Rect, x: i32, y: i32, width: i32) -> (i32, i32) {
+    let (grip, header) = (120.min(width), 48);
+    let left = g.x - (width - grip);
+    (x.clamp(left, (g.x + g.width - grip).max(left)), y.clamp(g.y, (g.y + g.height - header).max(g.y)))
+}
 
 pub mod ocr;
 

@@ -107,6 +107,8 @@ impl Mod {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
+    /// The text as the game copied it (sent with a problem report).
+    pub raw: String,
     pub class: String,
     pub rarity: Option<Rarity>,
     /// Unique/rare name, if the item has one (rares and uniques have two header lines).
@@ -378,6 +380,12 @@ fn best_fit<'a>(m: &Mod, socketables: &'a [Socketable], max: usize) -> Option<(&
 
 /// Parse clipboard text into an [`Item`].
 pub fn parse(text: &str) -> Result<Item, ParseError> {
+    let mut item = parse_text(text)?;
+    item.raw = text.to_owned();
+    Ok(item)
+}
+
+fn parse_text(text: &str) -> Result<Item, ParseError> {
     let text = text.replace("\r\n", "\n");
     let mut sections = text.split(SEPARATOR).map(|s| {
         s.lines()

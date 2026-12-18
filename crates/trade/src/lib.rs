@@ -29,7 +29,8 @@ const FETCH_CHUNK: usize = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TradeError {
-    #[error("network error: {0}")]
+    /// Said plainly: the address that failed is no use to the player.
+    #[error("the trade site did not answer. Press Search to try again")]
     Http(#[from] reqwest::Error),
     #[error("trade site error {code}: {message}")]
     Api { code: i64, message: String },
@@ -41,6 +42,14 @@ pub enum TradeError {
 #[derive(Debug, Default, Clone)]
 pub struct StatIndex {
     by_kind_and_text: HashMap<(String, String), String>,
+    /// The "(Local)" stat of a text: the one a weapon's or an armour piece's own mods use
+    /// (`# to Armour (Local)` on a body armour, `# to Armour` on a belt).
+    local: HashMap<(String, String), String>,
+    /// Every stat the trade site lists for a text, whatever label it ends with: the two
+    /// `# to Spirit`, `# to Armour` and `# to Armour (Local)`, `#% increased Duration (Charm)`
+    /// and `(Flask)`. A mod's own text does not say which one it is, so a search asks for
+    /// any of them.
+    variants: HashMap<(String, String), Vec<String>>,
 }
 
 impl StatIndex {
@@ -54,14 +63,46 @@ impl StatIndex {
         struct Entry { id: String, text: String }
 
         let root: Root = serde_json::from_str(body)?;
-        let mut by_kind_and_text = HashMap::new();
+        let mut by_kind_and_text: HashMap<(String, String), String> = HashMap::new();
+        let (mut local, mut variants) = (HashMap::new(), HashMap::<(String, String), Vec<String>>::new());
         for entry in root.result.into_iter().flat_map(|g| g.entries) {
             let Some((group, _)) = entry.id.split_once('.') else { continue };
-            by_kind_and_text
-                .entry((group.to_owned(), normalize(&entry.text)))
-                .or_insert(entry.id);
+            let text = normalize(&entry.text);
+            if let Some(plain) = text.strip_suffix(" (local)") {
+                local.entry((group.to_owned(), plain.to_owned())).or_insert_with(|| entry.id.clone());
+            }
+            let all = variants.entry((group.to_owned(), unlabelled(&text).to_owned())).or_default();
+            if !all.contains(&entry.id) {
+                all.push(entry.id.clone());
+            }
+            by_kind_and_text.entry((group.to_owned(), text)).or_insert(entry.id);
         }
-        Ok(Self { by_kind_and_text })
+        Ok(Self { by_kind_and_text, local, variants })
+    }
+
+    /// The stat of a mod as it is on `item`: the "(Local)" one where the trade site has it
+    /// and the item is a weapon or an armour piece, whose own mods are the local ones.
+    pub fn lookup_on(&self, item: &Item, kind: ModKind, template: &str) -> Option<&str> {
+        let key = (group_of(kind).to_owned(), normalize(template));
+        let plain = self.lookup(kind, template);
+        let local = self.local.get(&key).map(String::as_str);
+        match (has_local_stats(item), plain, local) {
+            (true, _, Some(local)) => Some(local),
+            (_, Some(plain), _) => Some(plain),
+            // Listed with labels only (`(Charm)` and `(Flask)`): the first of them.
+            _ => self.variants.get(&key).and_then(|v| v.iter().find(|id| Some(id.as_str()) != local).or(v.first())).map(String::as_str),
+        }
+    }
+
+    /// Every stat a mod of `item` may be on the trade site, the likeliest first. More than
+    /// one where the site lists the text several times; a search then asks for any of them.
+    pub fn stats_on(&self, item: &Item, kind: ModKind, template: &str) -> Vec<&str> {
+        let Some(first) = self.lookup_on(item, kind, template) else { return Vec::new() };
+        let mut out = vec![first];
+        if let Some(all) = self.variants.get(&(group_of(kind).to_owned(), normalize(template))) {
+            out.extend(all.iter().map(String::as_str).filter(|id| *id != first));
+        }
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -73,17 +114,8 @@ impl StatIndex {
     }
 
     pub fn lookup(&self, kind: ModKind, template: &str) -> Option<&str> {
-        let group = match kind {
-            ModKind::Explicit => "explicit",
-            ModKind::Implicit => "implicit",
-            ModKind::Rune => "rune",
-            ModKind::Enchant => "enchant",
-            ModKind::Crafted => "crafted",
-            ModKind::Fractured => "fractured",
-            ModKind::Desecrated => "desecrated",
-            ModKind::Pseudo => "pseudo",
-        };
-        self.by_kind_and_text.get(&(group.to_owned(), normalize(template))).map(String::as_str)
+        let key = (group_of(kind).to_owned(), normalize(template));
+        self.by_kind_and_text.get(&key).or_else(|| self.variants.get(&key).and_then(|v| v.first())).map(String::as_str)
     }
 }
 
@@ -174,6 +206,39 @@ fn similarity(a: &str, b: &str) -> f32 {
 }
 
 /// The trade site writes `# to maximum Life` where the item says `+32 to maximum Life`.
+fn group_of(kind: ModKind) -> &'static str {
+    match kind {
+        ModKind::Explicit => "explicit",
+        ModKind::Implicit => "implicit",
+        ModKind::Rune => "rune",
+        ModKind::Enchant => "enchant",
+        ModKind::Crafted => "crafted",
+        ModKind::Fractured => "fractured",
+        ModKind::Desecrated => "desecrated",
+        ModKind::Pseudo => "pseudo",
+    }
+}
+
+/// A stat's text without the label the trade site ends some with (`(local)`, `(jewel)`,
+/// `(gold piles)`): words in brackets with no number among them.
+fn unlabelled(text: &str) -> &str {
+    let Some(open) = text.rfind(" (") else { return text };
+    let label = &text[open + 2..];
+    match label.strip_suffix(')') {
+        Some(inner) if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') => &text[..open],
+        _ => text,
+    }
+}
+
+/// A weapon or an armour piece: it shows the damage or the defences its own mods change.
+fn has_local_stats(item: &Item) -> bool {
+    item.physical_damage.is_some()
+        || !item.elemental_damage.is_empty()
+        || item.chaos_damage.is_some()
+        || item.attacks_per_second.is_some()
+        || item.properties.iter().any(|p| ["Armour:", "Evasion Rating:", "Energy Shield:"].iter().any(|d| p.starts_with(d)))
+}
+
 fn normalize(template: &str) -> String {
     template.replace("+#", "#").to_ascii_lowercase()
 }
@@ -458,11 +523,14 @@ pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status:
         (Some(Rarity::Magic), _) if !item.magic_base_known => {}
         _ => query["type"] = json!(item.base),
     }
+    // A stat with twins under the same text is asked for as "any one of them".
+    let mut either: Vec<Value> = Vec::new();
     let filters: Vec<Value> = chosen
         .iter()
         .filter_map(|f| {
             let m = item.mods.get(f.index)?;
-            let id = stats.lookup(m.kind, &m.template())?;
+            let ids = stats.stats_on(item, m.kind, &m.template());
+            let id = *ids.first()?;
             let mut filter = json!({ "id": id });
             let mut value = serde_json::Map::new();
             if let Some(min) = f.min {
@@ -474,11 +542,27 @@ pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status:
             if !value.is_empty() {
                 filter["value"] = Value::Object(value);
             }
-            Some(filter)
+            let twins = &ids[1..];
+            if twins.is_empty() {
+                return Some(filter);
+            }
+            let mut any = vec![filter.clone()];
+            any.extend(twins.iter().map(|t| {
+                let mut twin = filter.clone();
+                twin["id"] = json!(t);
+                twin
+            }));
+            either.push(json!({ "type": "count", "value": { "min": 1 }, "filters": any }));
+            None
         })
         .collect();
+    let mut groups = Vec::new();
     if !filters.is_empty() {
-        query["stats"] = json!([{ "type": "and", "filters": filters }]);
+        groups.push(json!({ "type": "and", "filters": filters }));
+    }
+    groups.extend(either);
+    if !groups.is_empty() {
+        query["stats"] = Value::Array(groups);
     }
     query["filters"] = json!({
         "misc_filters": { "filters": { "corrupted": { "option": item.corrupted.to_string() } } }
@@ -907,7 +991,7 @@ pub fn band_text(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize])
         .filter_map(|i| {
             let m = item.mods.get(*i)?;
             // The stat itself, whichever way it got on the item (explicit, fractured…).
-            let id = stats.lookup(m.kind, &m.template())?.rsplit('.').next()?;
+            let id = stats.lookup_on(item, m.kind, &m.template())?.rsplit('.').next()?;
             let band = m.average().filter(|v| *v > 0.0).map_or(0, |v| (v.ln() / 1.2f64.ln()).floor() as i64);
             Some(format!("{id}:{band}"))
         })
@@ -1167,6 +1251,45 @@ mod tests {
         assert!(q["query"]["stats"][0]["filters"][0].get("value").is_none());
         assert!(build_query(&item, &stats, &[], TradeStatus::Any)["query"].get("stats").is_none());
         assert_eq!(suggested_min(&item.mods[1], 0.5), Some(16.0));
+    }
+
+    #[test]
+    fn an_armour_piece_is_searched_by_its_local_stats() {
+        let stats = StatIndex::from_json(
+            r##"{"result":[{"entries":[
+                {"id":"explicit.stat_3484657501","text":"# to Armour (Local)"},
+                {"id":"explicit.stat_809229260","text":"# to Armour"},
+                {"id":"explicit.stat_3981240776","text":"# to Spirit"},
+                {"id":"explicit.stat_2704225257","text":"# to Spirit"},
+                {"id":"explicit.stat_3299347043","text":"# to maximum Life"}]}]}"##,
+        )
+        .unwrap();
+        let armour = sigil_item::parse("Item Class: Body Armours\nRarity: Rare\nHypnotic Shell\nHeroic Armour\n--------\nArmour: 607 (augmented)\nEvasion Rating: 573 (augmented)\n--------\nItem Level: 79\n--------\n+115 to Armour\n+59 to Spirit\n+192 to maximum Life\n").unwrap();
+        let all = [0, 1, 2].map(|index| ModFilter { index, min: Some(1.0), max: None });
+        let q = build_query(&armour, &stats, &all, TradeStatus::Any);
+        let groups = q["query"]["stats"].as_array().unwrap();
+        let ids = |group: &Value| -> Vec<String> { group["filters"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_owned()).collect() };
+        // Life has one stat only.
+        assert_eq!(groups[0]["type"], "and");
+        assert_eq!(ids(&groups[0]), ["explicit.stat_3299347043"]);
+        // Armour is listed twice: any of the two, the armour piece's own (local) one first.
+        assert_eq!(groups[1]["type"], "count");
+        assert_eq!(groups[1]["value"]["min"], 1);
+        assert_eq!(ids(&groups[1]), ["explicit.stat_3484657501", "explicit.stat_809229260"]);
+        // Two stats are called "# to Spirit": either one will do, each with the bound.
+        assert_eq!(ids(&groups[2]), ["explicit.stat_3981240776", "explicit.stat_2704225257"]);
+        assert_eq!(groups[2]["filters"][1]["value"]["min"], 1.0);
+        // A belt shows no defences of its own: the plain stat comes first.
+        let belt = sigil_item::parse("Item Class: Belts\nRarity: Rare\nX\nPlate Belt\n--------\nItem Level: 79\n--------\n+115 to Armour\n").unwrap();
+        let q = build_query(&belt, &stats, &all[..1], TradeStatus::Any);
+        assert_eq!(ids(&q["query"]["stats"][0]), ["explicit.stat_809229260", "explicit.stat_3484657501"]);
+        assert_eq!(stats.lookup_on(&armour, ModKind::Explicit, "+# to Armour"), Some("explicit.stat_3484657501"));
+        assert_eq!(stats.lookup_on(&belt, ModKind::Explicit, "+# to Armour"), Some("explicit.stat_809229260"));
+        // A stat listed with labels only is still found.
+        let labelled = StatIndex::from_json(r##"{"result":[{"entries":[{"id":"explicit.stat_1","text":"#% increased Duration (Charm)"},{"id":"explicit.stat_2","text":"#% increased Duration (Flask)"}]}]}"##).unwrap();
+        assert_eq!(labelled.stats_on(&belt, ModKind::Explicit, "#% increased Duration"), ["explicit.stat_1", "explicit.stat_2"]);
+        assert_eq!(unlabelled("# to armour (local)"), "# to armour");
+        assert_eq!(unlabelled("adds # to # damage (# seconds)"), "adds # to # damage (# seconds)");
     }
 
     #[test]

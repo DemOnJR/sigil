@@ -28,6 +28,9 @@ pub struct Config {
     /// Extra width and height (logical px) the player gave the price popup by dragging its
     /// edges; 0 = the compact size.
     pub popup_extra: [f32; 2],
+    /// Where the player dragged the price popup to, from the game's top-left corner
+    /// (physical px); unset = top middle.
+    pub popup_at: Option<[i32; 2]>,
     /// How the price popup prefills each mod's Min: Exact, −10%, −50% or Any.
     pub popup_mode: PopupMode,
     /// The price popup's last choice of how new listings may be and what they are priced
@@ -77,6 +80,7 @@ impl Default for Config {
             trade_search: true,
             trade_status: sigil_trade::TradeStatus::Securable,
             popup_extra: [0.0, 0.0],
+            popup_at: None,
             popup_mode: PopupMode::Minus10,
             popup_listed: String::new(),
             popup_priced: String::new(),

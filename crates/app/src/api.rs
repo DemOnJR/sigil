@@ -200,6 +200,17 @@ impl PriceApi {
         }
     }
 
+    /// Send a problem report written in the price popup. The error is one to show the player.
+    pub async fn report_problem(&self, report: &serde_json::Value) -> std::result::Result<(), String> {
+        let url = format!("{}/v1/reports", self.base);
+        match self.http.post(url).json(report).send().await {
+            Ok(resp) if resp.status().is_success() => Ok(()),
+            Ok(resp) if resp.status().as_u16() == 429 => Err("too many reports this hour".into()),
+            Ok(resp) => Err(format!("the server answered {}", resp.status().as_u16())),
+            Err(_) => Err("the server could not be reached".into()),
+        }
+    }
+
     /// Share the summary of a live search (prices and a count only). Best effort.
     pub async fn report_check(&self, league: &str, key: &str, report: &CheckReport) {
         let url = format!("{}/v1/{}/checks/{key}", self.base, encode(league));

@@ -2442,7 +2442,7 @@ fn tier_text(tier: Tier) -> u32 {
 const TREND: f32 = 0.03;
 
 /// 4×7 pixel font, one row per entry, the highest bit of a glyph's width = left column;
-/// `.` is one column wide, `^` and `v` five.
+/// `.` is two columns wide (a 2×2 dot, so a decimal is not missed), `^` and `v` five.
 fn glyph(c: char) -> [u8; 7] {
     match c {
         '0' => [6, 9, 9, 9, 9, 9, 6],
@@ -2455,7 +2455,7 @@ fn glyph(c: char) -> [u8; 7] {
         '7' => [15, 1, 2, 2, 4, 4, 4],
         '8' => [6, 9, 9, 6, 9, 9, 6],
         '9' => [6, 9, 9, 7, 1, 1, 6],
-        '.' => [0, 0, 0, 0, 0, 0, 1],
+        '.' => [0, 0, 0, 0, 0, 3, 3],
         'E' => [15, 8, 8, 14, 8, 8, 15],
         'D' => [14, 9, 9, 9, 9, 9, 14],
         'C' => [7, 8, 8, 8, 8, 8, 7],
@@ -2473,7 +2473,7 @@ fn glyph(c: char) -> [u8; 7] {
 
 fn glyph_width(c: char) -> u32 {
     match c {
-        '.' => 1,
+        '.' => 2,
         '^' | 'v' => 5,
         _ => 4,
     }

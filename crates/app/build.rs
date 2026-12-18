@@ -19,7 +19,7 @@ fn main() {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let commas = version.split('.').chain(["0"]).take(4).collect::<Vec<_>>().join(",");
     let info = format!(
-        "1 VERSIONINFO\nFILEVERSION {commas}\nPRODUCTVERSION {commas}\nBEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n   VALUE \"FileDescription\", \"Sigil POE2\"\n   VALUE \"ProductName\", \"Sigil POE2\"\n   VALUE \"FileVersion\", \"{version}\"\n   VALUE \"ProductVersion\", \"{version}\"\n   VALUE \"OriginalFilename\", \"sigil.exe\"\n   VALUE \"LegalCopyright\", \"MIT licence. Not affiliated with or endorsed by Grinding Gear Games.\"\n  END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
+        "1 VERSIONINFO\nFILEVERSION {commas}\nPRODUCTVERSION {commas}\nBEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n   VALUE \"FileDescription\", \"Sigil POE2 Overlay\"\n   VALUE \"ProductName\", \"Sigil POE2 Overlay\"\n   VALUE \"FileVersion\", \"{version}\"\n   VALUE \"ProductVersion\", \"{version}\"\n   VALUE \"OriginalFilename\", \"sigil.exe\"\n   VALUE \"LegalCopyright\", \"MIT licence. Not affiliated with or endorsed by Grinding Gear Games.\"\n  END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
     );
     std::fs::write(&rc, format!("1 ICON \"{path}\"\n{info}")).expect("write sigil.rc");
     embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().expect("embed the icon");

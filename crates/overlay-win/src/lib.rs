@@ -565,7 +565,7 @@ mod imp {
             }
         }
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (class, title) = (wide("SigilTaskbarEntry"), wide("Sigil POE2"));
+        let (class, title) = (wide("SigilTaskbarEntry"), wide("Sigil POE2 Overlay"));
         // SAFETY: a window class and a window of our own, made on the calling thread; the
         // strings outlive the calls; icon resource 1 is the exe's own (a null icon is fine).
         unsafe {

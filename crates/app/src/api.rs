@@ -196,6 +196,39 @@ impl PriceApi {
         resp.json::<SharedCheck>().await.ok()
     }
 
+    /// Every prefix and suffix a base type can hold (see `upgrade`). `None` when the API does
+    /// not know the base or can't be reached.
+    pub async fn possible_mods(&self, base: &str) -> Option<crate::upgrade::Possible> {
+        let path = format!("/v1/mods/{}", encode(base));
+        let resp = self.http.get(format!("{}{path}", self.base)).timeout(Duration::from_secs(5)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    /// The currency and omens that change an item's modifiers, with the game's description,
+    /// picture and price of each (see `upgrade`). `None` when the API can't be reached.
+    pub async fn craft(&self, league: &str) -> Option<Vec<crate::upgrade::CraftItem>> {
+        let path = format!("/v1/{}/craft", encode(league));
+        let resp = self.http.get(format!("{}{path}", self.base)).timeout(Duration::from_secs(5)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    /// Which modifiers the dear listings of a kind of equipment carry (see `upgrade::Sample`).
+    /// `None` until the API has sampled that kind, or when it can't be reached.
+    pub async fn modstats(&self, league: &str, category: &str) -> Option<crate::upgrade::Sample> {
+        let path = format!("/v1/{}/modstats/{category}", encode(league));
+        let resp = self.http.get(format!("{}{path}", self.base)).timeout(Duration::from_secs(5)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
     /// Searches of similar items from the last day (`key`: `sigil_trade::band_key`).
     pub async fn similar(&self, league: &str, key: &str) -> Option<Similar> {
         let path = format!("/v1/{}/similar/{key}", encode(league));

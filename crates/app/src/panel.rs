@@ -149,6 +149,25 @@ fn prefill_mins(item: &Item, mode: Mode) -> Vec<String> {
 }
 
 /// `3m`, `5h`, `2d` since a listing was indexed.
+/// Longest text the box above "Best to add" takes.
+const FILTER_MAX: usize = 40;
+
+/// Whether a target has every word typed in the box: in its text, its lord or what is used.
+fn target_matches(t: &crate::upgrade::Target, filter: &str) -> bool {
+    let hay = format!("{} {} {}", t.text, t.lord.as_deref().unwrap_or(""), t.steps.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ")).to_lowercase();
+    filter.to_lowercase().split_whitespace().all(|word| hay.contains(word))
+}
+
+/// `just now`, `12 min ago`, `3 h ago`.
+fn sample_age(at: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    match now.saturating_sub(at) / 60 {
+        0 => "just now".to_owned(),
+        m if m < 60 => format!("{m} min ago"),
+        m => format!("{} h ago", m / 60),
+    }
+}
+
 fn format_age(indexed_at: Option<u64>) -> String {
     let Some(at) = indexed_at else { return String::new() };
     match now().saturating_sub(at) {
@@ -282,6 +301,8 @@ pub struct Panel {
     user_placed: Rc<Cell<bool>>,
     /// Extra width / height (logical px) dragged onto the compact size; saved in config.
     extra: (f32, f32),
+    /// Extra width the player gave the item card by dragging the line between the columns.
+    card_extra: f32,
     _resize_task: Option<Task<()>>,
     /// The trade site asked us to wait until then (rate limit); counts down in the UI.
     retry_at: Option<std::time::Instant>,
@@ -314,8 +335,37 @@ pub struct Panel {
     picture: Option<(std::path::PathBuf, u8, u8)>,
     _picture_task: Option<Task<()>>,
     _icons_task: Option<Task<()>>,
+    /// What the item's free prefixes and suffixes could take (see `upgrade`).
+    upgrade: Option<crate::upgrade::Plan>,
+    /// The lists under "Upgrade" are unfolded.
+    upgrade_open: bool,
+    mods_open: bool,
+    reveal_open: bool,
+    /// What can be used on the item as it is, and the pictures of those things by name.
+    ways: Vec<crate::upgrade::Way>,
+    way_icons: HashMap<String, std::path::PathBuf>,
+    /// The modifiers the item can still get, best first, and the sample that ordered them.
+    targets: Vec<crate::upgrade::Target>,
+    sample: Option<crate::upgrade::Sample>,
+    /// The whole list instead of the first few.
+    targets_all: bool,
+    /// What is typed in the box above "Best to add": only modifiers with every word of it
+    /// are listed. `filtering` while the box has the keyboard.
+    filter: String,
+    filtering: bool,
+    /// All of it is selected: typing replaces it, Backspace or Delete empties it.
+    filter_selected: bool,
+    /// A modifier from "Best to add" the search also asks for (its trade stat and text): the
+    /// listings are then of items like this one that have it too.
+    with_target: Option<(String, String)>,
+    /// Where the item is on screen, kept while `with_target` is set: a search for another
+    /// item's worth must not be pinned on this one.
+    at_kept: Option<(i32, i32)>,
+    _upgrade_task: Option<Task<()>>,
     /// Scroll position of the seller list (it scrolls on its own; drives its scrollbar).
     list_scroll: ScrollHandle,
+    /// Scroll position of the unfolded Upgrade list.
+    upgrade_scroll: ScrollHandle,
     /// Pinned: stay on screen even when the game is in the background or minimised.
     /// Kept across Alt+E presses.
     pinned: bool,
@@ -568,6 +618,7 @@ impl Panel {
                 let [w, h] = cx.global::<crate::settings::Settings>().0.popup_extra;
                 (w.max(0.), h.max(0.))
             },
+            card_extra: cx.global::<crate::settings::Settings>().0.popup_card_extra.clamp(0., 500.),
             _resize_task: None,
             retry_at: None,
             shown_key: None,
@@ -586,16 +637,33 @@ impl Panel {
             peek_task: None,
             whisper_task: None,
             list_scroll: ScrollHandle::new(),
+            upgrade_scroll: ScrollHandle::new(),
             socketed: item_socketed,
             picture: None,
             _picture_task: None,
             socket_icons: Vec::new(),
             _icons_task: None,
+            upgrade: None,
+            upgrade_open: UPGRADE_OPEN.load(std::sync::atomic::Ordering::Relaxed),
+            mods_open: MODS_OPEN.load(std::sync::atomic::Ordering::Relaxed),
+            reveal_open: REVEAL_OPEN.load(std::sync::atomic::Ordering::Relaxed),
+            ways: Vec::new(),
+            way_icons: HashMap::new(),
+            targets: Vec::new(),
+            sample: None,
+            targets_all: false,
+            filter: String::new(),
+            filtering: false,
+            filter_selected: false,
+            with_target: None,
+            at_kept: None,
+            _upgrade_task: None,
             _ticker: ticker,
             _escape: escape,
         };
         panel.load_socket_icons(cx);
         panel.load_picture(cx);
+        panel.load_upgrade(cx);
         // The key press that opened the popup buys exactly one search, and first asks the API
         // whether another Sigil user ran the same search in the last hour.
         if panel.wants_trade() {
@@ -687,13 +755,38 @@ impl Panel {
         }
         sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
         sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
+        if let Some((id, _)) = &self.with_target {
+            let filter = serde_json::json!({ "id": id });
+            match query["query"].get_mut("stats").and_then(|s| s.get_mut(0)).and_then(|s| s.get_mut("filters")).and_then(serde_json::Value::as_array_mut) {
+                Some(filters) => filters.push(filter),
+                None => query["query"]["stats"] = serde_json::json!([{ "type": "and", "filters": [filter] }]),
+            }
+        }
         query
+    }
+
+    /// Search for items like this one that also have a modifier from "Best to add"; the same
+    /// modifier again goes back to the item as it is.
+    fn toggle_target(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.targets.get(index) else { return };
+        let Some(stat) = t.stat.clone() else { return };
+        if self.with_target.as_ref().is_some_and(|(id, _)| *id == stat) {
+            self.with_target = None;
+            self.at = self.at_kept.take().or(self.at);
+        } else {
+            if self.with_target.is_none() {
+                self.at_kept = self.at.take();
+            }
+            self.with_target = Some((stat, t.text.clone()));
+        }
+        self.search_shared_first(cx);
+        cx.notify();
     }
 
     /// The band of similar items this popup may read or add to: the mods it opened with,
     /// still ticked, on an item priced by its mods.
     fn band_key(&self) -> Option<String> {
-        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || self.chosen != self.default_chosen {
+        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || self.chosen != self.default_chosen || self.with_target.is_some() {
             return None;
         }
         let stats = self.services.stats.get()?;
@@ -964,15 +1057,35 @@ impl Panel {
             MouseButton::Left,
             cx.listener(move |p, _, _, cx| {
                 cx.stop_propagation();
-                p.start_resize(right, bottom, cx);
+                p.start_resize(right, bottom, false, cx);
             }),
         )
+    }
+
+    /// A 6 px grab zone on the line between the item card and the price column: dragging it
+    /// widens the card (and what is under it).
+    fn card_zone(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("resize-card")
+            .absolute()
+            .left(px(CARD_W + self.card_extra - 3.))
+            .top_0()
+            .bottom(px(12.))
+            .w(px(6.))
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|p, _, _, cx| {
+                    cx.stop_propagation();
+                    p.start_resize(false, false, true, cx);
+                }),
+            )
     }
 
     /// Follow the mouse until the button is released: the drag grows the Evaluate column
     /// (width) and the seller list (height); the window fits itself around them. Never
     /// smaller than the compact size. The size is remembered in config.
-    fn start_resize(&mut self, right: bool, bottom: bool, cx: &mut Context<Self>) {
+    fn start_resize(&mut self, right: bool, bottom: bool, card: bool, cx: &mut Context<Self>) {
         self.user_placed.set(true);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<(i32, i32)>>();
         let end = tx.clone();
@@ -985,6 +1098,7 @@ impl Panel {
             },
         );
         let (start, scale) = (self.extra, sigil_overlay_win::game_scale().max(0.5));
+        let start_card = self.card_extra;
         self._resize_task = Some(cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.recv().await {
                 let done = msg.is_none();
@@ -996,10 +1110,15 @@ impl Panel {
                         if bottom {
                             p.extra.1 = (start.1 + dy as f32 / scale).clamp(0., 900.);
                         }
+                        if card {
+                            p.card_extra = (start_card + dx as f32 / scale).clamp(0., 500.);
+                        }
                         cx.notify();
                     } else {
                         let extra = [p.extra.0.round(), p.extra.1.round()];
+                        let card_extra = p.card_extra.round();
                         cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                            s.0.popup_card_extra = card_extra;
                             s.0.popup_extra = extra;
                             s.0.save();
                         });
@@ -1066,6 +1185,402 @@ impl Panel {
         }));
     }
 
+    /// Ask the API what the item's base can hold, for the "Upgrade" rows.
+    fn load_upgrade(&mut self, cx: &mut Context<Self>) {
+        if !crate::upgrade::readable(&self.item) {
+            return;
+        }
+        let (s, item, league) = (self.services.clone(), self.item.clone(), self.league.clone());
+        let api = s.api.clone();
+        self._upgrade_task = Some(cx.spawn(async move |this, cx| {
+            let base = item.base.clone();
+            let api2 = api.clone();
+            let Some(possible) = s.run(async move { api2.possible_mods(&base).await }).await.flatten() else { return };
+            let Some(plan) = crate::upgrade::plan(&item, &possible) else { return };
+            this.update(cx, |p, cx| {
+                p.upgrade = Some(plan.clone());
+                cx.notify();
+            })
+            .ok();
+            // What can be used on it, then the pictures of those things.
+            let found = s
+                .run(async move {
+                    let craft = api.craft(&league).await?;
+                    let ways = crate::upgrade::ways(&item, &plan, &craft);
+                    let dir = crate::config::dir();
+                    let mut icons = HashMap::new();
+                    let wanted: Vec<(String, String)> = ways
+                        .iter()
+                        .flat_map(|w| w.with.iter().map(|pair| pair.0.clone()).chain(w.omens.iter().cloned()))
+                        .filter_map(|c| Some((c.name, c.icon?)))
+                        .collect();
+                    for (name, url) in wanted {
+                        if let Ok(file) = api.icon_file(&url, &dir).await {
+                            icons.insert(name, file);
+                        }
+                    }
+                    // Which modifiers the dear listings of this kind carry (none until sampled).
+                    let sample = match item.trade_category() {
+                        Some(category) => api.modstats(&league, category).await,
+                        None => None,
+                    };
+                    Some((ways, icons, sample))
+                })
+                .await
+                .flatten();
+            if let Some((ways, icons, sample)) = found {
+                this.update(cx, |p, cx| {
+                    let stats = p.services.stats.get();
+                    let item = &p.item;
+                    let stat_of = |text: &str| {
+                        let template = crate::upgrade::stat_template(text);
+                        stats?.lookup_on(item, sigil_item::ModKind::Explicit, &template).map(str::to_owned)
+                    };
+                    p.targets = p.upgrade.as_ref().map(|plan| crate::upgrade::targets(plan, &ways, sample.as_ref(), &stat_of)).unwrap_or_default();
+                    (p.ways, p.way_icons, p.sample) = (ways, icons, sample);
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    /// "Upgrade": how many prefixes and suffixes are free; unfolded, what each could take.
+    /// The Upgrade row (`head`) and what it unfolds (`body`): the row sits in the price column,
+    /// the list under the item card when there is one.
+    fn render_upgrade(&self, plan: &crate::upgrade::Plan, head: bool, body: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (free_p, free_s) = plan.free();
+        let count = |side: &crate::upgrade::Side, name: &str| format!("{name} {}/{}", side.used, side.max);
+        // A full item still has things that can be used on it, so only a closed one stays shut.
+        let can_open = plan.closed.is_none();
+        let has_free = free_p + free_s > 0;
+        let list = |title: String, side: &crate::upgrade::Side| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(title))
+                .children(side.open.iter().map(|o| {
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap_2()
+                        .px_1()
+                        .text_xs()
+                        .child(div().child(o.text.clone()))
+                        // The best band the item's level allows; `top` when that is the best there is.
+                        .child(div().flex_shrink_0().text_color(if o.reach == o.of { rgb(ACCENT) } else { rgb(MUTED) }).child(if o.reach == o.of {
+                            "top".to_owned()
+                        } else {
+                            format!("{} of {}", o.reach, o.of)
+                        }))
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(head, |d| {
+                d.child(
+                div()
+                    .id("upgrade")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .when(can_open, |d| d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))))
+                    .child(div().text_color(rgb(MUTED)).child(match plan.closed {
+                        Some(why) => why.to_owned(),
+                        None if can_open => format!("Upgrade {}", if self.upgrade_open { "▾" } else { "▸" }),
+                        None => unreachable!("an item that is not closed can be opened"),
+                    }))
+                    // A closed item shows its reason alone: nothing can be added, and both do not fit the card.
+                    .when(can_open, |d| d.child(div().flex_shrink_0().text_color(rgb(TEXT)).child(format!("{} · {}", count(&plan.prefix, "Prefixes"), count(&plan.suffix, "Suffixes")))))
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        cx.stop_propagation();
+                        if can_open {
+                            p.upgrade_open = !p.upgrade_open;
+                            UPGRADE_OPEN.store(p.upgrade_open, std::sync::atomic::Ordering::Relaxed);
+                            cx.notify();
+                        }
+                    })),
+            )
+            })
+            .when(body && self.upgrade_open && plan.closed.is_none() && !self.ways.is_empty(), |d| {
+                let thing = |c: &crate::upgrade::CraftItem, omen: bool| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1()
+                        .when(omen, |d| d.pl_4())
+                        .text_xs()
+                        .when(omen, |d| d.text_color(rgb(0xc9b8e8)))
+                        // Red for what takes modifiers away or closes the item.
+                        .when(crate::upgrade::destructive(&c.d), |d| d.text_color(rgba(DANGER)))
+                        .child(match self.way_icons.get(&c.name) {
+                            Some(file) => gpui::img(file.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
+                            None => div().size(px(16.)).flex_shrink_0().into_any_element(),
+                        })
+                        .child(div().flex_1().child(c.name.clone()))
+                        .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format_exalted(c.ex)))
+                };
+                let small = |text: String, omen: bool| div().px_1().when(omen, |d| d.pl(px(38.))).text_xs().text_color(rgba(0xffffff70)).child(text);
+                d.child(self.render_targets(cx)).child(div().px_1().text_xs().text_color(rgb(MUTED)).child("What can be used on it now"))
+                    .children(self.ways.iter().map(|way| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(rgba(BORDER))
+                            .child(small(way.does.clone(), false).when(crate::upgrade::destructive(&way.does), |d| d.text_color(rgba(DANGER))))
+                            .when_some(way.warn, |d, warn| d.child(small(warn.to_owned(), false).text_color(rgba(DANGER))))
+                            .children(way.with.iter().map(|(c, apart)| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(thing(c, false))
+                                    // Its own wording, where it is not the group's ("…with a chance for otherworldly modifiers").
+                                    .when(c.d != way.does, |d| d.child(small(c.d.clone(), true)))
+                                    .when_some(*apart, |d, a| d.child(small(a.to_owned(), true)))
+                            }))
+                            .children(way.omens.iter().map(|o| {
+                                // The game's sentence, without the part every omen shares.
+                                let does = o.d.trim_start_matches("While this item is active in your inventory").trim().to_owned();
+                                div().flex().flex_col().child(thing(o, true)).child(small(does, true))
+                            }))
+                            .when(way.does.starts_with("Desecrates"), |d| d.child(self.render_reveal(plan, cx)))
+                    }))
+                    .child(div().text_xs().text_color(rgba(0xffffff50)).child("Descriptions are the game's own. Essences and alloys are not listed."))
+            })
+            .when(body && self.upgrade_open && can_open && has_free, |d| {
+                d.child(
+                    div()
+                        .id("upgrade-mods")
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)))
+                        .child(format!("Modifiers a free slot can take {}", if self.mods_open { "▾" } else { "▸" }))
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            cx.stop_propagation();
+                            p.mods_open = !p.mods_open;
+                            MODS_OPEN.store(p.mods_open, std::sync::atomic::Ordering::Relaxed);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(body && self.upgrade_open && can_open && has_free && self.mods_open, |d| {
+                d.when(free_p > 0, |d| d.child(list(format!("A free prefix can take ({} free)", free_p), &plan.prefix)))
+                    .when(free_s > 0, |d| d.child(list(format!("A free suffix can take ({} free)", free_s), &plan.suffix)))
+                    .child(div().text_xs().text_color(rgba(0xffffff50)).child("The best values this item's level allows. What can appear, not how likely it is."))
+            })
+    }
+
+    /// "Best to add": the modifiers the item can still get, those most common on dear listings
+    /// first, each with the cheapest way found to try for it.
+    fn render_targets(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const FIRST: usize = 6;
+        let kind = self.item.class.to_lowercase();
+        // With something typed, every modifier that has it is listed.
+        let searching = !self.filter.trim().is_empty();
+        let shown = if self.targets_all || searching { self.targets.len() } else { FIRST.min(self.targets.len()) };
+        let matches = self.targets.iter().filter(|t| target_matches(t, &self.filter)).count();
+        let muted = |text: String| div().px_1().text_xs().text_color(rgba(0xffffff70)).child(text);
+        let rows = self.targets.iter().enumerate().filter(|(_, t)| target_matches(t, &self.filter)).take(shown).map(|(index, t)| {
+            let picked = t.stat.is_some() && self.with_target.as_ref().map(|(id, _)| id) == t.stat.as_ref();
+            let way = t.steps.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" + ");
+            let among = match (&t.lord, t.offered, t.steps.len() > 1) {
+                (Some(lord), true, true) if t.steps[1].d.to_lowercase().contains(&lord.to_lowercase()) => format!("one of {} {lord} modifiers; you choose from 3 offered", t.among),
+                (_, true, _) => format!("one of {} it can reveal; you choose from 3 offered", t.among),
+                _ => format!("one of {} it can give", t.among),
+            };
+            div()
+                .id(("target", index))
+                .flex()
+                .flex_col()
+                .py_0p5()
+                .rounded_md()
+                .when(picked, |d| d.bg(rgba(SURFACE)))
+                // A click searches the market for items like this one that have it too.
+                .when(t.stat.is_some(), |d| {
+                    d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))).on_click(cx.listener(move |p, _, _, cx| {
+                        cx.stop_propagation();
+                        p.toggle_target(index, cx);
+                    }))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1p5()
+                        .px_1()
+                        .text_xs()
+                        .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(if t.prefix { "P" } else { "S" }))
+                        .child(div().flex_1().child(t.text.clone()))
+                        .child(div().flex_shrink_0().text_color(rgb(TEXT)).child(match (t.seen, &self.sample) {
+                            (Some((dear, cheap)), Some(_)) => format!("{dear} · {cheap}"),
+                            _ => "–".to_owned(),
+                        })),
+                )
+                .child(muted(format!("{way} · {} · {among}", format_exalted(t.cost_ex))).pl_4())
+                .when_some(t.warn, |d, warn| d.child(muted(warn.to_owned()).pl_4().text_color(rgba(DANGER))))
+        });
+        let more = self.targets.len().saturating_sub(FIRST);
+        div()
+            .flex()
+            .flex_col()
+            .pb_1()
+            .when(!self.targets.is_empty(), |d| {
+                d.child(div().px_1().text_xs().text_color(rgb(MUTED)).child("Best to add"))
+                    .child(
+                        div()
+                            .id("targets-filter")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .mx_1()
+                            .my_0p5()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if self.filtering { rgba(0xffffff60) } else { rgba(BORDER) })
+                            .text_xs()
+                            .cursor_text()
+                            .child(
+                                div().flex_1().flex().when(!searching && !self.filtering, |d| d.text_color(rgba(0xffffff50))).child(
+                                    // Selected text is shown on a lighter ground, without the caret.
+                                    div().when(self.filter_selected, |d| d.px_0p5().rounded_sm().bg(rgba(0x4c8dff80))).child(match (self.filter.is_empty(), self.filtering, self.filter_selected) {
+                                        (true, false, _) => "Search a modifier…".to_owned(),
+                                        (_, true, false) => format!("{}|", self.filter),
+                                        _ => self.filter.clone(),
+                                    }),
+                                ),
+                            )
+                            .when(searching, |d| d.child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format!("{matches} found"))))
+                            .when(!self.filter.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("targets-filter-clear")
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_color(rgb(MUTED))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(SURFACE)))
+                                        .child("×")
+                                        .on_click(cx.listener(|p, _, _, cx| {
+                                            cx.stop_propagation();
+                                            p.filter.clear();
+                                            p.stop_filter();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(|p, _, window, cx| {
+                                cx.stop_propagation();
+                                p.start_filter(window, cx);
+                            })),
+                    )
+                    .children(rows)
+                    .when(searching && matches == 0, |d| d.child(div().px_1().text_xs().text_color(rgba(0xffffff70)).child("No modifier this item can still get has that.")))
+                    .when(more > 0 && !searching, |d| {
+                        d.child(
+                            div()
+                                .id("targets-all")
+                                .px_1()
+                                .py_0p5()
+                                .rounded_md()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(SURFACE)))
+                                .child(if self.targets_all { "Show fewer ▾".to_owned() } else { format!("Show {more} more ▸") })
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    cx.stop_propagation();
+                                    p.targets_all = !p.targets_all;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(div().px_1().text_xs().text_color(rgba(0xffffff50)).child(match &self.sample {
+                        Some(s) => format!(
+                            "The two numbers: how many of {} {kind} listed at 1 Divine Orb or more carry it, and how many of {} listed at 1 Exalted Orb (read {}). Those the dear ones carry more often come first. Asked prices, not sales, and not a chance to roll. – = can't be counted. Click one to search the market for items like this with it.",
+                            s.dear_n,
+                            s.cheap_n,
+                            sample_age(s.at)
+                        ),
+                        None => format!("No sample of listed {kind} yet, so these are in no order of worth."),
+                    }))
+            })
+    }
+
+    /// What a desecration could reveal on the item: a folded list, by side and by lord.
+    fn render_reveal(&self, plan: &crate::upgrade::Plan, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let sides = plan.reveal_sides();
+        let level = self.item.item_level.unwrap_or(u32::MAX);
+        let list = |title: &'static str, mods: &[crate::upgrade::Desecrated]| {
+            let mut rows: Vec<gpui::AnyElement> = Vec::new();
+            let mut lord = "";
+            for m in mods {
+                if m.lord != lord {
+                    lord = &m.lord;
+                    rows.push(div().px_1().pt_0p5().text_xs().text_color(rgb(0xc9b8e8)).child(format!("{title} · {}", m.lord)).into_any_element());
+                }
+                rows.push(
+                    // A long line wraps inside the card.
+                    div().w_full().pl_3().pr_1().text_xs().child(m.text.clone()).into_any_element(),
+                );
+            }
+            div().flex().flex_col().children(rows)
+        };
+        let count = if sides.0 { plan.reveal.0.len() } else { 0 } + if sides.1 { plan.reveal.1.len() } else { 0 };
+        let above = plan.reveal.0.iter().chain(&plan.reveal.1).map(|m| u32::from(m.level)).filter(|l| *l > level).max();
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id("upgrade-reveal")
+                    .px_1()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)))
+                    .child(format!("What it can reveal ({count}) {}", if self.reveal_open { "▾" } else { "▸" }))
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        cx.stop_propagation();
+                        p.reveal_open = !p.reveal_open;
+                        REVEAL_OPEN.store(p.reveal_open, std::sync::atomic::Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            )
+            .when(self.reveal_open, |d| {
+                d.when(sides.0, |d| d.child(list("Prefix", &plan.reveal.0)))
+                    .when(sides.1, |d| d.child(list("Suffix", &plan.reveal.1)))
+                    // The game data lists a level with each; said once, when the item is below it.
+                    .when_some(above, |d, needs| {
+                        d.child(div().px_1().text_xs().text_color(rgba(DANGER)).child(format!(
+                            "The game data lists these at level {needs}; this item is level {level}. Whether a lower item can get them is not confirmed."
+                        )))
+                    })
+                    .child(div().px_1().text_xs().text_color(rgba(0xffffff50)).child("You choose one of three offered at the Well of Souls (poe2db). What can appear, not how likely it is."))
+            })
+    }
+
     fn load_socket_icons(&mut self, cx: &mut Context<Self>) {
         if !self.item.mods.iter().any(|m| m.kind == ModKind::Rune) {
             return;
@@ -1118,14 +1633,51 @@ impl Panel {
         cx.notify();
     }
 
+    /// Leave a number field being typed in (a problem report being written is kept), and
+    /// say whether there was one.
+    pub fn leave_field(&mut self, cx: &mut Context<Self>) -> bool {
+        let editing = (self.editing.is_some() || self.filtering) && self.report.is_none();
+        if editing {
+            self.stop_editing();
+            self.stop_filter();
+            cx.notify();
+        }
+        editing
+    }
+
+    /// Start typing in the box above "Best to add"; the popup takes the keyboard.
+    fn start_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_editing();
+        // A click selects what is there, so typing replaces it; a second click lets go of
+        // the selection, to add to it instead (as in the Min and Max fields).
+        self.filter_selected = !self.filter.is_empty() && (!self.filtering || !self.filter_selected);
+        self.filtering = true;
+        window.focus(&self.focus, cx);
+        if let Some(h) = self.hwnd {
+            sigil_overlay_win::focus_window(h);
+        }
+        cx.notify();
+    }
+
+    /// Stop typing there (what was typed stays) and hand the keyboard back to the game.
+    fn stop_filter(&mut self) {
+        self.filter_selected = false;
+        if std::mem::take(&mut self.filtering) {
+            if let Some(game) = sigil_overlay_win::game_window() {
+                sigil_overlay_win::focus_window(game);
+            }
+        }
+    }
+
     /// Whether a field of the popup has the keyboard.
     pub fn typing(&self) -> bool {
-        self.editing.is_some() || self.report.is_some()
+        self.editing.is_some() || self.report.is_some() || self.filtering
     }
 
     /// Leave the field being typed in and hand the keyboard back to the game.
     pub fn cancel_typing(&mut self, cx: &mut Context<Self>) {
         self.stop_editing();
+        self.stop_filter();
         if self.report.take().is_some() {
             if let Some(game) = sigil_overlay_win::game_window() {
                 sigil_overlay_win::focus_window(game);
@@ -1317,6 +1869,53 @@ impl Panel {
                     let typed = event.keystroke.key_char.as_deref().unwrap_or("");
                     if let Some(text) = self.report.as_mut().filter(|t| t.chars().count() + typed.chars().count() <= REPORT_MAX) {
                         text.extend(typed.chars().filter(|c| !c.is_control()));
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.filtering {
+            cx.stop_propagation();
+            let ctrl = event.keystroke.modifiers.control;
+            let selected = std::mem::take(&mut self.filter_selected);
+            match event.keystroke.key.as_str() {
+                _ if pasted.is_some() => {
+                    if selected {
+                        self.filter.clear();
+                    }
+                    paste_into(&mut self.filter, pasted.as_deref().unwrap_or(""), FILTER_MAX);
+                }
+                // Ctrl+A selects it all; Ctrl+C copies and Ctrl+X cuts what is selected.
+                "a" if ctrl => self.filter_selected = !self.filter.is_empty(),
+                "c" | "x" if ctrl => {
+                    if selected {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.filter.clone()));
+                        if event.keystroke.key == "x" {
+                            self.filter.clear();
+                        } else {
+                            self.filter_selected = true;
+                        }
+                    }
+                }
+                _ if ctrl => self.filter_selected = selected,
+                "enter" | "escape" | "tab" => self.stop_filter(),
+                "backspace" | "delete" => {
+                    if selected || event.keystroke.key == "delete" {
+                        self.filter.clear();
+                    } else {
+                        self.filter.pop();
+                    }
+                }
+                _ => {
+                    let typed = event.keystroke.key_char.as_deref().unwrap_or("");
+                    if selected && typed.chars().any(|c| !c.is_control()) {
+                        self.filter.clear();
+                    } else {
+                        self.filter_selected = selected && typed.is_empty();
+                    }
+                    if self.filter.chars().count() + typed.chars().count() <= FILTER_MAX {
+                        self.filter.extend(typed.chars().filter(|c| !c.is_control()));
                     }
                 }
             }
@@ -1748,7 +2347,7 @@ impl Render for Panel {
         let anchor = self.anchor;
         let max_h = anchor.map_or(720., |a| a.max_height()).max(PANEL_MIN_H);
         let card = has_card(&self.item);
-        let width = window_width(&self.item) + self.extra.0;
+        let width = window_width(&self.item) + self.extra.0 + if card { self.card_extra } else { 0. };
         let user_placed = self.user_placed.clone();
         let measure = canvas(
             move |bounds, window, _| {
@@ -1800,11 +2399,46 @@ impl Render for Panel {
             .when_some(self.history.as_ref(), |d, h| d.child(render_chart(h)))
             .when(self.wants_trade() && !(self.item.mods.is_empty() && self.props.is_empty()), |d| d.child(self.render_mods(cx)))
             .when(self.wants_trade(), |d| d.child(self.render_controls(cx)).child(self.render_trade(cx)))
+            .when_some(self.upgrade.as_ref().filter(|_| !card), |d, plan| d.child(self.render_upgrade(plan, true, true, cx)))
             .child(self.render_report(cx));
 
         // One window, two touching columns: the pinned item card (the game hides its own
         // tooltip once the mouse leaves the item) and the Evaluate column. They open, move
         // and close together. The row's natural height is what `measure` sees.
+        // Under the item card: the Upgrade row and what it unfolds, where there is room for a long list.
+        let unfolded = self.upgrade.as_ref().filter(|_| card).map(|plan| {
+            // It hangs from under the card: no gap and no line between them. Folded, it is a
+            // small tab; open, it is as wide as the card.
+            let open = self.upgrade_open && plan.closed.is_none();
+            div()
+                .when(open, |d| d.w_full().rounded_bl_xl())
+                .when(!open, |d| d.w(gpui::relative(0.7)).mx_auto().rounded_b_xl())
+                .p_1p5()
+                .bg(rgba(0x0b0c10f5))
+                .border(px(BORDER_W))
+                .border_t_0()
+                .border_color(rgba(BORDER))
+                .child(self.render_upgrade(plan, true, false, cx))
+                // The list scrolls on its own, with a thin bar, so the popup stays on screen.
+                .when(self.upgrade_open && plan.closed.is_none(), |d| {
+                    d.child(
+                        div()
+                            .relative()
+                            .mt_1()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id("upgrade-list")
+                                    .max_h(px(UPGRADE_MAX_H + self.extra.1))
+                                    .pr_2()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.upgrade_scroll)
+                                    .child(self.render_upgrade(plan, false, true, cx)),
+                            )
+                            .child(scrollbar(self.upgrade_scroll.clone())),
+                    )
+                })
+        });
         let row = div()
             .relative()
             .flex_shrink_0()
@@ -1813,7 +2447,7 @@ impl Render for Panel {
             // Each column keeps its own height: the card ends where its text ends.
             .items_start()
             .child(measure)
-            .when(card, |d| d.child(self.render_card()))
+            .when(card, |d| d.child(div().w(px(CARD_W + self.card_extra)).flex_shrink_0().flex().flex_col().child(self.render_card()).children(unfolded)))
             .child(evaluate);
 
         div()
@@ -1829,6 +2463,7 @@ impl Render for Panel {
             .child(self.resize_zone("resize-right", true, false, cx))
             .child(self.resize_zone("resize-bottom", false, true, cx))
             .child(self.resize_zone("resize-corner", true, true, cx))
+            .when(card, |d| d.child(self.card_zone(cx)))
     }
 }
 
@@ -2027,7 +2662,7 @@ impl Panel {
             .partition(|l| l.starts_with("Requires"));
 
         let mut card = div()
-            .w(px(CARD_W))
+            .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2037,7 +2672,9 @@ impl Panel {
             .border(px(BORDER_W))
             .border_r_0()
             .border_color(color.opacity(0.55))
-            .rounded_l_xl()
+            .rounded_tl_xl()
+            // Square below when the Upgrade box hangs from it.
+            .when(self.upgrade.is_none(), |d| d.rounded_bl_xl())
             // Drag the card to move the popup too.
             .on_mouse_down(MouseButton::Left, {
                 let user_placed = self.user_placed.clone();
@@ -2703,7 +3340,10 @@ impl Panel {
             .py_2()
             .rounded_lg()
             .bg(rgba(SURFACE))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Estimated value"))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(match &self.with_target {
+                Some((_, text)) => format!("Estimated value of one like it with: {text}"),
+                None => "Estimated value".to_owned(),
+            }))
             .child(
                 div()
                     .flex()
@@ -2783,10 +3423,18 @@ fn short_status(status: TradeStatus) -> &'static str {
 
 /// Height of the seller list's own scroll area: about 7 rows.
 const LIST_MAX_H: f32 = 168.;
+/// Colour of what takes something away from the item: red at half strength.
+const DANGER: u32 = 0xe5484d80;
+/// Whether the Upgrade section and its modifier list were left open: the next item opens the same way.
+static UPGRADE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MODS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REVEAL_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Height of the unfolded Upgrade list under the item card before it scrolls.
+const UPGRADE_MAX_H: f32 = 360.;
 
 /// A thin scrollbar along the right edge of its (relative) parent, for `handle`'s scroll
 /// area. Painted only when the content overflows; reads the position at paint time.
-fn scrollbar(handle: ScrollHandle) -> impl IntoElement {
+pub(crate) fn scrollbar(handle: ScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {

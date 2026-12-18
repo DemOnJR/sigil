@@ -33,6 +33,8 @@ pub struct SettingsView {
     league_open: bool,
     status_open: bool,
     section: Section,
+    /// Where the page on the right is scrolled to.
+    scroll: gpui::ScrollHandle,
     /// Pictures of the Divine, Exalted and Chaos Orbs, once loaded.
     orbs: [Option<std::path::PathBuf>; 3],
     _orbs_task: Option<gpui::Task<()>>,
@@ -89,6 +91,8 @@ pub fn open(
         window_min_size: Some(size(px(640.), px(440.))),
         is_resizable: true,
         is_minimizable: true,
+        // No Windows title bar: the app's own header carries the name and the window buttons.
+        titlebar: Some(gpui::TitlebarOptions { title: Some("Sigil settings".into()), appears_transparent: true, traffic_light_position: None }),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -121,6 +125,7 @@ pub fn open(
                 league_open: false,
                 status_open: false,
                 section: Section::General,
+                scroll: gpui::ScrollHandle::new(),
                 orbs: [None, None, None],
                 _orbs_task: Some(orbs_task),
             }
@@ -216,6 +221,7 @@ impl SettingsView {
             .justify_between()
             .gap_4()
             .min_h(px(56.))
+            .flex_shrink_0()
             .py_2()
             .px_4()
             .border_b_1()
@@ -884,8 +890,37 @@ fn sigil_mark(side: f32) -> impl IntoElement {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.section;
+        // Minimise, maximise or restore, close: Windows' own glyphs, and Windows is told which
+        // is which so snap layouts and the usual clicks work on them.
+        let maximized = window.is_maximized();
+        let control = |id: &'static str, glyph: &'static str, area: gpui::WindowControlArea, close: bool| {
+            div()
+                .id(id)
+                .w(px(40.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .font_family("Segoe Fluent Icons")
+                .text_size(px(10.))
+                .text_color(rgb(MUTED))
+                .hover(move |s| if close { s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)) } else { s.bg(rgb(SURFACE)).text_color(rgb(TEXT)) })
+                .window_control_area(area)
+                .child(glyph)
+        };
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Min, false).on_click(|_, window, _| window.minimize_window()))
+            .child(control("win-max", if maximized { "\u{e923}" } else { "\u{e922}" }, gpui::WindowControlArea::Max, false).on_click(|_, window, _| window.zoom_window()))
+            .child(control("win-close", "\u{e8bb}", gpui::WindowControlArea::Close, true).on_click(cx.listener(|_, _, window, cx| {
+                reapply(cx);
+                window.remove_window();
+            })));
         let rows = match section {
             Section::General => self.general(cx),
             Section::Trade => self.trade(cx),
@@ -911,9 +946,9 @@ impl Render for SettingsView {
             });
         let pane = div()
             .id("pane")
-            .flex_1()
-            .min_w(px(0.))
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p_6()
             .flex()
             .flex_col()
@@ -926,10 +961,12 @@ impl Render for SettingsView {
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(section.label()))
                     .child(div().text_sm().text_color(rgb(MUTED)).child(section.blurb())),
             )
-            .child(Self::card(rows))
+            // The card keeps its height: a page longer than the window scrolls, it is not squeezed.
+            .child(Self::card(rows).flex_shrink_0())
             .children(self.notice.clone().map(|(text, bad)| {
-                div().text_xs().text_color(rgb(if bad { DANGER } else { MUTED })).child(text)
+                div().flex_shrink_0().text_xs().text_color(rgb(if bad { DANGER } else { MUTED })).child(text)
             }));
+        let pane = div().relative().flex_1().min_w(px(0.)).min_h(px(0.)).child(pane).child(crate::panel::scrollbar(self.scroll.clone()));
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -943,10 +980,13 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .px_4()
-                    .py_3()
+                    .pl_4()
+                    .pr_2()
+                    .py_2()
                     .border_b_1()
                     .border_color(rgb(BORDER))
+                    // The header is the window's title bar: drag it to move the window.
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .child(sigil_mark(22.))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("Sigil"))
                     .child(
@@ -961,7 +1001,7 @@ impl Render for SettingsView {
                             .child(format!("v{} · {}", env!("CARGO_PKG_VERSION"), pretty_build(crate::updater::BUILD).split(" · ").next().unwrap_or(""))),
                     )
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Settings")),
+                    .child(controls),
             )
             .child(div().flex_1().min_h(px(0.)).flex().child(sidebar).child(pane))
     }

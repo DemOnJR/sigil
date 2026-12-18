@@ -363,28 +363,77 @@ mod imp {
         v
     }
 
+    /// Wait until the game is in front, when Sigil's own window was (a field of it had the
+    /// keyboard, or it was clicked): the game is asked to come forward once. While focus
+    /// moves between windows Windows reports none in front, so that is waited out too.
+    /// False when another program is in front, or the game did not come forward in time.
+    fn game_in_front_after_sigil() -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetForegroundWindow};
+        let Some(game) = game_window() else { return false };
+        // SAFETY: plain query.
+        let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut asked = false;
+        while Instant::now() < deadline {
+            // SAFETY: plain queries; a stale or null window gives pid 0.
+            let (fg, pid) = unsafe {
+                let fg = GetForegroundWindow();
+                let mut pid = 0u32;
+                if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, &mut pid);
+                }
+                (fg, pid)
+            };
+            if fg as RawHwnd == game {
+                // One frame for the game to notice the cursor again.
+                std::thread::sleep(Duration::from_millis(60));
+                return true;
+            }
+            if !fg.is_null() && pid != own {
+                return false;
+            }
+            if pid == own && !asked {
+                asked = true;
+                // SAFETY: a refused request is reported by the loop running out.
+                unsafe { SetForegroundWindow(game as HWND) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// Ask the game to copy the hovered item (Ctrl+C, or Ctrl+Alt+C for the advanced text)
     /// and return the text. The player's previous clipboard is restored afterwards.
     pub fn copy_hovered_item(advanced: bool) -> Option<String> {
+        let mut tries = 1;
         if !is_game_foreground() {
-            return None;
+            // A click or a scroll in Sigil's own window leaves it in front, and the game
+            // then ignores the copy. Hand the focus back to the game first; any other
+            // program in front is left alone.
+            if !game_in_front_after_sigil() {
+                return None;
+            }
+            // Right after it gets the focus back the game can miss the first copy.
+            tries = 2;
         }
         let mut clipboard = arboard::Clipboard::new().ok()?;
         let previous = clipboard.get_text().ok();
         clipboard.clear().ok();
         let modifiers: &[VIRTUAL_KEY] = if advanced { &[VK_CONTROL, VK_MENU] } else { &[VK_CONTROL] };
-        send(&chord(modifiers, VK_C));
 
-        let deadline = Instant::now() + Duration::from_millis(400);
         let mut text = None;
-        while Instant::now() < deadline {
-            if let Ok(t) = clipboard.get_text() {
-                if t.starts_with("Item Class:") || t.contains("\nRarity:") {
-                    text = Some(t);
-                    break;
+        'ask: for _ in 0..tries {
+            send(&chord(modifiers, VK_C));
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if let Ok(t) = clipboard.get_text() {
+                    if t.starts_with("Item Class:") || t.contains("\nRarity:") {
+                        text = Some(t);
+                        break 'ask;
+                    }
                 }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            std::thread::sleep(Duration::from_millis(15));
         }
         if let Some(prev) = previous {
             clipboard.set_text(prev).ok();

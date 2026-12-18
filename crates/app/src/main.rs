@@ -12,6 +12,7 @@ mod panel;
 mod ratebar;
 mod settings;
 mod tooltip;
+mod upgrade;
 mod updater;
 
 use std::future::Future;
@@ -181,6 +182,14 @@ pub fn hwnd(window: &gpui::Window) -> Option<sigil_overlay_win::RawHwnd> {
 }
 
 async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, popup: &mut Option<WindowHandle<Panel>>) {
+    // A field of the popup that has the keyboard keeps Sigil in front, and the game then
+    // ignores the copy: leave the field first, which hands the keyboard back to the game.
+    let typing = popup.as_ref().is_some_and(|h| {
+        h.update(cx, |p, _, cx| p.leave_field(cx)).unwrap_or(false)
+    });
+    if typing {
+        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+    }
     // Blocking clipboard work happens off the UI thread.
     let text = cx
         .background_executor()

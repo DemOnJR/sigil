@@ -28,6 +28,8 @@ pub struct Config {
     /// Extra width and height (logical px) the player gave the price popup by dragging its
     /// edges; 0 = the compact size.
     pub popup_extra: [f32; 2],
+    /// Extra width (logical px) the player gave the item card on the popup's left.
+    pub popup_card_extra: f32,
     /// Where the player dragged the price popup to, from the game's top-left corner
     /// (physical px); unset = top middle.
     pub popup_at: Option<[i32; 2]>,
@@ -84,6 +86,7 @@ impl Default for Config {
             trade_search: true,
             trade_status: sigil_trade::TradeStatus::Securable,
             popup_extra: [0.0, 0.0],
+            popup_card_extra: 0.0,
             popup_at: None,
             rates_bar: true,
             rates_bar_open: true,

@@ -318,7 +318,9 @@ fn main() {
     };
     rt_handle.spawn(warm_up(services.clone(), config.league.clone()));
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    // Sigil lives in the tray: closing its last window (Settings, with no price on screen)
+    // must not end it. Only the tray's Quit and an update do.
+    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
 
         // Shortcuts are registered on the UI thread, whose message loop delivers them.

@@ -5,6 +5,10 @@ Free and open source (MIT). Website: <https://poe2.pbcv.dev>
 
 > This product isn't affiliated with or endorsed by Grinding Gear Games.
 
+[![Sponsor Sigil on GitHub](https://img.shields.io/github/sponsors/DemOnJR?label=Sponsor&logo=githubsponsors&color=e8834a)](https://github.com/sponsors/DemOnJR)
+[![Latest release](https://img.shields.io/github/release-date/DemOnJR/sigil?label=latest%20build)](https://github.com/DemOnJR/sigil/releases/latest)
+[![MIT licence](https://img.shields.io/github/license/DemOnJR/sigil)](LICENSE)
+
 ## Install
 
 Download `sigil.exe` from the [latest release](https://github.com/DemOnJR/sigil/releases/latest) and run it.
@@ -67,3 +71,18 @@ cargo test --workspace
 Stash tab layouts in `crates/app/data/stash-tabs.json` come from
 [poe2pricer](https://github.com/saxe78/poe2pricer) by saxe78 (MIT). Feature ideas from poe2pricer and
 PoE Overlay II.
+
+## Contributors
+
+Everyone who has committed to Sigil. Pull requests are welcome.
+
+[![Contributors to Sigil](https://contrib.rocks/image?repo=DemOnJR/sigil)](https://github.com/DemOnJR/sigil/graphs/contributors)
+
+## Supporters
+
+Sigil is free and stays free. The server that fetches the prices every hour costs money to run, and
+sponsors keep it running: [sponsor Sigil on GitHub](https://github.com/sponsors/DemOnJR).
+
+People who sponsor the project are thanked here by name, unless they sponsor privately.
+
+_No sponsors yet. The first name goes here._

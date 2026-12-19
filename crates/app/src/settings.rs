@@ -3,7 +3,7 @@
 //! config.toml at once; shortcuts are re-registered at once (click one, press the keys).
 
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, PathBuilder, Pixels,
+    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, PathBuilder,
     Render, SharedString, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px,
     rgb, size,
 };
@@ -869,29 +869,25 @@ fn sigil_mark(side: f32) -> impl IntoElement {
             let s = b.size.width;
             let c = point(b.origin.x + s * 0.5, b.origin.y + s * 0.5);
             window.paint_quad(fill(b, rgb(0x121218)).corner_radii(s * 0.17));
-            let diamond = |r: f32| -> Vec<gpui::Point<Pixels>> {
-                let r = s * 0.5 * r;
-                vec![point(c.x, c.y - r), point(c.x + r, c.y), point(c.x, c.y + r), point(c.x - r, c.y)]
-            };
-            let fill_poly = |pts: Vec<gpui::Point<Pixels>>, color: gpui::Rgba, window: &mut Window| {
+            // Unit coordinates of the mark (-1..1 across), as in icon.rs.
+            let at = |x: f32, y: f32| point(c.x + s * 0.5 * x, c.y + s * 0.5 * y);
+            let fill_poly = |pts: &[(f32, f32)], sign: f32, window: &mut Window| {
                 let mut p = PathBuilder::fill();
-                p.move_to(pts[0]);
+                p.move_to(at(pts[0].0 * sign, pts[0].1 * sign));
                 for q in &pts[1..] {
-                    p.line_to(*q);
+                    p.line_to(at(q.0 * sign, q.1 * sign));
                 }
                 p.close();
                 if let Ok(path) = p.build() {
-                    window.paint_path(path, color);
+                    window.paint_path(path, rgb(ACCENT));
                 }
             };
-            fill_poly(diamond(0.80), rgb(ACCENT), window);
-            fill_poly(diamond(0.58), rgb(0x121218), window);
-            fill_poly(diamond(0.22), rgb(ACCENT), window);
-            for (y0, y1) in [(-0.58, -0.30), (0.30, 0.58)] {
-                let top = c.y + s * 0.5 * y0;
-                let h = s * 0.5 * (y1 - y0);
-                window.paint_quad(fill(Bounds::new(point(c.x - s * 0.025, top), size(s * 0.05, h)), rgb(ACCENT)));
-            }
+            // The upper-left chevron; the lower-right one is the same turned half round.
+            const CHEVRON: [(f32, f32); 8] =
+                [(0.345, -0.455), (0.0, -0.8), (-0.8, 0.0), (-0.455, 0.345), (-0.315, 0.205), (-0.52, 0.0), (0.0, -0.52), (0.205, -0.315)];
+            fill_poly(&CHEVRON, 1.0, window);
+            fill_poly(&CHEVRON, -1.0, window);
+            fill_poly(&[(0.0, -0.24), (0.24, 0.0), (0.0, 0.24), (-0.24, 0.0)], 1.0, window);
         },
     )
     .size(px(side))

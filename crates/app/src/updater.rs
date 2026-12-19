@@ -313,7 +313,7 @@ mod win {
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW,
     };
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -339,6 +339,42 @@ mod win {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+    }
+
+    /// Signalled by a second start of Sigil: the running one then shows its settings.
+    const OPEN_EVENT: &str = "Local\\SigilOverlayOpenSettings";
+
+    /// Ask the Sigil that is already running to show its settings.
+    pub fn ask_open_settings() {
+        let name = wide(OPEN_EVENT);
+        // SAFETY: a named auto-reset event; the handle is closed after the one signal.
+        unsafe {
+            let handle = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+            if !handle.is_null() {
+                SetEvent(handle);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    /// Call `open` each time another start of Sigil asks for the settings.
+    pub fn on_open_settings(open: impl Fn() + Send + 'static) {
+        let name = wide(OPEN_EVENT);
+        // SAFETY: as above; this handle lives as long as the process.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return;
+        }
+        let handle = handle as usize;
+        std::thread::Builder::new()
+            .name("sigil-open-settings".into())
+            .spawn(move || {
+                // SAFETY: the handle above, never closed.
+                while unsafe { WaitForSingleObject(handle as _, INFINITE) } == 0 {
+                    open();
+                }
+            })
+            .ok();
     }
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -395,12 +431,24 @@ mod win {
     pub fn single_instance(_: bool) -> bool {
         true
     }
+    pub fn ask_open_settings() {}
+    pub fn on_open_settings(_: impl Fn() + Send + 'static) {}
     pub fn autostart_get() -> Option<String> {
         None
     }
     pub fn autostart_set(_: Option<&str>) -> bool {
         false
     }
+}
+
+/// Ask the Sigil that is already running to show its settings (a second start does this).
+pub fn ask_open_settings() {
+    win::ask_open_settings();
+}
+
+/// Call `open` each time another start of Sigil asks for the settings.
+pub fn on_open_settings(open: impl Fn() + Send + 'static) {
+    win::on_open_settings(open);
 }
 
 /// Take the single-instance lock; false = another Sigil is running, so this one should exit.

@@ -11,6 +11,7 @@ mod overlay;
 mod panel;
 mod ratebar;
 mod settings;
+mod startmenu;
 mod tooltip;
 mod upgrade;
 mod updater;
@@ -285,12 +286,15 @@ fn main() {
     // One Sigil at a time: a second start exits at once; one started by the updater waits for
     // the old process to leave.
     if !updater::single_instance() {
+        // Started again (from the Start menu, the desktop): the running one shows its settings.
         tracing::info!("Sigil is already running");
+        updater::ask_open_settings();
         return;
     }
     updater::clean_leftovers();
     let config = Config::load();
     updater::sync_autostart(config.start_with_windows);
+    startmenu::sync();
     updater::set_auto(config.auto_update);
     overlay::set_visible_on_screen_share(config.visible_on_screen_share);
     overlay::set_label_places(&config);
@@ -402,6 +406,12 @@ fn main() {
                     tx.send(Event::OpenSettings).ok();
                 }
             }));
+        }
+        {
+            let open_tx = tx.clone();
+            updater::on_open_settings(move || {
+                open_tx.send(Event::OpenSettings).ok();
+            });
         }
         // A button on the taskbar (and a place under "Apps" in Task Manager): it opens the
         // settings; closing it quits.

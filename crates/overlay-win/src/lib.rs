@@ -663,8 +663,23 @@ mod imp {
                 std::ptr::null(),
             );
             if !hwnd.is_null() {
+                TASKBAR_ENTRY.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
+        }
+    }
+
+    /// The window behind the taskbar button, 0 until it is made.
+    static TASKBAR_ENTRY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Show or hide the taskbar button. While the settings window is open it has a button of
+    /// its own, and a second, empty one beside it would only confuse.
+    pub fn taskbar_entry_visible(visible: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWMINNOACTIVE, ShowWindow};
+        let hwnd = TASKBAR_ENTRY.load(std::sync::atomic::Ordering::Relaxed);
+        if hwnd != 0 {
+            // SAFETY: our own window, made once and never destroyed.
+            unsafe { ShowWindow(hwnd as HWND, if visible { SW_SHOWMINNOACTIVE } else { SW_HIDE }) };
         }
     }
 
@@ -821,6 +836,7 @@ mod imp {
     pub fn set_capture_excluded(_: RawHwnd, _: bool) {}
     pub fn no_frame(_: RawHwnd) {}
     pub fn taskbar_entry(_: impl Fn() + Send + Sync + 'static, _: impl Fn() + Send + Sync + 'static) {}
+    pub fn taskbar_entry_visible(_: bool) {}
     pub fn clip_to_client(_: RawHwnd) {}
     pub fn game_rect_of(_: RawHwnd) -> Option<Rect> { None }
     pub fn chat_command(_: &str) -> bool { false }

@@ -98,8 +98,11 @@ pub fn open(
     let opened = cx.open_window(options, |window, cx| {
         window.set_window_title(TITLE);
         // Never leave the shortcuts released if the window closes mid-recording.
+        // One taskbar button for Sigil at a time: this window's while it is open.
+        sigil_overlay_win::taskbar_entry_visible(false);
         window.on_window_should_close(cx, |_, cx| {
             reapply(cx);
+            sigil_overlay_win::taskbar_entry_visible(true);
             true
         });
         cx.new(|cx| {

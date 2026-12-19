@@ -92,11 +92,11 @@ pub fn open(
         is_resizable: true,
         is_minimizable: true,
         // No Windows title bar: the app's own header carries the name and the window buttons.
-        titlebar: Some(gpui::TitlebarOptions { title: Some("Sigil settings".into()), appears_transparent: true, traffic_light_position: None }),
+        titlebar: Some(gpui::TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
-        window.set_window_title("Sigil settings");
+        window.set_window_title(TITLE);
         // Never leave the shortcuts released if the window closes mid-recording.
         window.on_window_should_close(cx, |_, cx| {
             reapply(cx);
@@ -133,6 +133,9 @@ pub fn open(
     });
     Some(opened)
 }
+
+/// The settings window's title; the shortcuts are not held while it is in front.
+pub const TITLE: &str = "Sigil settings";
 
 /// Register the shortcuts from the current settings; returns the problems found.
 pub fn reapply(cx: &mut App) -> Vec<String> {

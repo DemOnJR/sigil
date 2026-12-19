@@ -329,6 +329,22 @@ fn main() {
         panel::set_placed(config.popup_at.map(|[x, y]| (x, y)));
         cx.set_global(Settings(config));
         settings::reapply(cx);
+        // The shortcuts are held only while the game or Sigil's price window is in front; in
+        // any other program (and in Settings) the keys stay the user's.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let mut was = None;
+            loop {
+                let live = sigil_overlay_win::is_game_foreground()
+                    || sigil_overlay_win::own_foreground_title().is_some_and(|title| title != settings::TITLE);
+                // Only a change touches the registrations (and wakes whatever watches them).
+                if was != Some(live) {
+                    was = Some(live);
+                    cx.update(|cx| cx.global_mut::<Hotkeys>().set_live(live));
+                }
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+        })
+        .detach();
         {
             // The mouse hook is cheap and does nothing unless Alt+click is switched on.
             let tx = tx.clone();

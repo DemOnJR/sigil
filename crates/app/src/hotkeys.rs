@@ -1,5 +1,7 @@
 //! Global shortcuts: which key combination triggers which action, registered with the OS so
-//! they work while the game has focus. Changing a shortcut re-registers it immediately.
+//! they work while the game has focus. They are held only while the game (or Sigil's own
+//! price window) is in front: on the desktop or in any other program every key is the
+//! user's again. Changing a shortcut re-registers it immediately.
 
 use std::collections::HashMap;
 
@@ -51,6 +53,10 @@ impl Action {
 /// The OS registrations. Lives on the UI thread, whose message loop delivers the presses.
 pub struct Hotkeys {
     manager: GlobalHotKeyManager,
+    /// The shortcuts of the settings that are valid and free, held or not.
+    wanted: Vec<HotKey>,
+    /// Whether the shortcuts are held right now (see `set_live`).
+    live: bool,
     registered: Vec<HotKey>,
     actions: HashMap<u32, Action>,
     /// Shortcuts whose combination contains Alt: the game then copies the advanced text anyway.
@@ -65,6 +71,8 @@ impl Hotkeys {
     pub fn new() -> Self {
         Self {
             manager: GlobalHotKeyManager::new().expect("global hotkeys"),
+            wanted: Vec::new(),
+            live: false,
             registered: Vec::new(),
             actions: HashMap::new(),
             with_alt: HashMap::new(),
@@ -76,6 +84,8 @@ impl Hotkeys {
     /// popup is showing: that one press closes the popup, every other reaches the game.
     pub fn set_escape(&mut self, on: bool) {
         match (on, self.escape) {
+            // Never outside the game: there the key is the user's.
+            (true, None) if !self.live => {}
             (true, None) => {
                 let key = HotKey::new(None, global_hotkey::hotkey::Code::Escape);
                 match self.manager.register(key) {
@@ -119,9 +129,15 @@ impl Hotkeys {
                 problems.push(format!("{}: {} is already used by another action", action.label(), display(spec)));
                 continue;
             }
+            // Registered even when not held, to learn now whether another program has the key.
             match self.manager.register(hotkey) {
                 Ok(()) => {
-                    self.registered.push(hotkey);
+                    self.wanted.push(hotkey);
+                    if self.live {
+                        self.registered.push(hotkey);
+                    } else {
+                        self.manager.unregister(hotkey).ok();
+                    }
                     self.actions.insert(hotkey.id(), action);
                     self.with_alt.insert(hotkey.id(), spec.contains("Alt"));
                 }
@@ -134,11 +150,36 @@ impl Hotkeys {
         problems
     }
 
+    /// Hold the shortcuts (`true`: the game or the price window is in front) or give the keys
+    /// back to whatever program the user is in.
+    pub fn set_live(&mut self, live: bool) {
+        if live == self.live {
+            return;
+        }
+        self.live = live;
+        if live {
+            for key in self.wanted.clone() {
+                match self.manager.register(key) {
+                    Ok(()) => self.registered.push(key),
+                    Err(err) => tracing::debug!(%err, "a shortcut is held by another program right now"),
+                }
+            }
+        } else {
+            if !self.registered.is_empty() {
+                self.manager.unregister_all(&self.registered).ok();
+            }
+            self.registered.clear();
+            // Escape too: the popup asks for it again when it is back on screen.
+            self.set_escape(false);
+        }
+    }
+
     /// Release every shortcut (while the user records a new one, so the keys reach the window).
     pub fn suspend(&mut self) {
         if !self.registered.is_empty() {
             self.manager.unregister_all(&self.registered).ok();
         }
+        self.wanted.clear();
         self.registered.clear();
         self.actions.clear();
         self.with_alt.clear();

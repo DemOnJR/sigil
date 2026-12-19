@@ -139,6 +139,27 @@ mod imp {
         unsafe { GetForegroundWindow() as RawHwnd }
     }
 
+    /// The title of the window in front when it is one of this program's own, else `None`.
+    pub fn own_foreground_title() -> Option<String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+        // SAFETY: plain queries on a handle that may be stale (they then return 0); the
+        // buffer is ours and its length is passed.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid != windows_sys::Win32::System::Threading::GetCurrentProcessId() {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetWindowTextW(fg, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            Some(String::from_utf16_lossy(&buf[..n]))
+        }
+    }
+
     /// Mouse position on screen, in physical pixels.
     pub fn cursor_pos() -> Option<(i32, i32)> {
         let mut p = POINT { x: 0, y: 0 };
@@ -774,6 +795,7 @@ mod imp {
     }
 
     pub fn foreground_window() -> RawHwnd { 0 }
+    pub fn own_foreground_title() -> Option<String> { None }
     pub fn game_scale() -> f32 { 1.0 }
     pub fn game_rect() -> Option<Rect> { None }
     pub fn cursor_pos() -> Option<(i32, i32)> { None }

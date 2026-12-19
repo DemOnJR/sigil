@@ -413,19 +413,7 @@ fn main() {
                 open_tx.send(Event::OpenSettings).ok();
             });
         }
-        // A button on the taskbar (and a place under "Apps" in Task Manager): it opens the
-        // settings; closing it quits.
-        {
-            let (open_tx, quit_tx) = (tx.clone(), tx.clone());
-            sigil_overlay_win::taskbar_entry(
-                move || {
-                    open_tx.send(Event::OpenSettings).ok();
-                },
-                move || {
-                    quit_tx.send(Event::Quit).ok();
-                },
-            );
-        }
+        // No taskbar button: Sigil is reached from the tray icon, the Start menu and search.
         let tray = tray_icon::TrayIconBuilder::new()
             .with_tooltip("Sigil · Path of Exile 2 prices")
             .with_icon(tray_icon_image())

@@ -98,11 +98,8 @@ pub fn open(
     let opened = cx.open_window(options, |window, cx| {
         window.set_window_title(TITLE);
         // Never leave the shortcuts released if the window closes mid-recording.
-        // One taskbar button for Sigil at a time: this window's while it is open.
-        sigil_overlay_win::taskbar_entry_visible(false);
         window.on_window_should_close(cx, |_, cx| {
             reapply(cx);
-            sigil_overlay_win::taskbar_entry_visible(true);
             true
         });
         cx.new(|cx| {
@@ -931,7 +928,9 @@ impl Render for SettingsView {
             // No click handlers of our own: Windows acts on the press and release itself, and a
             // handler here would take the press away from it (closing goes through
             // `on_window_should_close`, like the old title bar's button).
-            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Min, false))
+            // Sigil lives in the tray, not on the taskbar: minimising closes this window too, and
+            // the tray icon opens it again.
+            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Close, false))
             .child(control("win-max", if maximized { "\u{e923}" } else { "\u{e922}" }, gpui::WindowControlArea::Max, false))
             .child(control("win-close", "\u{e8bb}", gpui::WindowControlArea::Close, true));
         let rows = match section {

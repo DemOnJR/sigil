@@ -927,6 +927,9 @@ fn open_layer(cx: &mut App, scene: &Scene) -> gpui::Task<anyhow::Result<WindowHa
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        // The labels' window lives as long as Sigil: a close sent to it (by a window tool, by
+        // Windows) would otherwise leave no prices on screen until Sigil is started again.
+        window.on_window_should_close(cx, |_, _| false);
         if let Some(h) = crate::hwnd(window) {
             sigil_overlay_win::style_overlay(h, true);
             sigil_overlay_win::place_client(h, r.x, r.y);

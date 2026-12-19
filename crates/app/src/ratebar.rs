@@ -186,6 +186,8 @@ fn open(cx: &mut App, game: sigil_overlay_win::Rect, open: bool) -> gpui::Task<a
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        // Like the labels' window: never closed from outside.
+        window.on_window_should_close(cx, |_, _| false);
         if let Some(hwnd) = crate::hwnd(window) {
             // On top and never taking the keyboard from the game; it does take clicks.
             sigil_overlay_win::style_overlay(hwnd, false);

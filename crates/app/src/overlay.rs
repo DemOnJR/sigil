@@ -468,6 +468,9 @@ const IN_GUILD_STASH: u8 = 8;
 const IN_OTHER: u8 = 16;
 /// Marks a row of a reward list (with `IN_OTHER`): text, not an item in a slot.
 const LISTED: u8 = 32;
+/// With `LISTED`: the label starts at the rect's left edge (after the row's text and
+/// picture) instead of ending at its right edge.
+const AFTER: u8 = 64;
 
 /// Apply the "labels in …" switches of the settings.
 pub fn set_label_places(c: &crate::config::Config) {
@@ -733,7 +736,12 @@ fn essence_rows(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Fr
         .filter_map(|line| {
             let name = essence_name(&line.text)?;
             let (lx, ly) = (line.rect.0 + x as f32, line.rect.1 + y as f32);
-            Some(((lx - side - side * 0.2, ly - 2.0, side, line.rect.3 + 4.0), item_id(&name)))
+            // The name ends where its share of the line's letters does (stray signs read
+            // from the picture may follow); the essence's picture comes next, about a line
+            // and a half wide. The label starts after it.
+            let share = name.chars().count() as f32 / line.text.trim().chars().count().max(1) as f32;
+            let after = lx + line.rect.2 * share.min(1.0) + line.rect.3 * 2.7;
+            Some(((after, ly - 2.0, side, line.rect.3 + 4.0), item_id(&name)))
         })
         .collect()
 }
@@ -1245,7 +1253,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                             last_essences = (hash, essence_rows(ocr, &frame, x, top, w, h));
                         }
                         let cell = img.height as f32 * 0.0487;
-                        essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
+                        essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED | AFTER, qty: 1.0 }).collect();
                     }
                     last_tip.1.clone()
                 }
@@ -1334,7 +1342,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         }
                         if hash == last_essences.0 {
                             let cell = img.height as f32 * 0.0487;
-                            essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
+                            essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED | AFTER, qty: 1.0 }).collect();
                         }
                     }
                     _ => last_essences = (0, Vec::new()),
@@ -2477,11 +2485,17 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
                     Tier::Top.color()
                 } else if listed.len() > 1 && best > worst && total <= worst {
                     tier_text(Tier::Junk)
+                } else if tier == Tier::Junk {
+                    tier_text(Tier::Junk)
                 } else {
-                    tier_text(Tier::Low)
+                    // Worth an exalted or more, under the blue tier: green, so no price in a
+                    // list is plain white.
+                    0x7ddc8a
                 };
-                // `paint_label` puts the plate (9 dots high) 2 dots under the rect's top.
+                // `paint_label` puts the plate (9 dots high) 2 dots under the rect's top, and
+                // ends it 2 dots before the rect's right edge.
                 let top = y + (h - dot * 9.0) / 2.0 - dot * 2.0;
+                let (x, w) = if seen.place & AFTER != 0 { (x, dot * (cols(&text) + 4) as f32) } else { (x, w) };
                 return Some(Label {
                     rect: Bounds::new(point(px(x / s), px(top / s)), size(px(w / s), px(h / s))),
                     dot: dot / s,

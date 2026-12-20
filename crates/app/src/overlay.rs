@@ -2352,6 +2352,14 @@ fn class_labels(scene: &Scene, values: Option<&HashMap<String, (f32, f32)>>, pri
 fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit) -> Vec<Label> {
     let s = scene.scale;
     let rates = Rates::from(prices);
+    // The rows of a reward list are compared with each other: what each is worth in all.
+    let listed: Vec<f32> = scene
+        .seen
+        .iter()
+        .filter(|seen| seen.place & LISTED != 0)
+        .filter_map(|seen| seen.items.iter().filter_map(|i| prices.get(i)).map(|p| p.exalted * seen.qty).min_by(f32::total_cmp))
+        .collect();
+    let (best, worst) = (listed.iter().copied().fold(f32::MIN, f32::max), listed.iter().copied().fold(f32::MAX, f32::min));
     scene
         .seen
         .iter()
@@ -2387,6 +2395,32 @@ fn build_labels(scene: &Scene, prices: &HashMap<ItemId, Price>, unit: PriceUnit)
                 text.pop();
             }
             let tier = cheapest.tier();
+            // A row of a reward list has room beside its text: the price is twice the size,
+            // in the middle of the row's height, and coloured by its place in the list (the
+            // most valuable row gold, the least grey; a pricier tier keeps its own colour).
+            if seen.place & LISTED != 0 {
+                let dot = dot * 2.0;
+                let total = cheapest.exalted * seen.qty;
+                let color = if tier >= Tier::Mid {
+                    tier.color()
+                } else if listed.len() > 1 && best > worst && total >= best {
+                    Tier::Top.color()
+                } else if listed.len() > 1 && best > worst && total <= worst {
+                    tier_text(Tier::Junk)
+                } else {
+                    tier_text(Tier::Low)
+                };
+                // `paint_label` puts the plate (9 dots high) 2 dots under the rect's top.
+                let top = y + (h - dot * 9.0) / 2.0 - dot * 2.0;
+                return Some(Label {
+                    rect: Bounds::new(point(px(x / s), px(top / s)), size(px(w / s), px(h / s))),
+                    dot: dot / s,
+                    text,
+                    color,
+                    border: None,
+                    alpha: 1.0,
+                });
+            }
             Some(Label {
                 rect: Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s))),
                 // One font pixel per screen pixel at 1080p (cell ≈ 53 px), two from 1440p.

@@ -718,6 +718,14 @@ fn reward_rows(
     rows
 }
 
+/// The title bar of the tooltip by the mouse: in the mouse's own column, or, when that
+/// column runs through the ornament at a bar's end or misses a narrow one, a little to
+/// either side (a bar is at least a quarter of the screen's height wide).
+fn title_bar_near(frame: &sigil_overlay_win::Frame, cursor: (f32, f32)) -> Option<(usize, usize, usize)> {
+    let step = frame.height as f32 / 10.0;
+    [0.0, step, -step, step * 2.0, -step * 2.0].into_iter().find_map(|dx| find_title_bar(frame, (cursor.0 + dx, cursor.1)))
+}
+
 /// Every title bar on screen, wherever the mouse is: looked for down columns less than a
 /// bar's width apart, from several heights (each finds the bar nearest to it).
 fn title_bars(frame: &sigil_overlay_win::Frame) -> Vec<(usize, usize, usize)> {
@@ -1290,7 +1298,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 (None, Some(ocr)) if by_items => match rare_mask(&frame) {
                     Some(found) => {
                         if !found.same_as(last_rare.0, &last_rare.1) {
-                            last_rare = (found.title, found.look.clone(), read_rare_mask(ocr, &frame, &found));
+                            last_rare = (found.title, found.look.clone(), read_rare_mask(ocr, &frame, &found, false));
                         }
                         if let Some((_, area)) = &last_rare.2 {
                             let (x, y, w, h) = *area;
@@ -1304,7 +1312,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                         last_rare.1.clear();
                         // Over a bright window the body of any tooltip is see-through and no
                         // black panel: it is found by its title bar, which is solid.
-                        match cursor.and_then(|at| find_title_bar(&frame, at)) {
+                        match cursor.and_then(|at| title_bar_near(&frame, at)) {
                             Some((x, top, w)) => {
                                 let title_h = fh_of(&frame) * 4 / 100;
                                 // The tooltip ends where the hovered item starts, when it is above it.
@@ -1321,7 +1329,13 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                                 };
                                 let hash = region_hash(&frame, x, top, w, h);
                                 if hash != last_tip.0 {
-                                    last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, title_h, h, true));
+                                    // A tablet or waystone; failing that, a magic item (its
+                                    // blue name is one line in the bar).
+                                    let read = read_tooltip(ocr, &frame, x, top, w, title_h, h, true).or_else(|| {
+                                        let found = mask_of(&frame, (x, top, w, title_h), (x, top + title_h, w, h.saturating_sub(title_h)));
+                                        read_rare_mask(ocr, &frame, &found, true).map(|(tip, _)| tip)
+                                    });
+                                    last_tip = (hash, read);
                                 }
                                 if last_tip.1.is_some() {
                                     seen.retain(|s| {
@@ -1480,9 +1494,11 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             was_hovering = hovering;
             pins.retain_mut(|p| {
                 let (x, y, w, h) = p.rect;
-                // Only while a grid still covers the slot.
+                // Only while a grid still covers the slot. With the mouse on an item its tooltip
+                // can lie over so much of a grid that the grid is not found for a moment: the
+                // price waits until the mouse is on none.
                 if !grids.iter().any(|g| x >= g.x - 2.0 && y >= g.y - 2.0 && x + w <= g.x + g.cell * g.cols as f32 + 2.0 && y + h <= g.y + g.cell * g.rows as f32 + 2.0) {
-                    return false;
+                    return hovering;
                 }
                 if under(&p.rect) {
                     return true;
@@ -1638,6 +1654,12 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 if !overlaps_tip(rect) {
                     equipped.push((*rect, *cell, *exalted, false));
                 }
+            }
+            // A rare or magic item's price was read from its own mods: the picture in its
+            // slot only names the base (a plain Ruby), so the tooltip's price is the one shown.
+            for p in pins.iter().filter(|p| !p.quest && p.key.starts_with("rare|")) {
+                let (cx, cy) = (p.rect.0 + p.rect.2 / 2.0, p.rect.1 + p.rect.3 / 2.0);
+                seen.retain(|s| !(cx >= s.rect.0 && cx < s.rect.0 + s.rect.2 && cy >= s.rect.1 && cy < s.rect.1 + s.rect.3));
             }
             let pinned: Vec<_> = pins
                 .iter()
@@ -1817,19 +1839,26 @@ fn find_title_bar(frame: &sigil_overlay_win::Frame, cursor: (f32, f32)) -> Optio
             continue;
         }
         // Under it: dark, with the bright letters of a name and nothing else.
-        let (mut dark, mut bright, mut all) = (0usize, 0usize, 0usize);
-        for yy in (y + skip..y + skip + band).step_by(2) {
-            for xx in (left..=right).step_by(3) {
-                let v = level(xx, yy);
-                all += 1;
-                dark += usize::from(v < 40);
-                bright += usize::from(v > 150);
+        let named = |from: usize, least_dark: usize| {
+            let (mut dark, mut bright, mut all) = (0usize, 0usize, 0usize);
+            for yy in (from..from + band).step_by(2) {
+                for xx in (left..=right).step_by(3) {
+                    let v = level(xx, yy);
+                    all += 1;
+                    dark += usize::from(v < 40);
+                    bright += usize::from(v > 150);
+                }
             }
+            dark * 100 >= all * least_dark && bright * 200 >= all && bright * 4 <= all
+        };
+        if named(y + skip, 75) {
+            rules.push((y, left, right));
+        } else if y >= skip + band && y <= fh * 50 / 1080 && named(y - skip - band, 60) {
+            // A tooltip against the top of the screen: its bar's upper rule is cut off, and
+            // this is the lower one, with the name above it (a long name in the bar's large
+            // letters leaves less of it dark). The bar starts at the top.
+            rules.push((0, left, right));
         }
-        if dark * 100 < all * 75 || bright * 200 < all || bright * 4 > all {
-            continue;
-        }
-        rules.push((y, left, right));
     }
     // The nearest one to the mouse, above it rather than below. The bar's lower rule has
     // the tooltip's first lines under it and passes too: of rules stacked closely with the
@@ -1948,7 +1977,7 @@ fn find_rare_tip(frame: &sigil_overlay_win::Frame) -> Option<((usize, usize, usi
 /// world behind it is left out. `None` when there is no such tooltip.
 #[cfg(test)]
 fn read_rare_tip(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame) -> Option<(TipSeen, (f32, f32, f32, f32))> {
-    read_rare_mask(ocr, frame, &rare_mask(frame)?)
+    read_rare_mask(ocr, frame, &rare_mask(frame)?, false)
 }
 
 /// A rare tooltip's place and its text alone, white on black.
@@ -1973,6 +2002,11 @@ impl RareMask {
 
 fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
     let (title, body) = find_rare_tip(frame)?;
+    Some(mask_of(frame, title, body))
+}
+
+/// The text of a tooltip's body by its colours, for a title and body found either way.
+fn mask_of(frame: &sigil_overlay_win::Frame, title: (usize, usize, usize, usize), body: (usize, usize, usize, usize)) -> RareMask {
     let (bx, by, bw, bh) = body;
     let fw = frame.width as usize;
     let mut mask = vec![0u8; bw * bh * 4];
@@ -2007,21 +2041,21 @@ fn rare_mask(frame: &sigil_overlay_win::Frame) -> Option<RareMask> {
         }
     }
     let look = lit_in.iter().map(|n| u8::from(*n >= 4)).collect();
-    Some(RareMask { title, body, mask, red_mask, red, bright, look })
+    RareMask { title, body, mask, red_mask, red, bright, look }
 }
 
-fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, found: &RareMask) -> Option<(TipSeen, (f32, f32, f32, f32))> {
+fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, found: &RareMask, magic: bool) -> Option<(TipSeen, (f32, f32, f32, f32))> {
     let t = Instant::now();
     let ((tx, ty, tw, th), (_, by, bw, bh)) = (found.title, found.body);
     let (mask, red_mask, red) = (&found.mask, &found.red_mask, found.red);
     let title = ocr.read(&crop(frame, tx, ty, tw, th), tw as u32, th as u32);
     let mut header: Vec<(f32, String)> = title.iter().map(|l| (l.rect.1, l.text.trim().to_owned())).filter(|(_, l)| l.len() >= 3).collect();
     header.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Name and base type: a rare's two title lines.
-    if header.len() != 2 {
+    // Name and base type: a rare's two title lines. A magic item has one, its name.
+    if header.len() != if magic { 1 } else { 2 } {
         return None;
     }
-    let base = header[1].1.clone();
+    let base = header.last()?.1.clone();
     let mut lines: Vec<(String, f32)> = ocr.read(mask, bw as u32, bh as u32).into_iter().map(|l| (l.text, l.rect.1)).collect();
     lines.sort_by(|a, b| a.1.total_cmp(&b.1));
     // Lines far below the last one are not the tooltip's (blue text of the world).
@@ -2071,7 +2105,7 @@ fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::
         let query = crate::tooltip::parse(&all).filter(|_| unread.is_empty())?;
         return Some((TipSeen { title: bar, query }, area));
     }
-    let rare = crate::tooltip::RareTip { base: base.clone(), lines, unread };
+    let rare = crate::tooltip::RareTip { base: base.clone(), magic, lines, unread };
     Some((TipSeen { title: bar, query: crate::tooltip::Query { kind: base, filters: Vec::new(), rare: Some(rare) } }, area))
 }
 
@@ -2813,12 +2847,19 @@ mod tests {
         }
         // A see-through tooltip, found by its title bar (SIGIL_TEST_MOUSE: "x,y" in the capture).
         if let Some((mx, my)) = std::env::var("SIGIL_TEST_MOUSE").ok().and_then(|m| m.split_once(',').map(|(x, y)| (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap()))) {
-            let bar = super::find_title_bar(&frame, (mx, my));
+            let bar = super::title_bar_near(&frame, (mx, my));
             println!("title bar {bar:?}");
             if let Some((x, top, w)) = bar {
                 let title_h = frame.height as usize * 4 / 100;
                 let h = (my as usize).saturating_sub(top).max(title_h * 2);
                 println!("  read {:?}", super::read_tooltip(&ocr, &frame, x, top, w, title_h, h, true).map(|t| t.query));
+                let found = super::mask_of(&frame, (x, top, w, title_h), (x, top + title_h, w, h.saturating_sub(title_h)));
+                let magic = super::read_rare_mask(&ocr, &frame, &found, true).and_then(|(t, _)| t.query.rare);
+                println!("  magic {:?}", magic.as_ref().map(|r| (&r.base, &r.lines, &r.unread)));
+                if let (Some(rare), Some(stats)) = (&magic, std::env::var("SIGIL_TEST_STATS").ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| sigil_trade::StatIndex::from_json(&b).ok())) {
+                    println!("  magic item {:?}", rare.item(&stats).map(|i| (i.base, i.mods.iter().map(|m| m.text.clone()).collect::<Vec<_>>())));
+                    println!("  magic band {:?}", rare.band("L", &stats));
+                }
                 let fh = frame.height as usize;
                 println!("  essences {:?}", super::essence_rows(&ocr, &frame, x, top, w, (fh * 28 / 100).min(fh - top)));
             }

@@ -53,7 +53,10 @@ pub struct Query {
 /// the body with its top edge, to tell the blocks the game separates with rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareTip {
+    /// A rare's base type; a magic item's whole name, which wraps its base.
     pub base: String,
+    /// A magic item: one title line, and as few as one mod.
+    pub magic: bool,
     pub lines: Vec<(String, f32)>,
     /// Where the tooltip shows a row of text that was not read (its middle).
     pub unread: Vec<f32>,
@@ -68,12 +71,13 @@ impl RareTip {
     /// block count towards the totals.
     pub fn item(&self, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Item> {
         use sigil_item::{Mod, ModKind};
-        if self.lines.len() < 2 {
+        if self.lines.len() < if self.magic { 1 } else { 2 } {
             return None;
         }
         let mut gaps: Vec<f32> = self.lines.windows(2).map(|w| w[1].1 - w[0].1).filter(|g| *g > 0.0).collect();
         gaps.sort_by(f32::total_cmp);
-        let usual = gaps.get(gaps.len() / 2).copied()?;
+        // A magic item with one mod has no second line to measure the spacing by.
+        let usual = gaps.get(gaps.len() / 2).copied().or(self.magic.then_some(24.0))?;
         // (block, mod or the unread line's text)
         let mut read: Vec<(usize, Result<Mod, String>)> = Vec::new();
         // Where the lines read as mods are.
@@ -127,6 +131,22 @@ impl RareTip {
             }
         }
         let corrupted = self.lines.iter().any(|(l, _)| l.trim().eq_ignore_ascii_case("corrupted"));
+        if self.magic {
+            // The name wraps the base ("EXPANDING SAPPHIRE OF REARMING"): the longest known
+            // base whose words stand together in it. None known: no search, no price.
+            let bases = crate::api::PriceApi::bases_now(&crate::config::dir())?;
+            let base = magic_base(&self.base, bases.keys().map(String::as_str))?;
+            let item = sigil_item::Item {
+                base,
+                name: Some(self.base.clone()),
+                rarity: Some(sigil_item::Rarity::Magic),
+                magic_base_known: true,
+                corrupted,
+                mods,
+                ..Default::default()
+            };
+            return Some(sigil_trade::combined(&item));
+        }
         let item = sigil_item::Item { base: self.base.clone(), rarity: Some(sigil_item::Rarity::Rare), corrupted, mods, ..Default::default() };
         Some(sigil_trade::combined(&item))
     }
@@ -139,6 +159,20 @@ impl RareTip {
         tracing::debug!(base = %self.base, ?text, ?mods, "tooltip band");
         sigil_trade::band_key(league, &item, stats, &sigil_trade::identity(&item, stats))
     }
+}
+
+/// The base a magic item's name wraps: the longest of `bases` whose words stand together in
+/// the name, whatever the letters' case ("EXPANDING SAPPHIRE OF REARMING" → "Sapphire").
+pub fn magic_base<'a>(name: &str, bases: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let words: Vec<String> = name.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_uppercase()).filter(|w| !w.is_empty()).collect();
+    bases
+        .into_iter()
+        .filter(|b| {
+            let want: Vec<String> = b.split_whitespace().map(str::to_uppercase).collect();
+            !want.is_empty() && words.windows(want.len()).any(|w| w == want.as_slice())
+        })
+        .max_by_key(|b| b.len())
+        .map(str::to_owned)
 }
 
 /// Does an unread line look like one that counts towards a total (a rune's resistance,
@@ -514,6 +548,7 @@ mod tests {
         )
         .unwrap();
         let tip = |fire: &str| RareTip {
+            magic: false,
             base: "SAPPHIRE RING".into(),
             lines: [("Ring", 0.0), ("Requires: Level 40", 20.0), ("+20% to Cold Resistance", 50.0), ("+32 to maximum Life", 80.0), (fire, 100.0), ("24% lncreased Fire Damage", 120.0), ("+90 to Stun Threshold", 140.0)]
                 .into_iter()
@@ -552,5 +587,15 @@ mod tests {
     fn other_items_are_not_map_items() {
         assert!(parse(&lines(&["REARGUARD", "BLUNT QUIVER", "+198 TO ARMOUR"])).is_none());
         assert!(!is_map_item(&lines(&["REARGUARD", "BLUNT QUIVER"])));
+    }
+
+    #[test]
+    fn a_magic_items_name_gives_its_base() {
+        let bases = ["Ruby", "Sapphire", "Sapphire Ring", "Time-Lost Sapphire", "Ring"];
+        assert_eq!(magic_base("EXPANDING SAPPHIRE OF REARMING", bases).as_deref(), Some("Sapphire"));
+        assert_eq!(magic_base("Burning Time-Lost Sapphire of the Fox", bases).as_deref(), Some("Time-Lost Sapphire"));
+        assert_eq!(magic_base("SEETHING SAPPHIRE RING", bases).as_deref(), Some("Sapphire Ring"));
+        // "Ringmail" is not the word "Ring"; an unknown base gives none, and so no search.
+        assert_eq!(magic_base("STOUT RINGMAIL OF THE WHALE", bases), None);
     }
 }

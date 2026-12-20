@@ -715,6 +715,29 @@ fn reward_rows(
     rows
 }
 
+/// The essence a line of a monster's tooltip names ("PERFECT ESSENCE OF COMMAND", then the
+/// essence's small picture, which may be read as stray signs): the words of the name only.
+fn essence_name(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().take_while(|w| w.chars().all(|c| c.is_alphabetic() || c == '\'')).collect();
+    let at = words.iter().position(|w| w.eq_ignore_ascii_case("essence"))?;
+    // "[Lesser|Greater|Perfect] Essence of <word>…"
+    (at <= 1 && words.get(at + 1).is_some_and(|w| w.eq_ignore_ascii_case("of")) && words.len() >= at + 3).then(|| words.join(" "))
+}
+
+/// The essences named in a tooltip panel: where each one's label goes (just left of its
+/// line) and the item.
+fn essence_rows(ocr: &sigil_overlay_win::ocr::Ocr, frame: &sigil_overlay_win::Frame, x: usize, y: usize, w: usize, h: usize) -> Vec<((f32, f32, f32, f32), ItemId)> {
+    let side = frame.height as f32 * 0.05;
+    ocr.read(&crop(frame, x, y, w, h), w as u32, h as u32)
+        .into_iter()
+        .filter_map(|line| {
+            let name = essence_name(&line.text)?;
+            let (lx, ly) = (line.rect.0 + x as f32, line.rect.1 + y as f32);
+            Some(((lx - side - side * 0.2, ly - 2.0, side, line.rect.3 + 4.0), item_id(&name)))
+        })
+        .collect()
+}
+
 /// Letters of a name, upper case: what is left of a title once its ornaments and spacing
 /// are gone.
 fn letters(s: &str) -> String {
@@ -971,6 +994,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last_title: (u64, u8) = (0, 0);
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
     let mut last_rewards: (u64, Vec<((f32, f32, f32, f32), Reward)>) = (0, Vec::new());
+    let mut last_essences: (u64, Vec<((f32, f32, f32, f32), ItemId)>) = (0, Vec::new());
     let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
     let mut last_cursor = None;
     let (mut was_hovering, mut last_left) = (false, 0u8);
@@ -1195,6 +1219,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     c >= 0.0 && r >= 0.0 && c < g.cols as f32 && r < g.rows as f32 && !g.is_empty(&img, c as u32, r as u32)
                 })
             });
+            // Essences named in the tooltip of an imprisoned monster: priced like list rows.
+            let mut essences: Vec<Seen> = Vec::new();
             let tooltip = 'tip: { match sigil_vision::find_tooltip(&img) {
                 Some(panel) => {
                     let title_h = img.height * 6 / 100;
@@ -1210,6 +1236,15 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                     let hash = region_hash(&frame, x, top, w, h);
                     if hash != last_tip.0 {
                         last_tip = (hash, read_tooltip(ocr, &frame, x, top, w, panel.y - top, h, false));
+                    }
+                    // Not an item's tooltip (the mouse is on no item): a monster's may name
+                    // the essences it holds.
+                    if last_tip.1.is_none() && !on_item && hidden & IN_OTHER == 0 {
+                        if hash != last_essences.0 {
+                            last_essences = (hash, essence_rows(ocr, &frame, x, top, w, h));
+                        }
+                        let cell = img.height as f32 * 0.0487;
+                        essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
                     }
                     last_tip.1.clone()
                 }
@@ -1272,6 +1307,24 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 },
                 (tip, _) => tip,
             };
+            // Out in the world (no item window open) a monster's tooltip is see-through: found
+            // by its title bar over the mouse. Its bar is solid, so the text under it is read
+            // again only when the bar changes, not with every move of the world behind it.
+            if essences.is_empty() && tooltip.is_none() && tip_box.is_none() && grids.is_empty() && hidden & IN_OTHER == 0 {
+                match (&ocr, cursor.and_then(|at| find_title_bar(&frame, at))) {
+                    (Some(ocr), Some((x, top, w))) => {
+                        let fh = fh_of(&frame);
+                        let (title_h, h) = (fh * 4 / 100, (fh * 28 / 100).min(fh - top));
+                        let hash = region_hash(&frame, x, top, w, title_h.min(h)) ^ ((x as u64) << 40 | (top as u64) << 20 | w as u64);
+                        if hash != last_essences.0 {
+                            last_essences = (hash, essence_rows(ocr, &frame, x, top, w, h));
+                        }
+                        let cell = img.height as f32 * 0.0487;
+                        essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
+                    }
+                    _ => last_essences = (0, Vec::new()),
+                }
+            }
             // The hovered slot of a priced tooltip keeps that price after the mouse moves on.
             if let Some(tip) = &tooltip
                 && let Some(slot) = grids.iter().find_map(|g| {
@@ -1560,6 +1613,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
             tracing::debug!(items = seen.len(), tooltip = tooltip.is_some(), pinned = pinned.len(), took = ?started.elapsed(), "scanned");
             showing = !seen.is_empty() || tooltip.is_some() || !pinned.is_empty() || !equipped.is_empty() || !cards.is_empty();
             let crowded = seen.iter().filter_map(|s| Some((s.rect.0, s.rect.1, count_end(&frame, s)?))).collect();
+            // After everything that clears labels from under a tooltip: these are in it.
+            seen.extend(essences);
             if tx.send(Msg::Scene(Scene { game, scale: sigil_overlay_win::game_scale(), seen, tooltip, pinned, equipped, cards, classes, crowded })).is_err() {
                 return;
             }
@@ -2571,6 +2626,17 @@ mod tests {
     use super::{PriceUnit, Rates, format_value};
 
     #[test]
+    fn an_essence_line_gives_the_essences_name() {
+        use super::essence_name;
+        assert_eq!(essence_name("PERFECT ESSENCE OF COMMAND").as_deref(), Some("PERFECT ESSENCE OF COMMAND"));
+        assert_eq!(essence_name("Essence of the Infinite %").as_deref(), Some("Essence of the Infinite"));
+        assert_eq!(essence_name("Greater Essence of Haste @ ="), Some("Greater Essence of Haste".to_owned()));
+        assert_eq!(essence_name("The monster is imprisoned by powerful Essences."), None);
+        assert_eq!(essence_name("Volatile Crag"), None);
+        assert_eq!(essence_name("Essence of"), None);
+    }
+
+    #[test]
     fn reward_lines_give_count_and_name() {
         use super::reward_line;
         assert_eq!(reward_line("3x Orb of Alchemy"), Some((3.0, "Orb of Alchemy")));
@@ -2648,6 +2714,12 @@ mod tests {
         // the trade site's stat list).
         {
             let img = sigil_vision::Image { width: frame.width as usize, height: frame.height as usize, bgra: &frame.bgra };
+            if let Some(panel) = sigil_vision::find_tooltip(&img) {
+                let title_h = img.height * 6 / 100;
+                let (x, top) = (panel.x, panel.y.saturating_sub(title_h));
+                let (w, h) = (panel.width.min(img.width - x), panel.y + panel.height - top);
+                println!("panel {panel:?}; essences {:?}", super::essence_rows(&ocr, &frame, x, top, w, h));
+            }
             {
                 println!("rare tip at {:?}", super::find_rare_tip(&frame));
                 let tip = super::read_rare_tip(&ocr, &frame).map(|(t, _)| t);
@@ -2679,6 +2751,8 @@ mod tests {
                 let title_h = frame.height as usize * 4 / 100;
                 let h = (my as usize).saturating_sub(top).max(title_h * 2);
                 println!("  read {:?}", super::read_tooltip(&ocr, &frame, x, top, w, title_h, h, true).map(|t| t.query));
+                let fh = frame.height as usize;
+                println!("  essences {:?}", super::essence_rows(&ocr, &frame, x, top, w, (fh * 28 / 100).min(fh - top)));
             }
         }
         let mut title = (0, 0);

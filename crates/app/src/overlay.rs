@@ -995,6 +995,7 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
     let mut last_cards: (u64, Vec<((f32, f32, f32, f32), String)>) = (0, Vec::new());
     let mut last_rewards: (u64, Vec<((f32, f32, f32, f32), Reward)>) = (0, Vec::new());
     let mut last_essences: (u64, Vec<((f32, f32, f32, f32), ItemId)>) = (0, Vec::new());
+    let mut essences_read = Instant::now();
     let mut last_hidden = (HIDDEN.load(Ordering::Relaxed), HOVERED.load(Ordering::Relaxed));
     let mut last_cursor = None;
     let (mut was_hovering, mut last_left) = (false, 0u8);
@@ -1307,20 +1308,34 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: tokio::sync::mpsc
                 },
                 (tip, _) => tip,
             };
-            // Out in the world (no item window open) a monster's tooltip is see-through: found
-            // by its title bar over the mouse. Its bar is solid, so the text under it is read
-            // again only when the bar changes, not with every move of the world behind it.
+            // Out in the world (no item window open) a monster's tooltip is see-through and
+            // stays up without the mouse on it: found by its title bar, looked for down
+            // columns less than a bar's width apart. Its bar is solid, so the text under it is
+            // read again only when the bar changes, not with every move of the world behind
+            // it, and never more than twice a second.
             if essences.is_empty() && tooltip.is_none() && tip_box.is_none() && grids.is_empty() && hidden & IN_OTHER == 0 {
-                match (&ocr, cursor.and_then(|at| find_title_bar(&frame, at))) {
+                let step = (fh_of(&frame) / 5).max(16);
+                let bar = (step / 2..frame.width as usize).step_by(step).find_map(|cx| find_title_bar(&frame, (cx as f32, 0.0)));
+                match (&ocr, bar) {
                     (Some(ocr), Some((x, top, w))) => {
                         let fh = fh_of(&frame);
-                        let (title_h, h) = (fh * 4 / 100, (fh * 28 / 100).min(fh - top));
-                        let hash = region_hash(&frame, x, top, w, title_h.min(h)) ^ ((x as u64) << 40 | (top as u64) << 20 | w as u64);
-                        if hash != last_essences.0 {
+                        let h = (fh * 28 / 100).min(fh - top);
+                        // The inside of the bar only: its ends and the rows around it show the
+                        // world, which never stands still.
+                        let (inset, down, rows) = (fh * 60 / 1080, fh * 8 / 1080, fh * 20 / 1080);
+                        let hash = if w > inset * 2 + 16 && down + rows < h {
+                            region_hash(&frame, x + inset, top + down, w - inset * 2, rows) ^ ((x as u64) << 40 | (top as u64) << 20 | w as u64)
+                        } else {
+                            0
+                        };
+                        if hash != last_essences.0 && essences_read.elapsed() >= Duration::from_millis(500) {
+                            essences_read = Instant::now();
                             last_essences = (hash, essence_rows(ocr, &frame, x, top, w, h));
                         }
-                        let cell = img.height as f32 * 0.0487;
-                        essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
+                        if hash == last_essences.0 {
+                            let cell = img.height as f32 * 0.0487;
+                            essences = last_essences.1.iter().map(|(rect, item)| Seen { rect: *rect, cell, items: vec![*item], place: IN_OTHER | LISTED, qty: 1.0 }).collect();
+                        }
                     }
                     _ => last_essences = (0, Vec::new()),
                 }
@@ -2719,6 +2734,14 @@ mod tests {
                 let (x, top) = (panel.x, panel.y.saturating_sub(title_h));
                 let (w, h) = (panel.width.min(img.width - x), panel.y + panel.height - top);
                 println!("panel {panel:?}; essences {:?}", super::essence_rows(&ocr, &frame, x, top, w, h));
+            }
+            let fh = frame.height as usize;
+            let step = (fh / 5).max(16);
+            let t = std::time::Instant::now();
+            let bar = (step / 2..frame.width as usize).step_by(step).find_map(|cx| super::find_title_bar(&frame, (cx as f32, 0.0)));
+            println!("bar anywhere {bar:?} in {:?}", t.elapsed());
+            if let Some((x, top, w)) = bar {
+                println!("  essences anywhere {:?}", super::essence_rows(&ocr, &frame, x, top, w, (fh * 28 / 100).min(fh - top)));
             }
             {
                 println!("rare tip at {:?}", super::find_rare_tip(&frame));

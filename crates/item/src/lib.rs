@@ -23,6 +23,10 @@ use sigil_proto::{ItemId, item_id};
 
 const SEPARATOR: &str = "--------";
 
+/// Said of an item the character cannot use (shown red in the game), under its rarity. The
+/// item's name then comes after the first separator.
+const UNUSABLE: &str = "You cannot use this item";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rarity {
     Normal,
@@ -397,17 +401,23 @@ fn parse_text(text: &str) -> Result<Item, ParseError> {
     let header = sections.next().ok_or(ParseError::NotAnItem)?;
     let mut item = Item::default();
     let mut header_rest = Vec::new();
+    let mut unusable = false;
     for line in header.into_iter().filter(|l| !l.starts_with('{')) {
         if let Some(v) = line.strip_prefix("Item Class:") {
             item.class = v.trim().to_owned();
         } else if let Some(v) = line.strip_prefix("Rarity:") {
             item.rarity = Some(Rarity::parse(v));
+        } else if line.starts_with(UNUSABLE) {
+            unusable = true;
         } else {
             header_rest.push(line);
         }
     }
     if item.rarity.is_none() && item.class.is_empty() {
         return Err(ParseError::NotAnItem);
+    }
+    if unusable && header_rest.is_empty() {
+        header_rest = sections.next().unwrap_or_default();
     }
     match header_rest.as_slice() {
         [] => return Err(ParseError::MissingName),
@@ -611,6 +621,22 @@ mod tests {
     }
 
     const RARE: &str = "Item Class: Rings\r\nRarity: Rare\r\nGloom Loop\r\nSapphire Ring\r\n--------\r\nRequires: Level 40\r\n--------\r\nItem Level: 75\r\n--------\r\n+20% to Cold Resistance (implicit)\r\n--------\r\n+32 to maximum Life\r\n+15% to Fire Resistance\r\nAdds 3 to 7 Physical Damage to Attacks\r\n--------\r\nCorrupted\r\n";
+
+    #[test]
+    fn an_item_the_character_cannot_use_keeps_its_name() {
+        let red = |text: &str| {
+            let mut lines: Vec<&str> = text.split("\r\n").flat_map(|l| l.split('\n')).collect();
+            let rarity = lines.iter().position(|l| l.starts_with("Rarity:")).unwrap();
+            lines.splice(rarity + 1..rarity + 1, ["You cannot use this item. Its stats will be ignored", SEPARATOR]);
+            lines.join("\r\n")
+        };
+        for text in [RARE, UNIQUE, ADVANCED, CURRENCY, UNCUT] {
+            let (usable, unusable) = (parse(text).unwrap(), parse(&red(text)).unwrap());
+            assert_eq!(unusable, Item { raw: unusable.raw.clone(), ..usable });
+        }
+        let nameless = "Item Class: Rings\nRarity: Rare\nYou cannot use this item. Its stats will be ignored\n";
+        assert_eq!(parse(nameless), Err(ParseError::MissingName));
+    }
 
     #[test]
     fn quest_items() {

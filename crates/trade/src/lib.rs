@@ -11,7 +11,10 @@
 //! These endpoints belong to the official trade website. They are not part of GGG's
 //! documented developer API, so this crate is isolated and can be disabled in settings.
 
+mod choose;
 pub mod ratelimit;
+
+pub use choose::*;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,7 +23,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ratelimit::{Budget, Limiter};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sigil_item::{Item, ModKind, Rarity};
+use sigil_item::{Item, Mod, ModKind, Rarity};
 use tokio::sync::Mutex;
 
 pub const TRADE_ORIGIN: &str = "https://www.pathofexile.com";
@@ -90,29 +93,71 @@ impl StatIndex {
         Ok(Self { by_kind_and_text, local, variants, words })
     }
 
-    /// The stat of a mod as it is on `item`: the "(Local)" one where the trade site has it
-    /// and the item is a weapon or an armour piece, whose own mods are the local ones.
-    pub fn lookup_on(&self, item: &Item, kind: ModKind, template: &str) -> Option<&str> {
-        let key = (group_of(kind).to_owned(), normalize(template));
-        let plain = self.lookup(kind, template);
-        let local = self.local.get(&key).map(String::as_str);
-        match (has_local_stats(item), plain, local) {
-            (true, _, Some(local)) => Some(local),
-            (_, Some(plain), _) => Some(plain),
-            // Listed with labels only (`(Charm)` and `(Flask)`): the first of them.
-            _ => self.variants.get(&key).and_then(|v| v.iter().find(|id| Some(id.as_str()) != local).or(v.first())).map(String::as_str),
-        }
+    /// Where the trade site keeps a modifier of `item`; `None` when it lists none like it.
+    ///
+    /// A crafted, fractured or desecrated modifier is listed as one of those and among the
+    /// explicit ones. The explicit stat is the one to ask for: it finds the modifier however
+    /// an item got it, and adds up two of them.
+    pub fn find(&self, item: &Item, m: &Mod) -> Option<Found<'_>> {
+        let any = matches!(m.kind, ModKind::Crafted | ModKind::Fractured | ModKind::Desecrated).then_some("explicit");
+        let groups = || any.into_iter().chain([group_of(m.kind)]);
+        let text = match normalize(&m.template()) {
+            // Of a flask or a charm.
+            text if text == "#% increased charges" => "#% increased maximum charges".to_owned(),
+            text => text,
+        };
+        groups()
+            .find_map(|group| {
+                let ids = self.listed(item, group, &text);
+                (!ids.is_empty()).then(|| Found { ids, turned: false, value: m.average(), range: average_range(&m.ranges) })
+            })
+            .or_else(|| groups().find_map(|group| self.alike(item, group, m)))
     }
 
-    /// Every stat a mod of `item` may be on the trade site, the likeliest first. More than
-    /// one where the site lists the text several times; a search then asks for any of them.
-    pub fn stats_on(&self, item: &Item, kind: ModKind, template: &str) -> Vec<&str> {
-        let Some(first) = self.lookup_on(item, kind, template) else { return Vec::new() };
-        let mut out = vec![first];
-        if let Some(all) = self.variants.get(&(group_of(kind).to_owned(), normalize(template))) {
-            out.extend(all.iter().map(String::as_str).filter(|id| *id != first));
-        }
-        out
+    /// The stat of a modifier `item` could still get, by its template
+    /// (`#% increased Movement Speed`).
+    pub fn likeliest(&self, item: &Item, template: &str) -> Option<&str> {
+        let wanted = Mod { text: template.to_owned(), ..Mod::default() };
+        self.find(item, &wanted).filter(|found| !found.turned)?.ids.first().copied()
+    }
+
+    /// Every stat the trade site lists for a text, the likeliest on `item` first: the
+    /// "(Local)" one on a weapon or an armour piece, whose own mods are the local ones. More
+    /// than one where it lists the text several times; a search then asks for any of them.
+    fn listed(&self, item: &Item, group: &str, text: &str) -> Vec<&str> {
+        let key = (group.to_owned(), text.to_owned());
+        let Some(all) = self.variants.get(&key) else {
+            return self.by_kind_and_text.get(&key).map(String::as_str).into_iter().collect();
+        };
+        let local = self.local.get(&key);
+        let first = match self.by_kind_and_text.get(&key) {
+            _ if local.is_some() && has_local_stats(item) => local,
+            Some(plain) => Some(plain),
+            // Listed with labels only (`(Charm)` and `(Flask)`): the first of them.
+            None => all.iter().find(|id| Some(*id) != local).or(all.first()),
+        };
+        first.into_iter().chain(all.iter().filter(|id| Some(*id) != first)).map(String::as_str).collect()
+    }
+
+    /// [`StatIndex::find`] for a modifier the trade site words another way: in the singular,
+    /// with a number of its own in it, or counted the other way round.
+    fn alike(&self, item: &Item, group: &str, m: &Mod) -> Option<Found<'_>> {
+        let text = m.text.to_lowercase();
+        let mine: Vec<&str> = words(&text).collect();
+        let (text, fit) = self
+            .words
+            .get(group)?
+            .iter()
+            .filter_map(|(_, text)| Some(unlabelled(text)).and_then(|text| Some((text, fit(&mine, text)?))))
+            .min_by_key(|(text, fit)| (fit.turned, *text))?;
+        let n = fit.places.len() as f64;
+        let ranges: Option<Vec<(f64, f64)>> = fit.places.iter().map(|(_, at)| m.ranges.get((*at)?).copied()).collect();
+        Some(Found {
+            ids: self.listed(item, group, text),
+            turned: fit.turned,
+            value: (n > 0.0).then(|| fit.places.iter().map(|(v, _)| v).sum::<f64>() / n),
+            range: average_range(&ranges.unwrap_or_default()),
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -123,6 +168,7 @@ impl StatIndex {
         self.by_kind_and_text.is_empty()
     }
 
+    /// The stat of a text, whatever item it is on.
     pub fn lookup(&self, kind: ModKind, template: &str) -> Option<&str> {
         let key = (group_of(kind).to_owned(), normalize(template));
         self.by_kind_and_text.get(&key).or_else(|| self.variants.get(&key).and_then(|v| v.first())).map(String::as_str)
@@ -145,7 +191,7 @@ impl StatIndex {
         }
         let mut best: Option<(&str, f32)> = None;
         for (have, text) in known {
-            if have.len().abs_diff(want.len()) > 3 {
+            if have.len().abs_diff(want.len()) > 3 || opposed(have, &want) {
                 continue;
             }
             let s = similarity(&want, have);
@@ -176,6 +222,108 @@ impl StatIndex {
             })
             .map(|(_, text)| &**text)
     }
+}
+
+/// Where the trade site keeps a modifier: [`StatIndex::find`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found<'a> {
+    /// Every stat it may be, the likeliest first.
+    pub ids: Vec<&'a str>,
+    /// The site counts it the other way round: an item with "20% reduced Attribute
+    /// Requirements" is at -20 of its `#% increased Attribute Requirements`.
+    pub turned: bool,
+    /// The number the site compares a bound with, as the item has it (not turned).
+    pub value: Option<f64>,
+    /// What that number would be with the lowest rolls and with the highest.
+    pub range: Option<(f64, f64)>,
+}
+
+/// How a modifier's words go with those of a stat.
+#[derive(Default)]
+struct Fit {
+    turned: bool,
+    /// The number at each `#` of the stat, and which one of the modifier's it is.
+    places: Vec<(f64, Option<usize>)>,
+}
+
+const OPPOSITES: [(&str, &str); 3] = [("increased", "reduced"), ("more", "less"), ("faster", "slower")];
+
+/// The word that says the opposite of a direction ("increased" for "reduced").
+fn opposite(word: &str) -> Option<&'static str> {
+    OPPOSITES.iter().find_map(|(a, b)| if word.eq_ignore_ascii_case(a) { Some(*b) } else { word.eq_ignore_ascii_case(b).then_some(*a) })
+}
+
+/// The same text counted the other way round (`#% reduced X` → `#% increased X`); `None` for
+/// one that has no direction, or several.
+pub fn turned(text: &str) -> Option<String> {
+    let mut parts = text.split(' ').filter(|w| opposite(w).is_some());
+    let word = parts.next().filter(|_| parts.next().is_none())?;
+    Some(text.replacen(word, opposite(word)?, 1))
+}
+
+/// Whether two [`loose`] texts say opposite things: a few letters apart, and no misreading.
+fn opposed(a: &str, b: &str) -> bool {
+    a.split(' ').zip(b.split(' ')).any(|(a, b)| opposite(a) == Some(b))
+}
+
+/// The words of a lower-case text one after another: a number, a `%` and the minus sign of a
+/// number are each one, other signs are none.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        loop {
+            let c = rest.chars().next()?;
+            let end = |more: fn(char) -> bool| rest.find(|c| !more(c)).unwrap_or(rest.len());
+            let len = match c {
+                '0'..='9' => end(|c| c.is_ascii_digit() || c == '.'),
+                c if c.is_alphabetic() => end(|c| c.is_alphabetic() || c == '\''),
+                c => c.len_utf8(),
+            };
+            let (word, after) = rest.split_at(len);
+            rest = after;
+            let sign = c == '-' && after.starts_with(|c: char| c.is_ascii_digit() || c == '#');
+            if c.is_alphanumeric() || matches!(c, '#' | '%') || sign {
+                return Some(word.trim_end_matches('.'));
+            }
+        }
+    })
+}
+
+/// Compare a modifier's [`words`] with a stat's text.
+fn fit(mine: &[&str], stat: &str) -> Option<Fit> {
+    // "2 additional Projectiles" is listed as "# additional Projectile".
+    let same = |a: &str, b: &str| {
+        let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        matches!(long.strip_prefix(short), Some("" | "s" | "es"))
+    };
+    let mut fit = Fit::default();
+    let mut mine = mine.iter().copied().peekable();
+    let mut numbers = 0;
+    for theirs in words(stat) {
+        let mut word = mine.next()?;
+        // "-10% to Cold Resistance" is listed as "#% to Cold Resistance".
+        if word == "-" && theirs != "-" {
+            fit.turned = true;
+            word = mine.next()?;
+        }
+        let additional = mine.peek() == Some(&"additional");
+        let number = word.parse::<f64>().ok().filter(|_| word.starts_with(|c: char| c.is_ascii_digit()));
+        match (number, theirs) {
+            (Some(n), "#") => fit.places.push((n, Some(numbers))),
+            // "Loads 2 additional bolts" is listed as "Loads an additional bolt"...
+            (Some(_), "a" | "an") if additional => {}
+            // ... and "fire an additional Arrow" as "fire # additional Arrows".
+            (None, "#") if additional && matches!(word, "a" | "an") => fit.places.push((1.0, None)),
+            // A number of the stat's own: "per 10 Intelligence".
+            (Some(n), _) if theirs.parse() == Ok(n) => {}
+            (None, _) if same(word, theirs) => {}
+            (None, _) if opposite(word) == Some(theirs) => fit.turned = true,
+            _ => return None,
+        }
+        numbers += usize::from(number.is_some());
+    }
+    // What is counted the other way round has to be one number.
+    (mine.next().is_none() && (!fit.turned || fit.places.len() == 1)).then_some(fit)
 }
 
 /// Lower-case letters, each number one `#`, anything else one space.
@@ -228,6 +376,8 @@ fn group_of(kind: ModKind) -> &'static str {
         ModKind::Fractured => "fractured",
         ModKind::Desecrated => "desecrated",
         ModKind::Pseudo => "pseudo",
+        ModKind::Skill => "skill",
+        ModKind::Sanctum => "sanctum",
     }
 }
 
@@ -311,173 +461,6 @@ pub struct ModFilter {
     pub max: Option<f64>,
 }
 
-/// The mods a search can do without by default: they rarely decide an item's price.
-pub fn minor(m: &sigil_item::Mod) -> bool {
-    minor_kind(m) || m.tier.is_some_and(|t| t >= 6)
-}
-
-/// A mod that is minor whatever it rolled (a tooltip shows no tiers).
-pub fn minor_kind(m: &sigil_item::Mod) -> bool {
-    const MINOR: [&str; 6] =
-        ["stun threshold", "ailment threshold", "light radius", "attribute requirements", "total to attributes", "thorns"];
-    let text = m.text.to_ascii_lowercase();
-    MINOR.iter().any(|t| text.contains(t))
-}
-
-/// The mods that tell similar items apart, as indices into a [`combined`] item: its
-/// explicit mods and totals with a known stat, minor kinds left out.
-pub fn identity(item: &Item, stats: &StatIndex) -> Vec<usize> {
-    use sigil_item::ModKind::{Desecrated, Explicit, Fractured, Pseudo};
-    item.mods
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.kind, Explicit | Fractured | Desecrated | Pseudo) && !minor_kind(m))
-        .filter(|(_, m)| stats.lookup(m.kind, &m.template()).is_some())
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// The item as a search sees it: resistances, life and attributes from every source
-/// (explicit, implicit, runes) folded into the trade site's totals, the way a buyer
-/// compares items. A ring with +10% and +12% to all and +23% to cold becomes
-/// "+89% total Elemental Resistance", which also finds rings that reach it differently.
-/// Each total takes the place of the first mod it replaces. Strength counts twice
-/// towards life (2 life each) when the item has a life mod, as on the trade site.
-pub fn combined(item: &Item) -> Item {
-    use sigil_item::{Mod, ModKind};
-    // (resistance, life, attributes) a mod adds, by its template.
-    let parts = |m: &Mod| -> Option<(f64, f64, f64)> {
-        if m.kind == ModKind::Pseudo || m.values.len() != 1 {
-            return None;
-        }
-        let v = m.values[0];
-        match normalize(&m.template()).as_str() {
-            "#% to fire resistance" | "#% to cold resistance" | "#% to lightning resistance" => Some((v, 0.0, 0.0)),
-            "#% to all elemental resistances" => Some((v * 3.0, 0.0, 0.0)),
-            "# to maximum life" => Some((0.0, v, 0.0)),
-            "# to strength" => Some((0.0, v * 2.0, v)),
-            "# to dexterity" | "# to intelligence" => Some((0.0, 0.0, v)),
-            "# to all attributes" => Some((0.0, v * 2.0, v * 3.0)),
-            _ => None,
-        }
-    };
-    let has_life = item.mods.iter().any(|m| normalize(&m.template()) == "# to maximum life" && m.values.len() == 1);
-    let mut totals = [0.0f64; 3];
-    let mut tiers: [Option<u8>; 3] = [None; 3];
-    for m in &item.mods {
-        let Some((res, life, attr)) = parts(m) else { continue };
-        for (i, v) in [res, if has_life { life } else { 0.0 }, attr].into_iter().enumerate() {
-            if v > 0.0 {
-                totals[i] += v;
-                tiers[i] = match (tiers[i], m.tier) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-            }
-        }
-    }
-    let total = |i: usize| {
-        let n = totals[i];
-        let text = match i {
-            0 => format!("+{n}% total Elemental Resistance"),
-            1 => format!("+{n} total maximum Life"),
-            _ => format!("+{n} total to Attributes"),
-        };
-        Mod { display: text.clone(), text, kind: ModKind::Pseudo, values: vec![n], affix: None, tier: tiers[i], source: None }
-    };
-    let mut out = item.clone();
-    out.mods.clear();
-    let mut placed = [false; 3];
-    for m in &item.mods {
-        let Some((res, life, attr)) = parts(m) else {
-            out.mods.push(m.clone());
-            continue;
-        };
-        for (i, v) in [res, if has_life { life } else { 0.0 }, attr].into_iter().enumerate() {
-            if v > 0.0 && !placed[i] {
-                placed[i] = true;
-                out.mods.push(total(i));
-            }
-        }
-    }
-    out
-}
-
-/// A property of the item itself that the trade site can filter on: its level, quality,
-/// defences, sockets or damage per second.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Property {
-    pub label: &'static str,
-    /// The trade site's filter group and key (`equipment_filters`, `ar`), or `stat` and a
-    /// stat's id.
-    pub group: &'static str,
-    pub key: &'static str,
-    pub value: f64,
-    /// Asked for as it is (a level, a socket count) rather than within the search's tolerance.
-    pub exact: bool,
-    /// Ticked when the popup opens: the price hangs on it (a tablet's level and uses).
-    pub wanted: bool,
-}
-
-impl Property {
-    /// The minimum to ask for at a tolerance (0.1 = 10% below the item's own).
-    pub fn min(&self, tolerance: f64) -> f64 {
-        if self.exact { self.value } else { (self.value * (1.0 - tolerance)).floor() }
-    }
-}
-
-/// The properties of an item a search can ask for, in the order the item shows them.
-pub fn properties(item: &Item) -> Vec<Property> {
-    let mut out = Vec::new();
-    let mut push = |label, group, key, value: f64, exact| {
-        if value > 0.0 {
-            out.push(Property { label, group, key, value, exact, wanted: false });
-        }
-    };
-    let shown = |name: &str| {
-        item.properties.iter().find_map(|line| {
-            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
-            let digits: String = rest.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            digits.parse::<f64>().ok()
-        })
-    };
-    if let Some(dps) = item.dps() {
-        push("Physical DPS", "equipment_filters", "pdps", dps.physical, false);
-        push("Elemental DPS", "equipment_filters", "edps", dps.elemental, false);
-        push("Total DPS", "equipment_filters", "dps", dps.total(), false);
-    }
-    push("Armour", "equipment_filters", "ar", shown("Armour").unwrap_or(0.0), false);
-    push("Evasion Rating", "equipment_filters", "ev", shown("Evasion Rating").unwrap_or(0.0), false);
-    push("Energy Shield", "equipment_filters", "es", shown("Energy Shield").unwrap_or(0.0), false);
-    push("Spirit", "equipment_filters", "spirit", shown("Spirit").unwrap_or(0.0), false);
-    push("Quality", "type_filters", "quality", f64::from(item.quality.unwrap_or(0)), true);
-    push("Item Level", "type_filters", "ilvl", f64::from(item.item_level.unwrap_or(0)), true);
-    push("Rune Sockets", "equipment_filters", "rune_sockets", f64::from(item.sockets), true);
-    push("Area Level", "misc_filters", "area_level", shown("Area Level").unwrap_or(0.0), true);
-    // A tablet is priced by how often it can still be used and by its level: one with a
-    // single use left, or of a low level, sells for a fraction of a full one.
-    if item.class == "Tablet" {
-        let uses = item.mods.iter().find_map(|m| {
-            let text = m.text.to_ascii_lowercase();
-            (text.contains("uses remaining") || text.contains("use remaining")).then(|| m.values.first().copied()).flatten()
-        });
-        push("Uses remaining", "stat", "pseudo.pseudo_number_of_uses_remaining", uses.unwrap_or(0.0), true);
-        for p in &mut out {
-            p.wanted = matches!(p.key, "ilvl" | "pseudo.pseudo_number_of_uses_remaining");
-        }
-    }
-    // An item with nothing rolled on it (a trial's key, a wombgift) is told from others of
-    // its name only by its level.
-    if item.mods.is_empty() && !item.priced_by_name() {
-        // A trial's key is told by its area level; its item level says nothing more.
-        let trial = out.iter().any(|p| p.key == "area_level");
-        for p in &mut out {
-            p.wanted = p.key == if trial { "area_level" } else { "ilvl" };
-        }
-    }
-    out
-}
-
 /// Ask a search for a minimum of one of the item's properties.
 pub fn require(query: &mut Value, group: &str, key: &str, min: f64) {
     if group != "stat" {
@@ -528,15 +511,10 @@ pub fn listed_within(query: &mut Value, id: &str) {
     }
 }
 
-/// Suggested minimum for a mod: its rolled value lowered by `tolerance` (0.1 = −10%),
-/// rounded down. `None` for mods without numbers.
-pub fn suggested_min(m: &sigil_item::Mod, tolerance: f64) -> Option<f64> {
-    m.average().map(|avg| (avg * (1.0 - tolerance)).floor())
-}
-
 /// Build the trade search body for an item. Each filter whose stat is known becomes a stat
 /// filter with its `min`/`max` (whichever is set); unknown mods are skipped (and reported by
-/// the UI). Uniques are searched by name, plus any chosen mods (to find better rolls).
+/// the UI). Uniques are searched by name, plus any chosen mods (to find better rolls). Of
+/// several listings of one seller only the cheapest counts.
 pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status: TradeStatus) -> Value {
     let mut query = json!({ "status": { "option": status.id() } });
     match (item.rarity, &item.name) {
@@ -554,15 +532,16 @@ pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status:
     let filters: Vec<Value> = chosen
         .iter()
         .filter_map(|f| {
-            let m = item.mods.get(f.index)?;
-            let ids = stats.stats_on(item, m.kind, &m.template());
-            let id = *ids.first()?;
-            let mut filter = json!({ "id": id });
+            let Found { ids, turned, .. } = stats.find(item, item.mods.get(f.index)?)?;
+            let mut filter = json!({ "id": *ids.first()? });
             let mut value = serde_json::Map::new();
-            if let Some(min) = f.min {
+            // At least 20 less is at most -20 more.
+            let turn = |v: Option<f64>| v.map(|v| 0.0 - v);
+            let (min, max) = if turned { (turn(f.max), turn(f.min)) } else { (f.min, f.max) };
+            if let Some(min) = min {
                 value.insert("min".into(), json!(min));
             }
-            if let Some(max) = f.max {
+            if let Some(max) = max {
                 value.insert("max".into(), json!(max));
             }
             if !value.is_empty() {
@@ -590,21 +569,77 @@ pub fn build_query(item: &Item, stats: &StatIndex, chosen: &[ModFilter], status:
     if !groups.is_empty() {
         query["stats"] = Value::Array(groups);
     }
-    query["filters"] = json!({
-        "misc_filters": { "filters": { "corrupted": { "option": item.corrupted.to_string() } } }
-    });
+    query["filters"] = json!({ "trade_filters": { "filters": { "collapse": { "option": "true" } } } });
+    let mut ask = |group: &str, key: &str, option: &str| query["filters"][group]["filters"][key] = json!({ "option": option });
+    let equipment = matches!(item.rarity, Some(Rarity::Normal | Rarity::Magic | Rarity::Rare | Rarity::Unique));
+    if asks_corruption(item) {
+        ask("misc_filters", "corrupted", yes(item.corrupted));
+        if item.corrupted && equipment {
+            ask("misc_filters", "twice_corrupted", yes(item.twice_corrupted));
+        }
+    }
+    // A mirrored or a sanctified item can no longer be improved, so it goes for less. One of
+    // those itself is worth what any like it is.
+    if equipment && !item.mirrored && !item.sanctified {
+        ask("misc_filters", "mirrored", "false");
+        if !item.corrupted {
+            ask("misc_filters", "sanctified", "false");
+        }
+    }
     // An unidentified item sells as one (its mods are a gamble), and it copies no name: an
     // unidentified unique is only its base type, so the rarity has to be asked for.
     if item.unidentified {
-        query["filters"]["misc_filters"]["filters"]["identified"] = json!({ "option": "false" });
-        if item.rarity == Some(Rarity::Unique) {
-            query["filters"]["type_filters"] = json!({ "filters": { "rarity": { "option": "unique" } } });
-        }
+        ask("misc_filters", "identified", "false");
+    }
+    let rarity = match item.rarity {
+        Some(Rarity::Unique) if item.unidentified => Some("unique"),
+        Some(Rarity::Normal) => Some("normal"),
+        // A rare jewel with the same two modifiers has two more.
+        Some(Rarity::Magic) if item.class == "Jewels" || item.unidentified => Some("magic"),
+        Some(Rarity::Rare) if item.unidentified => Some("rare"),
+        Some(Rarity::Magic | Rarity::Rare) => Some("nonunique"),
+        _ => None,
+    };
+    if let Some(rarity) = rarity {
+        ask("type_filters", "rarity", rarity);
     }
     if query.get("type").is_none() && let Some(category) = item.trade_category() {
-        query["filters"]["type_filters"] = json!({ "filters": { "category": { "option": category } } });
+        query["filters"]["type_filters"]["filters"]["category"] = json!({ "option": category });
     }
     json!({ "query": query, "sort": { "price": "asc" } })
+}
+
+/// Whether a search for an item asks for corrupted ones or for the others: a map is run either
+/// way, and nobody improves a sanctified item.
+pub fn asks_corruption(item: &Item) -> bool {
+    item.class != "Waystones" && !item.sanctified
+}
+
+/// A yes or a no as the trade site's filters take it.
+fn yes(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+/// Ask a search of [`build_query`] for any base of a category ([`Opening::any_base`]).
+pub fn any_base(query: &mut Value, category: &str) {
+    if let Some(query) = query["query"].as_object_mut() {
+        query.remove("type");
+    }
+    query["query"]["filters"]["type_filters"]["filters"]["category"] = json!({ "option": category });
+}
+
+/// The same search asking for all but one of its mods, whichever: for an item nothing listed
+/// matches in full. `None` with fewer than `least` mods, where one fewer says too little.
+pub fn all_but_one(body: &Value, least: usize) -> Option<Value> {
+    let mut wider = body.clone();
+    let group = wider["query"]["stats"].as_array_mut()?.iter_mut().find(|g| g["type"] == "and")?;
+    let mods = group["filters"].as_array()?.len();
+    if mods < least.max(2) {
+        return None;
+    }
+    group["type"] = json!("count");
+    group["value"] = json!({ "min": mods - 1 });
+    Some(wider)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -704,7 +739,7 @@ pub fn listed_item(v: &Value) -> Option<Item> {
             let tier = rolled.get(1..).and_then(|t| t.parse::<u8>().ok());
             for part in plain(line).lines() {
                 let text = part.to_owned();
-                mods.push(sigil_item::Mod { display: text.clone(), text, kind, values: Vec::new(), affix, tier, source: None });
+                mods.push(Mod { display: text.clone(), text, kind, affix, tier, ..Mod::default() });
             }
         }
     }
@@ -715,6 +750,8 @@ pub fn listed_item(v: &Value) -> Option<Item> {
         base,
         item_level: v["ilvl"].as_u64().map(|l| l as u32).filter(|l| *l > 0),
         corrupted: v["corrupted"].as_bool().unwrap_or(false),
+        mirrored: v["duplicated"].as_bool().unwrap_or(false),
+        sanctified: v["sanctified"].as_bool().unwrap_or(false),
         unidentified: v["identified"].as_bool() == Some(false),
         sockets: v["sockets"].as_array().map_or(0, |s| s.len() as u32),
         properties,
@@ -1042,7 +1079,7 @@ pub fn band_text(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize])
         .filter_map(|i| {
             let m = item.mods.get(*i)?;
             // The stat itself, whichever way it got on the item (explicit, fractured…).
-            let id = stats.lookup_on(item, m.kind, &m.template())?.rsplit('.').next()?;
+            let id = stats.find(item, m)?.ids.first()?.rsplit('.').next()?;
             let band = m.average().filter(|v| *v > 0.0).map_or(0, |v| (v.ln() / 1.2f64.ln()).floor() as i64);
             Some(format!("{id}:{band}"))
         })
@@ -1051,11 +1088,8 @@ pub fn band_text(league: &str, item: &Item, stats: &StatIndex, chosen: &[usize])
         return None;
     }
     mods.sort();
-    let base = item.base.to_ascii_lowercase();
-    let kind = ["ring", "amulet", "belt"]
-        .into_iter()
-        .find(|j| base.split_whitespace().any(|w| w == *j))
-        .map_or_else(|| base.chars().filter(char::is_ascii_alphabetic).collect::<String>(), str::to_owned);
+    let letters = || item.base.to_ascii_lowercase().chars().filter(char::is_ascii_alphabetic).collect::<String>();
+    let kind = jewellery(&item.base).map_or_else(letters, str::to_owned);
     Some(format!("{league}\n{kind}\n{}\n{}", item.corrupted, mods.join(",")))
 }
 
@@ -1122,6 +1156,7 @@ fn parse_rfc3339(s: &str) -> Option<u64> {
 pub fn any_corruption(query: &mut Value) {
     if let Some(filters) = query["query"]["filters"]["misc_filters"]["filters"].as_object_mut() {
         filters.remove("corrupted");
+        filters.remove("twice_corrupted");
     }
 }
 
@@ -1171,9 +1206,9 @@ mod tests {
         let item = sigil_item::parse(text).unwrap();
         let props = super::properties(&item);
         let seen: Vec<_> = props.iter().map(|p| (p.key, p.value)).collect();
-        assert_eq!(seen, [("ar", 101.0), ("es", 29.0), ("quality", 20.0), ("ilvl", 83.0), ("rune_sockets", 1.0)]);
+        assert_eq!(seen, [("ar", 101.0), ("es", 29.0), ("quality", 20.0), ("ilvl", 82.0), ("rune_sockets", 1.0)], "82 is as good as 83");
         assert_eq!(props[0].min(0.1), 90.0);
-        assert_eq!(props[3].min(0.1), 83.0, "a level is asked for as it is");
+        assert_eq!(props[3].min(0.1), 82.0, "a level is asked for as it is");
         let mut query = serde_json::json!({ "query": { "filters": {} } });
         super::require(&mut query, "equipment_filters", "ar", 90.0);
         super::listed_within(&mut query, "1day");
@@ -1277,7 +1312,7 @@ mod tests {
         assert!(item.resolve_magic_base(["Sapphire Ring", "Ruby Ring"]));
         let q = build_query(&item, &stats, &[], TradeStatus::default());
         assert_eq!(q["query"]["type"], "Sapphire Ring");
-        assert!(q["query"]["filters"].get("type_filters").is_none());
+        assert!(q["query"]["filters"]["type_filters"]["filters"].get("category").is_none());
     }
 
     #[test]
@@ -1307,12 +1342,12 @@ mod tests {
             texts,
             ["+208 total maximum Life", "+79% total Elemental Resistance", "+53 to Spirit", "+27 total to Attributes", "+198 to Stun Threshold"]
         );
-        assert!(minor(&item.mods[3]) && minor(&item.mods[4]) && !minor(&item.mods[0]));
+        assert!(minor_kind(&item.mods[3]) && minor_kind(&item.mods[4]) && !minor_kind(&item.mods[0]));
         let stats = StatIndex::from_json(
             r#"{"result":[{"entries":[{"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"}]}]}"#,
         )
         .unwrap();
-        let q = build_query(&item, &stats, &[ModFilter { index: 0, min: suggested_min(&item.mods[0], 0.0), max: None }], TradeStatus::Any);
+        let q = build_query(&item, &stats, &[as_much(&item, &stats, 0, 0.0)], TradeStatus::Any);
         let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
         assert_eq!(filters[0]["id"], "pseudo.pseudo_total_life");
         assert_eq!(filters[0]["value"]["min"], 208.0);
@@ -1336,12 +1371,7 @@ mod tests {
     fn query_uses_matched_mods_with_tolerance() {
         let stats = StatIndex::from_json(STATS).unwrap();
         let item = sigil_item::parse(RARE).unwrap();
-        let all: Vec<ModFilter> = item
-            .mods
-            .iter()
-            .enumerate()
-            .map(|(index, m)| ModFilter { index, min: suggested_min(m, 0.1), max: None })
-            .collect();
+        let all: Vec<ModFilter> = (0..item.mods.len()).map(|index| as_much(&item, &stats, index, 0.1)).collect();
         let q = build_query(&item, &stats, &all, TradeStatus::default());
         assert_eq!(q["query"]["type"], "Sapphire Ring");
         assert_eq!(q["query"]["status"]["option"], "securable");
@@ -1365,7 +1395,26 @@ mod tests {
         let q = build_query(&item, &stats, &[ModFilter { index: 2, min: None, max: None }], TradeStatus::Any);
         assert!(q["query"]["stats"][0]["filters"][0].get("value").is_none());
         assert!(build_query(&item, &stats, &[], TradeStatus::Any)["query"].get("stats").is_none());
-        assert_eq!(suggested_min(&item.mods[1], 0.5), Some(16.0));
+        assert_eq!(as_much(&item, &stats, 1, 0.5).min, Some(16.0));
+        assert_eq!(as_much(&item, &stats, 3, 0.5).min, None, "the trade site has no such stat");
+    }
+
+    #[test]
+    fn a_search_with_no_match_is_widened_by_one_mod() {
+        let f = |n: usize| json!({ "query": { "stats": [
+            { "type": "count", "value": { "min": 1 }, "filters": [{ "id": "a" }, { "id": "b" }] },
+            { "type": "and", "filters": (0..n).map(|i| json!({ "id": format!("s{i}"), "value": { "min": 1 } })).collect::<Vec<_>>() },
+        ] } });
+        let wider = all_but_one(&f(5), 4).unwrap();
+        assert_eq!(wider["query"]["stats"][1]["type"], "count");
+        assert_eq!(wider["query"]["stats"][1]["value"]["min"], 4);
+        // The "either stat" group and every bound stay as they were.
+        assert_eq!(wider["query"]["stats"][0], f(5)["query"]["stats"][0]);
+        assert_eq!(wider["query"]["stats"][1]["filters"], f(5)["query"]["stats"][1]["filters"]);
+        // Three mods: two of them say too little about a price.
+        assert!(all_but_one(&f(3), 4).is_none());
+        assert_eq!(all_but_one(&f(2), 0).unwrap()["query"]["stats"][1]["value"]["min"], 1);
+        assert!(all_but_one(&f(1), 0).is_none(), "none of one is any item");
     }
 
     #[test]
@@ -1398,11 +1447,11 @@ mod tests {
         let belt = sigil_item::parse("Item Class: Belts\nRarity: Rare\nX\nPlate Belt\n--------\nItem Level: 79\n--------\n+115 to Armour\n").unwrap();
         let q = build_query(&belt, &stats, &all[..1], TradeStatus::Any);
         assert_eq!(ids(&q["query"]["stats"][0]), ["explicit.stat_809229260", "explicit.stat_3484657501"]);
-        assert_eq!(stats.lookup_on(&armour, ModKind::Explicit, "+# to Armour"), Some("explicit.stat_3484657501"));
-        assert_eq!(stats.lookup_on(&belt, ModKind::Explicit, "+# to Armour"), Some("explicit.stat_809229260"));
+        assert_eq!(stats.find(&armour, &armour.mods[0]).unwrap().ids[0], "explicit.stat_3484657501");
+        assert_eq!(stats.find(&belt, &belt.mods[0]).unwrap().ids[0], "explicit.stat_809229260");
         // A stat listed with labels only is still found.
         let labelled = StatIndex::from_json(r##"{"result":[{"entries":[{"id":"explicit.stat_1","text":"#% increased Duration (Charm)"},{"id":"explicit.stat_2","text":"#% increased Duration (Flask)"}]}]}"##).unwrap();
-        assert_eq!(labelled.stats_on(&belt, ModKind::Explicit, "#% increased Duration"), ["explicit.stat_1", "explicit.stat_2"]);
+        assert_eq!(labelled.listed(&belt, "explicit", "#% increased duration"), ["explicit.stat_1", "explicit.stat_2"]);
         assert_eq!(unlabelled("# to armour (local)"), "# to armour");
         assert_eq!(unlabelled("adds # to # damage (# seconds)"), "adds # to # damage (# seconds)");
     }

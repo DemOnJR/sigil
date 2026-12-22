@@ -119,8 +119,12 @@ pub fn plan(item: &Item, possible: &Possible) -> Option<Plan> {
     let count = |side: Affix| on_item.iter().filter(|(a, _)| *a == side).count();
     let closed = if item.corrupted {
         Some("Corrupted: it can no longer be changed")
-    } else if item.raw.lines().any(|l| l.trim() == "Mirrored") {
+    } else if item.mirrored {
         Some("Mirrored: it can no longer be changed")
+    } else if item.sanctified {
+        Some("Sanctified: it can no longer be changed")
+    } else if item.unmodifiable {
+        Some("Unmodifiable: it can no longer be changed")
     } else {
         None
     };
@@ -691,7 +695,7 @@ mod tests {
         let (Ok(stats), Ok(sample)) = (std::env::var("SIGIL_STATS"), std::env::var("SIGIL_SAMPLE")) else { return };
         let stats = sigil_trade::StatIndex::from_json(&std::fs::read_to_string(stats).unwrap()).unwrap();
         let sample: Sample = serde_json::from_str(&std::fs::read_to_string(sample).unwrap()).unwrap();
-        let stat_of = |text: &str| stats.lookup_on(&item, sigil_item::ModKind::Explicit, &stat_template(text)).map(str::to_owned);
+        let stat_of = |text: &str| stats.likeliest(&item, &stat_template(text)).map(str::to_owned);
         let found = targets(&plan, &ways(&item, &plan, &craft), Some(&sample), &stat_of);
         println!("targets: {} ({} without a stat)", found.len(), found.iter().filter(|t| t.stat.is_none()).count());
         for t in &found {

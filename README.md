@@ -26,7 +26,9 @@ download (size and SHA-256) and restarts when no price popup is open. Both this 
 3. Sigil asks the Sigil price API for **that item only** and shows the price, 24 h change, a 7-day
    chart and a tier-coloured border.
 4. Rares (priced by mods) get an optional live search on the official trade site from your own
-   IP, rate-limited by the site's own `X-Rate-Limit-*` headers.
+   IP, rate-limited by the site's own `X-Rate-Limit-*` headers. It opens with what the price hangs
+   on ticked: damage per second or defences, total life and resistances, high tiers, a unique's best
+   rolls and what corruption added. The rest is a click away.
 
 Prices come from GGG's Currency Exchange and [poe.ninja](https://poe.ninja/poe2).
 
@@ -71,6 +73,9 @@ cargo test --workspace
 Stash tab layouts in `crates/app/data/stash-tabs.json` come from
 [poe2pricer](https://github.com/saxe78/poe2pricer) by saxe78 (MIT). Feature ideas from poe2pricer and
 PoE Overlay II.
+
+Which modifiers and properties a price check asks for (`crates/trade/src/choose.rs`) follows rules worked
+out by [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2) (MIT, © 2020 Alexander Drozdov).
 
 ## Contributors
 

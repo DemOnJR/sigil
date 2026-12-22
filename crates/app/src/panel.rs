@@ -19,7 +19,7 @@ use gpui::{
 };
 use sigil_item::{Affix, Item, ModKind, Rarity};
 use sigil_proto::{History, Point, Price, Tier, item_id};
-use sigil_trade::{Estimate, Listing, ModFilter, PriceCheck, TradeStatus, currency_name, estimate, suggested_min};
+use sigil_trade::{Estimate, Listing, ModFilter, Opening, PriceCheck, Property, Row, TradeStatus, currency_name, estimate};
 
 use crate::Services;
 
@@ -139,12 +139,23 @@ fn all_rated(listings: &[Listing], rates: &HashMap<String, Option<f64>>) -> bool
     listings.iter().all(|l| rates.contains_key(&l.currency))
 }
 
-/// Min field text per mod for a mode (empty for mods without numbers and for Any).
-fn prefill_mins(item: &Item, mode: Mode) -> Vec<String> {
-    item.mods
-        .iter()
-        .map(|m| mode.tolerance().and_then(|t| suggested_min(m, t)).map(format_bound).unwrap_or_default())
-        .collect()
+/// Min and Max field texts per mod for a mode (empty for mods without numbers and for Any).
+fn prefilled(rows: &[Row], mode: Mode) -> (Vec<String>, Vec<String>) {
+    let text = |bound: Option<f64>| bound.map(format_bound).unwrap_or_default();
+    rows.iter().map(|row| mode.tolerance().map_or((None, None), |t| row.bounds(t))).map(|(min, max)| (text(min), text(max))).unzip()
+}
+
+/// What one item of a class is called: `Rings` → `ring`, `Quarterstaves` → `quarterstaff`.
+fn one_of(class: &str) -> String {
+    let class = class.to_lowercase();
+    match class.as_str() {
+        "gloves" | "boots" => class,
+        "foci" => "focus".to_owned(),
+        _ => match class.strip_suffix("staves") {
+            Some(before) => format!("{before}staff"),
+            None => class.strip_suffix('s').unwrap_or(&class).to_owned(),
+        },
+    }
 }
 
 /// `3m`, `5h`, `2d` since a listing was indexed.
@@ -280,10 +291,10 @@ pub struct Panel {
     anchor: Option<Anchor>,
     price: Load<Option<Price>>,
     history: Option<History>,
+    /// One per `search.mods` entry: whether the trade site knows it, and how it opened.
+    rows: Vec<Row>,
     /// One flag per `search.mods` entry: use it as a trade filter.
     chosen: Vec<bool>,
-    /// Whether each mod has a trade stat (unknown mods can't be filters).
-    searchable: Vec<bool>,
     /// How the Min fields are prefilled: Exact, −10%, −50% or Any (no minimum).
     mode: Mode,
     /// Min / Max typed (or prefilled) per mod; empty = no bound.
@@ -311,15 +322,20 @@ pub struct Panel {
     /// What players' searches of similar items found (shown instead of searching), with
     /// the exalted value of a Divine.
     similar: Option<(crate::api::Similar, Option<f64>)>,
-    /// The mods ticked when the popup opened: only a search of exactly those, at the
-    /// item's own values, is filed as a price of items like this one.
-    default_chosen: Vec<bool>,
     /// Filters changed since the last search.
     dirty: bool,
+    /// One of the mods asked for may be missing: asked for by a click when nothing has them
+    /// all, until a filter changes.
+    loose: bool,
+    /// What the search on screen asked for, in a few words.
+    found: SharedString,
     /// Ask for corrupted listings only (a corrupted item's default); off asks for either.
     match_corrupted: bool,
+    /// The trade site's category to ask for in place of the base type, where another base
+    /// would do as well, and whether to.
+    any_base: Option<(&'static str, bool)>,
     /// The item's own properties a search can ask for, and which are asked.
-    props: Vec<(sigil_trade::Property, bool)>,
+    props: Vec<(Property, bool)>,
     /// Listings made within this time only: an index of `sigil_trade::LISTED`.
     listed: usize,
     /// Listings priced in this currency only: an index of `sigil_trade::PRICED`.
@@ -422,6 +438,9 @@ pub const PANEL_W: f32 = 420.;
 /// Pixels per inventory cell for the card's item picture.
 const PICTURE_CELL: f32 = 30.;
 
+/// What [`Panel::found`] says of a search for all but one of the mods.
+const LOOSE: &str = "one modifier may be missing";
+
 /// How the Min field of each mod is prefilled (default set in Settings → Trade).
 use crate::config::PopupMode as Mode;
 
@@ -478,40 +497,11 @@ impl Panel {
         let stats = services.stats.get();
         let stats = stats.as_deref();
 
-        // Uniques are found by name, with their own mods to compare rolls: no totals.
-        let folded = if item.priced_by_name() || item.rarity == Some(Rarity::Unique) {
-            item.clone()
-        } else {
-            sigil_trade::combined(&item)
-        };
-        // After the totals, the single mods they are made of: unticked, for a search that
-        // wants one of them by itself (cold resistance rather than any resistance).
-        let mut search = folded.clone();
-        let parts: Vec<_> = item.mods.iter().filter(|m| !folded.mods.contains(m)).cloned().collect();
-        search.mods.extend(parts);
-        let searchable: Vec<bool> = search
-            .mods
-            .iter()
-            .map(|m| stats.is_none_or(|s| s.lookup(m.kind, &m.template()).is_some()))
-            .collect();
-        // Rares (and other mod-priced items) start with every explicit mod; uniques search by name.
-        let by_mods = !item.priced_by_name();
-        let chosen: Vec<bool> = search
-            .mods
-            .iter()
-            .zip(&searchable)
-            .enumerate()
-            .map(|(i, (m, ok))| {
-                by_mods
-                    && i < folded.mods.len()
-                    && *ok
-                    && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated | ModKind::Pseudo)
-                    && !sigil_trade::minor(m)
-            })
-            .collect();
+        let Opening { item: search, own, rows, properties, any_base } = sigil_trade::opening(&item, stats);
+        let mut folded = search.clone();
+        folded.mods.truncate(own);
         let mode = cx.global::<crate::settings::Settings>().0.popup_mode;
-        let mins = prefill_mins(&search, mode);
-        let maxs = vec![String::new(); search.mods.len()];
+        let (mins, maxs) = prefilled(&rows, mode);
 
         // Cached price + history from the Sigil API (one tiny request each).
         let (s, l) = (services.clone(), league.clone());
@@ -577,8 +567,7 @@ impl Panel {
             }
         });
 
-        let props: Vec<_> =
-            if item.priced_by_name() { Vec::new() } else { sigil_trade::properties(&search).into_iter().map(|p| { let on = p.wanted; (p, on) }).collect() };
+        let props: Vec<_> = properties.into_iter().map(|p| { let on = p.wanted; (p, on) }).collect();
         let item_socketed = item.socketed();
         let mut panel = Self {
             pinned: false,
@@ -594,8 +583,8 @@ impl Panel {
             anchor,
             price: Load::Loading,
             history: None,
-            chosen: chosen.clone(),
-            searchable,
+            chosen: rows.iter().map(|row| row.ticked).collect(),
+            rows,
             mode,
             mins,
             maxs,
@@ -609,7 +598,10 @@ impl Panel {
             focus: cx.focus_handle(),
             trade: Load::Skipped,
             dirty: false,
+            loose: false,
+            found: SharedString::default(),
             match_corrupted: true,
+            any_base: any_base.map(|kind| (kind, true)),
             props,
             listed: {
                 let id = &cx.global::<crate::settings::Settings>().0.popup_listed;
@@ -635,7 +627,6 @@ impl Panel {
             _search_task: None,
             shared: None,
             similar: None,
-            default_chosen: chosen,
             more_task: None,
             sort: (SortKey::Price, false),
             row_note: None,
@@ -835,12 +826,17 @@ impl Panel {
     /// The search as the popup stands.
     fn query(&self, stats: &sigil_trade::StatIndex) -> serde_json::Value {
         let mut query = sigil_trade::build_query(&self.search, stats, &self.chosen_filters(), self.status);
+        if self.loose {
+            query = sigil_trade::all_but_one(&query, 2).unwrap_or(query);
+        }
         if self.search.corrupted && !self.match_corrupted {
             sigil_trade::any_corruption(&mut query);
         }
-        let tolerance = self.mode.tolerance().unwrap_or(0.0);
+        if let Some((kind, true)) = self.any_base {
+            sigil_trade::any_base(&mut query, kind);
+        }
         for (p, _) in self.props.iter().filter(|(_, on)| *on) {
-            sigil_trade::require(&mut query, p.group, p.key, p.min(tolerance));
+            sigil_trade::require(&mut query, p.group, p.key, self.least(p));
         }
         sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
         sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
@@ -848,6 +844,38 @@ impl Panel {
             sigil_trade::and_filters(&mut query).push(serde_json::json!({ "id": id }));
         }
         query
+    }
+
+    /// What the search asks for of one of the item's properties. Every bow has some damage, so
+    /// "any" would say nothing: there it is half of this one's.
+    fn least(&self, p: &Property) -> f64 {
+        p.min(self.mode.tolerance().unwrap_or(0.5))
+    }
+
+    /// The search as the popup stands, in a few words.
+    fn asked_for(&self) -> SharedString {
+        // Every ticked roll was let go, though the mode asks for some.
+        let (mins, maxs) = prefilled(&self.rows, self.mode);
+        let mut rolls = (0..self.chosen.len()).filter(|i| self.chosen[*i] && !(mins[*i].is_empty() && maxs[*i].is_empty())).peekable();
+        if self.loose {
+            LOOSE.into()
+        } else if rolls.peek().is_some() && rolls.all(|i| self.mins[i].is_empty() && self.maxs[i].is_empty()) {
+            "any roll".into()
+        } else {
+            format!("{} search", self.mode.label()).into()
+        }
+    }
+
+    /// The filters are no longer those of the search on screen.
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.loose = false;
+    }
+
+    /// Whether a mod has its row in the popup: it is asked for, or was rolled on this item.
+    /// The others are shown on request.
+    fn in_sight(&self, index: usize) -> bool {
+        self.show_hidden || self.chosen.get(index) == Some(&true) || self.rows.get(index).is_some_and(|row| row.ticked || row.shown)
     }
 
     /// Search for items like this one that also have a modifier from "Best to add"; the same
@@ -871,24 +899,31 @@ impl Panel {
     /// The band of similar items this popup may read or add to: the mods it opened with,
     /// still ticked, on an item priced by its mods.
     fn band_key(&self) -> Option<String> {
-        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || self.chosen != self.default_chosen || self.with_target.is_some() {
+        let as_opened = self.chosen.iter().zip(&self.rows).all(|(on, row)| *on == row.ticked);
+        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || !as_opened || self.with_target.is_some() {
             return None;
         }
         let stats = self.services.stats.get()?;
         sigil_trade::band_key(&self.league, &self.folded, &stats, &sigil_trade::identity(&self.folded, &stats))
     }
 
-    /// Whether the search about to run prices this item itself: the opening mods at Exact or
-    /// −10% of their values, no Max typed. Only then is its result filed for similar items.
+    /// The band the search about to run is filed under for similar items: only one for all the
+    /// mods those are told by, at Exact or −10% of their values and for nothing else. That is
+    /// what a look at the item with the mouse searches for as well.
     fn band_to_report(&self) -> Option<String> {
+        let (mins, maxs) = prefilled(&self.rows, self.mode);
         let tight = matches!(self.mode, Mode::Exact | Mode::Minus10)
             && self.match_corrupted
+            && !self.loose
             && self.listed == 0
             && self.priced == 0
             && self.props.iter().all(|(_, on)| !on)
-            && self.mins == prefill_mins(&self.search, self.mode)
-            && self.maxs.iter().all(|m| m.trim().is_empty());
-        if tight { self.band_key() } else { None }
+            && self.any_base.is_none_or(|(kind, on)| on == kind.starts_with("accessory."))
+            && self.mins == mins
+            && self.maxs == maxs;
+        let ticked = (0..self.chosen.len()).filter(|i| self.chosen[*i]);
+        let stats = self.services.stats.get().filter(|_| tight)?;
+        if ticked.eq(sigil_trade::identity(&self.folded, &stats)) { self.band_key() } else { None }
     }
 
     /// Show another user's search from the API if there is one from the last hour; otherwise
@@ -901,6 +936,8 @@ impl Panel {
         self.held = None;
         self.retry_at = None;
         self._countdown = None;
+        self.loose = false;
+        self.found = self.asked_for();
         let Some(key) = self.check_key() else {
             self.search(cx);
             return;
@@ -1008,6 +1045,7 @@ impl Panel {
         let key = sigil_trade::check_key(&self.league, &query);
         self.held = None;
         self.similar = None;
+        self.found = self.asked_for();
         let band = self.band_to_report();
         // The same search from the last few minutes is still here; Search on the one
         // already on screen is a request for fresh listings.
@@ -1344,7 +1382,7 @@ impl Panel {
                     let item = &p.item;
                     let stat_of = |text: &str| {
                         let template = crate::upgrade::stat_template(text);
-                        stats?.lookup_on(item, sigil_item::ModKind::Explicit, &template).map(str::to_owned)
+                        stats?.likeliest(item, &template).map(str::to_owned)
                     };
                     p.targets = p.upgrade.as_ref().map(|plan| crate::upgrade::targets(plan, &ways, sample.as_ref(), &stat_of)).unwrap_or_default();
                     (p.ways, p.way_icons, p.sample) = (ways, icons, sample);
@@ -1863,6 +1901,8 @@ impl Panel {
         let filters: Vec<String> = (0..self.search.mods.len())
             .filter(|i| self.chosen.get(*i).copied().unwrap_or(false))
             .map(|i| format!("{} [{}..{}]", self.search.mods[i].text, self.mins.get(i).map_or("", String::as_str), self.maxs.get(i).map_or("", String::as_str)))
+            .chain(self.props.iter().filter(|(_, on)| *on).map(|(p, _)| format!("{} {}", p.label, p.value)))
+            .chain(self.any_base.filter(|(_, on)| *on).map(|(kind, _)| kind.to_owned()))
             .collect();
         let context = format!("api price: {price}\ntrade: {trade}\nfilters: {}", filters.join(" | "));
         let body = serde_json::json!({
@@ -2135,15 +2175,15 @@ impl Panel {
         if let Some(c) = self.chosen.get_mut(row) {
             *c = true;
         }
-        self.dirty = true;
+        self.changed();
     }
 
     /// Next (or previous) Min/Max field among the searchable mods on screen, wrapping around.
     fn next_field(&self, row: usize, is_max: bool, back: bool) -> (usize, bool) {
         let fields: Vec<(usize, bool)> = (0..self.search.mods.len())
-            .filter(|i| self.searchable.get(*i).copied().unwrap_or(false))
+            .filter(|i| self.rows.get(*i).is_some_and(|r| r.searchable))
             // The rows `render_mods` draws, and the one being typed in.
-            .filter(|i| *i == row || self.show_hidden || self.chosen.get(*i).copied().unwrap_or(false) || self.default_chosen.get(*i).copied().unwrap_or(false))
+            .filter(|i| *i == row || self.in_sight(*i))
             .flat_map(|i| [(i, false), (i, true)])
             .collect();
         let Some(at) = fields.iter().position(|f| *f == (row, is_max)) else { return (row, is_max) };
@@ -2932,11 +2972,19 @@ impl Panel {
                 }));
             }
         }
-        if item.corrupted || item.unidentified {
-            card = card
-                .child(separator())
-                .when(item.corrupted, |d| d.child(centered("Corrupted".into()).text_color(rgb(0xd20000))))
-                .when(item.unidentified, |d| d.child(centered("Unidentified".into()).text_color(rgb(DOWN))));
+        // As the game has them at the end of its tooltip.
+        let states = [
+            (item.corrupted && !item.twice_corrupted, "Corrupted", 0xd20000),
+            (item.twice_corrupted, "Twice Corrupted", 0xd20000),
+            (item.mirrored, "Mirrored", IMPLICIT),
+            (item.sanctified, "Sanctified", ACCENT),
+            (item.unidentified, "Unidentified", DOWN),
+        ];
+        if states.iter().any(|(on, ..)| *on) {
+            card = card.child(separator());
+            for (_, state, color) in states.into_iter().filter(|(on, ..)| *on) {
+                card = card.child(centered(state.into()).text_color(rgb(color)));
+            }
         }
         card
     }
@@ -3006,25 +3054,30 @@ impl Panel {
     /// Every mod with its tier and a checkbox that makes it a search filter.
     fn render_mods(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_0p5();
-        let mut last_kind = None;
+        let mut last_block = None;
         let mut hidden = 0;
         for (i, m) in self.search.mods.iter().enumerate() {
-            let searchable = self.searchable.get(i).copied().unwrap_or(false);
+            let searchable = self.rows.get(i).is_some_and(|row| row.searchable);
             let checked = self.chosen.get(i).copied().unwrap_or(false);
-            // A mod that opened unticked and still is: out of sight until asked for.
-            if !checked && !self.default_chosen.get(i).copied().unwrap_or(false) && !self.show_hidden {
+            // Neither asked for nor rolled on this item: out of sight until asked for.
+            if !self.in_sight(i) {
                 hidden += 1;
                 continue;
             }
-            // A thin rule between implicits and the explicit block, like the game's separators.
-            if last_kind.is_some_and(|k| (k == ModKind::Explicit) != (m.kind == ModKind::Explicit)) {
+            // A thin rule between what the base has and what was rolled, like the game's
+            // separators, and before the single mods the totals are made of.
+            let block = match m.kind {
+                _ if i >= self.folded.mods.len() => 2,
+                kind => u8::from(kind.is_explicit() || kind == ModKind::Pseudo),
+            };
+            if last_block.is_some_and(|last| last != block) {
                 list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
             }
-            last_kind = Some(m.kind);
+            last_block = Some(block);
             let text_color = match m.kind {
                 _ if !searchable => rgb(MUTED),
-                ModKind::Explicit | ModKind::Pseudo => rgb(TEXT),
-                ModKind::Implicit | ModKind::Rune | ModKind::Enchant => rgb(IMPLICIT),
+                ModKind::Explicit | ModKind::Pseudo | ModKind::Sanctum => rgb(TEXT),
+                ModKind::Implicit | ModKind::Rune | ModKind::Enchant | ModKind::Skill => rgb(IMPLICIT),
                 ModKind::Fractured => rgb(0xa29162),
                 ModKind::Desecrated => rgb(0xb4524b),
                 ModKind::Crafted => rgb(0xb4b4ff),
@@ -3034,6 +3087,7 @@ impl Panel {
                 (None, ModKind::Implicit) => Some(("imp".to_owned(), MUTED)),
                 (None, ModKind::Rune) => Some(("rune".to_owned(), MUTED)),
                 (None, ModKind::Enchant) => Some(("ench".to_owned(), MUTED)),
+                (None, ModKind::Skill) => Some(("skill".to_owned(), MUTED)),
                 (None, ModKind::Pseudo) => Some(("sum".to_owned(), MUTED)),
                 _ => None,
             };
@@ -3055,7 +3109,7 @@ impl Panel {
                         d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))).on_click(cx.listener(move |p, _, _, cx| {
                             if let Some(c) = p.chosen.get_mut(i) {
                                 *c = !*c;
-                                p.dirty = true;
+                                p.changed();
                                 cx.notify();
                             }
                         }))
@@ -3097,36 +3151,49 @@ impl Panel {
             .text_color(rgb(MUTED))
             .child(div().w(px(42.)).flex().justify_center().child("Min"))
             .child(div().w(px(42.)).flex().justify_center().child("Max"));
-        // A corrupted item is compared with corrupted ones; unticked, with either kind.
-        if self.search.corrupted {
-            let on = self.match_corrupted;
-            list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER))).child(
-                div()
-                    .id("corrupted")
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(SURFACE)))
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.match_corrupted = !p.match_corrupted;
-                        p.dirty = true;
-                        cx.notify();
-                    }))
-                    .when(on, |d| d.bg(rgba(0xffffff0d)))
-                    .when(!on, |d| d.opacity(0.5))
-                    .child(div().w(px(30.)).flex_shrink_0())
-                    .child(div().flex_1().text_color(if on { rgb(0xd20000) } else { rgb(MUTED) }).child(if on { "Corrupted" } else { "Corrupted or not" })),
-            );
+        // What the item is compared with: one of two, a click apart.
+        let choice = |id: &'static str, on: bool, color: u32, text: String, turn: fn(&mut Panel)| {
+            div()
+                .id(id)
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(SURFACE)))
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    turn(p);
+                    p.changed();
+                    cx.notify();
+                }))
+                .when(on, |d| d.bg(rgba(0xffffff0d)))
+                .when(!on, |d| d.opacity(0.5))
+                .child(div().w(px(30.)).flex_shrink_0())
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(if on { color } else { MUTED })).child(text))
+        };
+        let corrupted = self.search.corrupted && sigil_trade::asks_corruption(&self.search);
+        if last_block.is_some() && (corrupted || self.any_base.is_some()) {
+            list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
         }
-        // The item's own properties: unticked until asked for.
+        // Any ring with these totals is as good as this one.
+        if let Some((_, on)) = self.any_base {
+            let text = if on { format!("Any {}", one_of(&self.item.class)) } else { format!("{} only", self.search.base) };
+            list = list.child(choice("any-base", on, TEXT, text, |p| p.any_base = p.any_base.map(|(kind, on)| (kind, !on))));
+        }
+        // A corrupted item is compared with corrupted ones; unticked, with either kind.
+        if corrupted {
+            let on = self.match_corrupted;
+            let text = if on { "Corrupted" } else { "Corrupted or not" };
+            list = list.child(choice("corrupted", on, 0xd20000, text.to_owned(), |p| p.match_corrupted = !p.match_corrupted));
+        }
+        // The item's own properties: those its price does not hang on, on request.
         hidden += self.props.iter().filter(|(_, on)| !on && !self.show_hidden).count();
         if self.props.iter().any(|(_, on)| *on || self.show_hidden) {
-            let tolerance = self.mode.tolerance().unwrap_or(0.0);
-            list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
+            if last_block.is_some() || corrupted || self.any_base.is_some() {
+                list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
+            }
             for (i, (p, on)) in self.props.iter().enumerate() {
                 let on = *on;
                 if !on && !self.show_hidden {
@@ -3146,7 +3213,7 @@ impl Panel {
                         .on_click(cx.listener(move |p, _, _, cx| {
                             if let Some((_, on)) = p.props.get_mut(i) {
                                 *on = !*on;
-                                p.dirty = true;
+                                p.changed();
                                 cx.notify();
                             }
                         }))
@@ -3163,7 +3230,7 @@ impl Panel {
                                 .pr_1()
                                 .text_xs()
                                 .text_color(rgb(TEXT))
-                                .child(format!("{} {}", if p.key == "area_level" { "=" } else { "≥" }, format_bound(p.min(tolerance)))),
+                                .child(format!("{} {}", if p.key == "area_level" { "=" } else { "≥" }, format_bound(self.least(p)))),
                         ),
                 );
             }
@@ -3189,7 +3256,8 @@ impl Panel {
                     })),
             );
         }
-        div().flex().flex_col().gap_0p5().child(head).child(list)
+        // Over the fields of the mods in sight; a map may have none.
+        div().flex().flex_col().gap_0p5().when(last_block.is_some(), |d| d.child(head)).child(list)
     }
 
     /// A dropdown button of the filter row: its choice, lit when it narrows the search.
@@ -3241,7 +3309,7 @@ impl Panel {
                         let slot = if menu == Menu::Listed { &mut p.listed } else { &mut p.priced };
                         if *slot != i {
                             *slot = i;
-                            p.dirty = true;
+                            p.changed();
                             p.remember(cx);
                         }
                         p.menu = None;
@@ -3275,7 +3343,7 @@ impl Panel {
                     .on_click(cx.listener(move |p, _, _, cx| {
                         if p.status != status {
                             p.status = status;
-                            p.dirty = true;
+                            p.changed();
                             p.remember(cx);
                         }
                         p.menu = None;
@@ -3298,11 +3366,15 @@ impl Panel {
                 .when(!active, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
                 .child(mode.label())
                 .on_click(cx.listener(move |p, _, _, cx| {
-                    if p.mode != mode {
-                        // A new mode refills every Min; typed Max values stay.
+                    let (mins, maxs) = prefilled(&p.rows, mode);
+                    if p.mode != mode || p.mins != mins {
+                        // Every Min is filled again; typed Max values stay.
                         p.mode = mode;
-                        p.mins = prefill_mins(&p.search, mode);
-                        p.dirty = true;
+                        p.mins = mins;
+                        for (i, max) in maxs.into_iter().enumerate().filter(|(i, _)| p.rows[*i].worse) {
+                            p.maxs[i] = max;
+                        }
+                        p.changed();
                         p.remember(cx);
                         cx.notify();
                     }
@@ -3416,24 +3488,75 @@ impl Panel {
                 let mut body = div().flex().flex_col().gap_2();
                 body = match &view.estimate {
                     Some(e) => body.child(self.estimate_box(e, view.divine, cx)),
-                    None if view.check.total == 0 => body.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("No listings online. Untick some mods or try −10% / −50% / Any, then Search."),
-                    ),
+                    None if view.check.total == 0 => body
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("No listings online. Untick some mods or try −10% / −50% / Any, then Search."),
+                        )
+                        .children(self.render_wider(cx)),
                     None => body.child(div().text_xs().text_color(rgb(MUTED)).child("Listed in currencies Sigil has no price for.")),
                 };
                 body.child(
                     div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{} listed online · {} search",
+                        "{} listed online · {}",
                         view.check.total,
-                        self.mode.label()
+                        self.found
                     )),
                 )
                 .when(!view.check.listings.is_empty(), |d| d.child(self.render_listings(view, cx)))
             }
         }
+    }
+
+    /// When nothing is listed: one search further away that finds more, on a click.
+    fn render_wider(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .justify_center()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgba(BORDER))
+                .text_xs()
+                .text_color(rgb(TEXT))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(SURFACE)))
+                .child(label)
+        };
+        // Every unique of the name has the same modifiers: only its rolls can be let go.
+        let rolls = self.item.rarity == Some(Rarity::Unique)
+            && self.chosen.iter().zip(self.mins.iter().zip(&self.maxs)).any(|(on, (min, max))| *on && !(min.is_empty() && max.is_empty()));
+        let one_less = !self.loose
+            && self.services.stats.get().is_some_and(|stats| {
+                sigil_trade::all_but_one(&sigil_trade::build_query(&self.search, &stats, &self.chosen_filters(), self.status), 2).is_some()
+            });
+        if !one_less && !rolls {
+            return None;
+        }
+        let row = div()
+            .flex()
+            .gap_1p5()
+            .when(one_less, |d| {
+                d.child(button("one-less", "One modifier may be missing").on_click(cx.listener(|p, _, _, cx| {
+                    p.loose = true;
+                    p.search(cx);
+                    cx.notify();
+                })))
+            })
+            .when(rolls, |d| {
+                d.child(button("any-roll", "Any roll").on_click(cx.listener(|p, _, _, cx| {
+                    p.mins.iter_mut().chain(&mut p.maxs).for_each(String::clear);
+                    p.changed();
+                    p.search(cx);
+                    cx.notify();
+                })))
+            });
+        Some(row)
     }
 
     /// Another player's search from the API: the estimate at once, sellers on request.
@@ -3459,6 +3582,7 @@ impl Panel {
                     .child("No listings online when this was checked.")
                     .into_any_element(),
             })
+            .when(shown.is_none(), |d| d.children(self.render_wider(cx)))
             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                 "Shared check · {ago} · {} listed",
                 shared.listed
@@ -3489,7 +3613,10 @@ impl Panel {
     /// The estimate: value, divine equivalent, range and reliability.
     fn estimate_box(&self, e: &Estimate, divine: Option<f64>, cx: &mut Context<Self>) -> gpui::Div {
         let in_div = divine.filter(|d| *d > 0. && e.value >= *d).map(|d| format!("{:.2} div", e.value / d));
-        let reliability_color = match e.reliability {
+        // What lacks one of its mods says little for certain of its own worth.
+        let loose = self.found == LOOSE;
+        let reliability = if loose { sigil_trade::Reliability::Low } else { e.reliability };
+        let reliability_color = match reliability {
             sigil_trade::Reliability::High => UP,
             sigil_trade::Reliability::Medium => 0xe0b050,
             sigil_trade::Reliability::Low => DOWN,
@@ -3504,6 +3631,7 @@ impl Panel {
             .bg(rgba(SURFACE))
             .child(div().text_xs().text_color(rgb(MUTED)).child(match &self.with_target {
                 Some((_, text)) => format!("Estimated value of one like it with: {text}"),
+                None if loose => "Estimated value of one like it".to_owned(),
                 None => "Estimated value".to_owned(),
             }))
             .child(
@@ -3529,7 +3657,7 @@ impl Panel {
                     .child("–")
                     .child(self.exalted_text(3, e.high as f32, "", cx))
                     .child("·")
-                    .child(div().text_color(rgb(reliability_color)).child(e.reliability.label())),
+                    .child(div().text_color(rgb(reliability_color)).child(reliability.label())),
             )
     }
 

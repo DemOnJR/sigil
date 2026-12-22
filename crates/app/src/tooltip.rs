@@ -43,7 +43,7 @@ fn known() -> &'static Known {
 pub struct Query {
     /// Trade-site base type: `Breach Tablet`, `Waystone (Tier 15)`.
     pub kind: String,
-    /// Stat filters: trade id and the value read from the tooltip.
+    /// What the search asks for: the trade site's id and the value read from the tooltip.
     pub filters: Vec<(String, f64)>,
     /// A rare item's tooltip: not searched, only looked up among similar items.
     pub rare: Option<RareTip>,
@@ -63,13 +63,18 @@ pub struct RareTip {
 }
 
 impl RareTip {
-    /// The item the tooltip describes, as a search sees it, or `None` when any line of its
-    /// explicit mods could not be read for certain: a guessed number would be a wrong price.
+    /// The item the tooltip describes as a search sees it: [`RareTip::read`] with its totals.
+    pub fn item(&self, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Item> {
+        self.read(stats).map(|item| sigil_trade::combined(&item))
+    }
+
+    /// The item the tooltip describes, or `None` when any line of its explicit mods could not
+    /// be read for certain: a guessed number would be a wrong price.
     ///
     /// The game lists implicit and rune mods in blocks above the explicit ones, so the last
     /// block with known mods is the explicit one. Resistances, life and attributes of every
     /// block count towards the totals.
-    pub fn item(&self, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Item> {
+    pub fn read(&self, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Item> {
         use sigil_item::{Mod, ModKind};
         if self.lines.len() < if self.magic { 1 } else { 2 } {
             return None;
@@ -127,28 +132,34 @@ impl RareTip {
                 Err(text) if counted(&text) || (b == explicit && (text.chars().any(|c| c.is_ascii_digit()) || known_mod(&text, stats))) => {
                     return None;
                 }
+                // What only a base has ("Grants 1 additional Skill Slot"): never asked for, but
+                // another base would not do.
+                Err(text) if b != explicit && stats.closest("implicit", &sigil_item::template(&text)).is_some() => {
+                    mods.push(Mod { display: text.clone(), values: numbers(&text), text, kind: ModKind::Implicit, ..Default::default() });
+                }
                 Err(_) => {}
             }
         }
-        let corrupted = self.lines.iter().any(|(l, _)| l.trim().eq_ignore_ascii_case("corrupted"));
+        let state = |name: &str| self.lines.iter().any(|(l, _)| l.trim().eq_ignore_ascii_case(name));
+        let twice_corrupted = state(TWICE_CORRUPTED);
+        let corrupted = twice_corrupted || state(CORRUPTED);
         if self.magic {
             // The name wraps the base ("EXPANDING SAPPHIRE OF REARMING"): the longest known
             // base whose words stand together in it. None known: no search, no price.
             let bases = crate::api::PriceApi::bases_now(&crate::config::dir())?;
             let base = magic_base(&self.base, bases.keys().map(String::as_str))?;
-            let item = sigil_item::Item {
+            return Some(sigil_item::Item {
                 base,
                 name: Some(self.base.clone()),
                 rarity: Some(sigil_item::Rarity::Magic),
                 magic_base_known: true,
                 corrupted,
+                twice_corrupted,
                 mods,
                 ..Default::default()
-            };
-            return Some(sigil_trade::combined(&item));
+            });
         }
-        let item = sigil_item::Item { base: self.base.clone(), rarity: Some(sigil_item::Rarity::Rare), corrupted, mods, ..Default::default() };
-        Some(sigil_trade::combined(&item))
+        Some(sigil_item::Item { base: self.base.clone(), rarity: Some(sigil_item::Rarity::Rare), corrupted, twice_corrupted, mods, ..Default::default() })
     }
 
     /// The band of similar items for this tooltip (`sigil_trade::band_key`).
@@ -158,6 +169,22 @@ impl RareTip {
         let mods: Vec<String> = item.mods.iter().map(|m| format!("{:?} {}", m.kind, m.text)).collect();
         tracing::debug!(base = %self.base, ?text, ?mods, "tooltip band");
         sigil_trade::band_key(league, &item, stats, &sigil_trade::identity(&item, stats))
+    }
+}
+
+/// What a tooltip says in red under the mods.
+pub const CORRUPTED: &str = "Corrupted";
+pub const TWICE_CORRUPTED: &str = "Twice Corrupted";
+
+/// The class the game's copy names for a class of the base list, where a price depends on it
+/// (jewellery, whose base matters less, and jewels).
+pub fn class_of(code: &str) -> &'static str {
+    match code {
+        "Ring" => "Rings",
+        "Amulet" => "Amulets",
+        "Belt" => "Belts",
+        "Jewel" => "Jewels",
+        _ => "",
     }
 }
 
@@ -207,7 +234,12 @@ fn without_ranges(line: &str) -> String {
 /// carry was read.
 fn line_mod(line: &str, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Mod> {
     let line = &without_ranges(line);
-    let known = stats.closest("explicit", &sigil_item::template(line))?;
+    let read = sigil_item::template(line);
+    // "20% reduced Attribute Requirements" is listed as "increased".
+    let known = match stats.closest("explicit", &read) {
+        Some(known) => known.to_owned(),
+        None => sigil_trade::turned(stats.closest("explicit", &sigil_trade::turned(&read)?)?)?,
+    };
     // A digit glued to a letter ("l5%") is a misread number: no guessing.
     let glued = line.split_whitespace().any(|w| w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic));
     if glued {
@@ -217,22 +249,27 @@ fn line_mod(line: &str, stats: &sigil_trade::StatIndex) -> Option<sigil_item::Mo
     if values.len() != known.matches('#').count() {
         return None;
     }
+    // "-10% to Cold Resistance" takes away.
+    let minus = |n: usize| read.match_indices('#').nth(n).is_some_and(|(at, _)| read[..at].ends_with(['-', '–', '−']));
     let mut text = String::with_capacity(known.len() + 8);
-    let mut next = values.iter();
+    let mut next = values.iter().enumerate();
     for c in known.chars() {
         match c {
-            '#' => text.push_str(&next.next()?.to_string()),
+            '#' => {
+                let (n, v) = next.next()?;
+                if minus(n) && !text.ends_with('-') {
+                    text.push('-');
+                }
+                text.push_str(&v.to_string());
+            }
             c => text.push(c),
         }
     }
     Some(sigil_item::Mod {
         display: text.clone(),
         text,
-        kind: sigil_item::ModKind::Explicit,
         values,
-        affix: None,
-        tier: None,
-        source: None,
+        ..Default::default()
     })
 }
 
@@ -251,34 +288,32 @@ impl Query {
     }
 
     pub fn body(&self, status: sigil_trade::TradeStatus) -> Value {
-        let mut query = json!({ "status": { "option": status.id() }, "type": self.kind });
-        if !self.filters.is_empty() {
-            let filters: Vec<Value> = self
-                .filters
-                .iter()
-                .filter(|(id, _)| id != AREA_LEVEL && id != ITEM_LEVEL)
-                // Uses left are counted, not rolled: a tablet with fewer is another item.
-                .map(|(id, v)| if id == USES { json!({ "id": id, "value": { "min": v } }) } else { json!({ "id": id, "value": { "min": (v * (1.0 - sigil_trade::BROAD)).floor() } }) })
-                .collect();
-            if !filters.is_empty() {
-                query["stats"] = json!([{ "type": "and", "filters": filters }]);
-            }
-        }
+        let mut query = json!({ "query": { "status": { "option": status.id() }, "type": self.kind }, "sort": { "price": "asc" } });
+        // Of several listings of one seller only the cheapest counts.
+        query["query"]["filters"]["trade_filters"]["filters"]["collapse"] = json!({ "option": "true" });
         for (id, v) in &self.filters {
-            // A trial is of one area level; an item of a higher level does all a lower one does.
-            if id == AREA_LEVEL {
-                query["filters"]["misc_filters"]["filters"]["area_level"] = json!({ "min": v, "max": v });
-            } else if id == ITEM_LEVEL {
-                query["filters"]["type_filters"]["filters"]["ilvl"] = json!({ "min": v });
+            let rolled = sigil_trade::less(*v, sigil_trade::BROAD, 0);
+            // An item of a higher level does all a lower one does (a trial is of one level).
+            match id.as_str() {
+                AREA_LEVEL => sigil_trade::require(&mut query, "misc_filters", "area_level", *v),
+                ITEM_LEVEL => sigil_trade::require(&mut query, "type_filters", "ilvl", *v),
+                // Uses left are counted, not rolled: a tablet with fewer is another item.
+                USES => sigil_trade::require(&mut query, "stat", id, *v),
+                _ => match id.strip_prefix(MAP) {
+                    Some(bonus) => sigil_trade::require(&mut query, "map_filters", bonus, rolled),
+                    None => sigil_trade::require(&mut query, "stat", id, rolled),
+                },
             }
         }
-        json!({ "query": query, "sort": { "price": "asc" } })
+        query
     }
 }
 
-/// Not stats: the trade site's own filters for an area level and an item level.
+/// Not stats: the trade site's own filters for an area level, an item level and (after this)
+/// the bonuses of a map.
 const AREA_LEVEL: &str = "misc.area_level";
 const ITEM_LEVEL: &str = "type.ilvl";
+const MAP: &str = "map.";
 
 /// Kinds priced by their name and one level, longest names first.
 const LEVELLED: [(&str, &str); 11] = [
@@ -297,14 +332,44 @@ const LEVELLED: [(&str, &str); 11] = [
 
 /// The number written after `label` ("AREA LEVEL: 43") among the upper-cased lines.
 fn number_after(upper: &[String], label: &str) -> Option<u32> {
-    let digits = |t: &str| t.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect::<String>();
-    upper.iter().enumerate().find_map(|(i, l)| {
-        let rest = &l[l.find(label)? + label.len()..];
-        // The reader may put the number, drawn in another colour, on a line of its own.
-        let alone = || upper.get(i + 1).filter(|n| !n.is_empty() && n.trim().chars().all(|c| c.is_ascii_digit())).map(|n| n.trim().to_owned());
-        let found = Some(digits(rest)).filter(|d| !d.is_empty()).or_else(alone)?;
-        found.parse().ok().filter(|n| (1..=100).contains(n))
-    })
+    upper.iter().enumerate().find_map(|(i, l)| number_here(&l[l.find(label)? + label.len()..], upper.get(i + 1)).filter(|n| *n <= 100))
+}
+
+/// The number in the rest of a line behind its label, or alone on the next line: the reader may
+/// put it, drawn in another colour, on a line of its own. `None` for one with a letter in it
+/// ("+1O5%"), which was misread.
+fn number_here(rest: &str, next: Option<&String>) -> Option<u32> {
+    let alone = || next.map(|n| n.trim()).filter(|n| n.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '%')));
+    let has_digit = |t: &&str| t.contains(|c: char| c.is_ascii_digit());
+    let word = rest.split_whitespace().find(has_digit).or_else(|| alone().filter(has_digit))?;
+    if word.contains(char::is_alphabetic) {
+        return None;
+    }
+    let digits: String = word.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// What a map gives, as filters: `ITEM RARITY: +52%` among the upper-cased lines. `None` when a
+/// bonus is there and its number was not read for certain: without it the search would be for
+/// a lesser map.
+fn map_bonuses(upper: &[String]) -> Option<Vec<(String, f64)>> {
+    let mut out = Vec::new();
+    for (name, key) in sigil_trade::MAP_BONUSES {
+        let name = name.to_uppercase();
+        let found = upper.iter().enumerate().find_map(|(i, line)| {
+            let line = line.trim();
+            let rest = match line.split_once(':') {
+                // A letter or two of the name may be misread.
+                Some((label, rest)) if similarity(label.trim(), &name) >= 0.8 => rest,
+                _ => line.strip_prefix(name.as_str())?,
+            };
+            Some(number_here(rest, upper.get(i + 1)))
+        });
+        if let Some(number) = found {
+            out.push((format!("{MAP}{key}"), f64::from(number?)));
+        }
+    }
+    Some(out)
 }
 
 /// The trade site's count of a tablet's uses left.
@@ -327,6 +392,12 @@ pub fn is_map_item(header: &[String]) -> bool {
     ["TABLET", "WAYSTONE", "WOMBGIFT", "ULTIMATUM", "BARYA"].iter().any(|w| t.contains(w))
 }
 
+/// Whether these lines, all of a waystone's, say what it gives, be the numbers read or not.
+pub fn names_bonuses(lines: &[String]) -> bool {
+    let upper: Vec<String> = lines.iter().map(|l| l.to_uppercase()).collect();
+    map_bonuses(&upper).is_none_or(|found| !found.is_empty())
+}
+
 /// Build the search from all OCR'd lines of the tooltip (title included). `None` if it is not
 /// a tablet or waystone Sigil knows.
 pub fn parse(lines: &[String]) -> Option<Query> {
@@ -339,6 +410,14 @@ pub fn parse(lines: &[String]) -> Option<Query> {
         let (name, level) = *kind;
         let label = if level == AREA_LEVEL { "AREA LEVEL" } else { "ITEM LEVEL" };
         return Some(Query { kind: name.to_owned(), filters: vec![(level.to_owned(), f64::from(number_after(&upper, label)?))], rare: None });
+    }
+
+    // A map is bought for what it gives, not for what its monsters do.
+    if let Some(tier) = tier_number(&all).filter(|_| all.contains("WAYSTONE")) {
+        let filters = map_bonuses(&upper)?;
+        if !filters.is_empty() {
+            return Some(Query { kind: format!("Waystone (Tier {tier})"), filters, rare: None });
+        }
     }
 
     let (kind, family, tablet) = if let Some(t) = k.data.tablets.iter().find(|t| all.contains(&t.to_uppercase())) {
@@ -581,6 +660,72 @@ mod tests {
         let q = parse(&lines(&["WAYSTONE (TIER 15)", "20% increased Monster Damage"])).unwrap();
         assert_eq!(q.kind, "Waystone (Tier 15)");
         assert_eq!(q.filters, vec![("explicit.stat_1890519597".to_owned(), 20.0)]);
+    }
+
+    #[test]
+    fn a_waystone_is_searched_by_what_it_gives() {
+        let q = parse(&lines(&["TWISTED VECTOR", "WAYSTONE (TIER 14)", "Revives Available: 2", "Item Rarity: +52%", "Pack Size: +9%", "Waystone Drop Chance:", "105", "20% increased Monster Damage"])).unwrap();
+        assert_eq!(q.kind, "Waystone (Tier 14)");
+        assert_eq!(q.filters, [("map.map_iir".to_owned(), 52.0), ("map.map_packsize".to_owned(), 9.0), ("map.map_bonus".to_owned(), 105.0)]);
+        let body = q.body(sigil_trade::TradeStatus::Securable);
+        assert!(body["query"].get("stats").is_none());
+        assert_eq!(body["query"]["filters"]["map_filters"]["filters"], json!({ "map_iir": { "min": 46.0 }, "map_packsize": { "min": 8.0 }, "map_bonus": { "min": 94.0 } }));
+        // Misread letters: of a name they do no harm, in a number they make it another one.
+        let with = |bonus: &str| parse(&lines(&["WAYSTONE (TIER 15)", bonus, "Pack Size: +9%"]));
+        assert_eq!(with("lTEM RARlTY: +52%").unwrap().filters, [("map.map_iir".to_owned(), 52.0), ("map.map_packsize".to_owned(), 9.0)]);
+        assert_eq!(with("Item Rarity +52%").unwrap().filters.len(), 2);
+        for bad in ["Item Rarity: +5O%", "Item Rarity: +1O5%", "Item Rarity:"] {
+            assert!(with(bad).is_none(), "{bad}");
+            assert!(names_bonuses(&lines(&["WAYSTONE (TIER 15)", bad])), "{bad}");
+        }
+        assert!(!names_bonuses(&lines(&["WAYSTONE (TIER 15)", "Revives Available: 2", "30% increased Monster Damage", "9% increased Pack Size"])));
+        // Without any of them it goes by what its monsters do, as a magic one may.
+        let q = parse(&lines(&["WAYSTONE (TIER 15)", "30% increased Monster Damage"])).unwrap();
+        assert!(q.filters.len() == 1 && !q.filters[0].0.starts_with(MAP), "{:?}", q.filters);
+    }
+
+    #[test]
+    fn a_reduced_mod_is_read_as_one() {
+        let stats = sigil_trade::StatIndex::from_json(r##"{"result":[{"entries":[{"id":"explicit.stat_1","text":"#% increased Attribute Requirements"},{"id":"explicit.stat_2","text":"#% increased Slowing Potency of Debuffs on You"}]}]}"##).unwrap();
+        assert_eq!(line_mod("20(18-22)% reduced Attribute Requirements", &stats).unwrap().text, "20% reduced attribute requirements");
+        // Long enough for the other direction to pass for a misreading.
+        let slow = line_mod("30% reduced Slowing Potency of Debuffs on You", &stats).unwrap();
+        assert_eq!(slow.text, "30% reduced slowing potency of debuffs on you");
+        assert!(stats.find(&sigil_item::Item::default(), &slow).unwrap().turned);
+        assert_eq!(line_mod("30% lncreased Slowing Potency of Debuffs on You", &stats).unwrap().text, "30% increased slowing potency of debuffs on you");
+    }
+
+    #[test]
+    fn a_mod_that_takes_away_adds_nothing_to_a_total() {
+        let stats = sigil_trade::StatIndex::from_json(r##"{"result":[{"entries":[{"id":"explicit.stat_1","text":"#% to Cold Resistance"},{"id":"explicit.stat_2","text":"#% to Fire Resistance"},{"id":"implicit.stat_3","text":"Grants # additional Skill Slot"}]}]}"##).unwrap();
+        assert_eq!(line_mod("-10(-15--10)% TO COLD RESISTANCE", &stats).unwrap().text, "-10% to cold resistance");
+        let ring = |first: &str, state: &str| RareTip {
+            base: "UNSET RING".into(),
+            magic: false,
+            // 22 from line to line and 32 from block to block, as on a screen of 1080 lines.
+            lines: [
+                (first, 0.0),
+                ("+12% TO FIRE RESISTANCE", 32.0),
+                ("+30% TO FIRE RESISTANCE", 64.0),
+                ("-10% TO COLD RESISTANCE", 86.0),
+                ("+20% TO FIRE RESISTANCE", 108.0),
+                ("+1% TO FIRE RESISTANCE", 130.0),
+                ("+2% TO FIRE RESISTANCE", 152.0),
+                (state, 153.0),
+            ]
+            .into_iter()
+            .map(|(l, y)| (l.to_owned(), y))
+            .collect(),
+            unread: Vec::new(),
+        };
+        let item = ring("GRANTS 1 ADDITIONAL SKILL SLOT", "Twice Corrupted").read(&stats).unwrap();
+        assert!(item.corrupted && item.twice_corrupted);
+        assert_eq!(sigil_trade::combined(&item).mods.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["GRANTS 1 ADDITIONAL SKILL SLOT", "+65% total Elemental Resistance", "-10% to cold resistance"]);
+        // What its base has is no other ring's.
+        assert_eq!(sigil_trade::any_jewellery(&item), None);
+        let plain = ring("Expedition", "Corrupted").read(&stats).unwrap();
+        assert!(plain.corrupted && !plain.twice_corrupted);
+        assert_eq!(sigil_trade::any_jewellery(&plain), Some("accessory.ring"));
     }
 
     #[test]

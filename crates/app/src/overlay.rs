@@ -521,34 +521,40 @@ async fn price_rare(
         // The list of mods is still on its way.
         return (None, Some(TIP_RETRY));
     }
-    let search = services.trade.as_ref().zip(stats.as_deref().and_then(|stats| Some((rare.item(stats)?, stats))));
+    let search = services.trade.as_ref().zip(stats.as_deref().and_then(|stats| Some((rare.read(stats)?, stats))));
     let Some((trade, (mut item, stats))) = search else { return (None, Some(AGAIN)) };
     // The tooltip writes the base in capitals; the trade site wants its name. A base not
     // known (misread) is not searched at all.
-    let known = crate::api::PriceApi::bases_now(&crate::config::dir())
-        .and_then(|bases| bases.keys().find(|name| name.eq_ignore_ascii_case(&item.base)).cloned());
-    let Some(base) = known else {
+    let known = crate::api::PriceApi::bases_now(&crate::config::dir()).and_then(|bases| {
+        let (name, art) = bases.iter().find(|(name, _)| name.eq_ignore_ascii_case(&item.base))?;
+        Some((name.clone(), crate::tooltip::class_of(&art.c)))
+    });
+    let Some((base, class)) = known else {
         tracing::info!(base = %item.base, "rare tooltip: base not known, no search");
         return (None, Some(AGAIN));
     };
-    item.base = base;
+    (item.base, item.class) = (base, class.to_owned());
+    let any_base = sigil_trade::any_jewellery(&item);
+    let item = sigil_trade::combined(&item);
     if let Some(wait) = hover_search_wait() {
         return (None, Some(wait));
     }
-    // Items with at least 90% of each mod that tells this one apart: what the popup's "-10%"
-    // search asks, so both show the same price.
-    let chosen: Vec<sigil_trade::ModFilter> = sigil_trade::identity(&item, stats)
-        .into_iter()
-        .map(|index| sigil_trade::ModFilter { index, min: sigil_trade::suggested_min(&item.mods[index], 0.1), max: None })
-        .collect();
-    let body = sigil_trade::build_query(&item, stats, &chosen, status);
+    // Items with at least 90% of each mod that tells this one apart: what the popup asks at
+    // "-10%" with all of them ticked (a tooltip shows no tiers to choose by).
+    let chosen: Vec<sigil_trade::ModFilter> =
+        sigil_trade::identity(&item, stats).into_iter().map(|index| sigil_trade::as_much(&item, stats, index, sigil_trade::BROAD)).collect();
+    let mut body = sigil_trade::build_query(&item, stats, &chosen, status);
+    if let Some(kind) = any_base {
+        sigil_trade::any_base(&mut body, kind);
+    }
     let mut out = price_tooltip(services, trade, league, &body, share).await;
     // Nothing listed has all of its mods: what items with all but one of them are listed
     // for. Shown as an estimate ("~"), and not filed as a search of similar items, which it
     // is not.
     let mut loose = false;
     if matches!(out, Ok((None, _)))
-        && let Some(wider) = all_but_one(&body)
+        // With under four mods, one fewer says too little.
+        && let Some(wider) = sigil_trade::all_but_one(&body, 4)
     {
         loose = true;
         // A second search: it waits for its own turn, so hovering never sends more than one
@@ -1962,8 +1968,8 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: UnboundedSender<M
     }
 }
 
-/// OCR a tooltip: the title strip first (cheap), the whole tooltip only for tablets and
-/// waystones. `title_h` is the strip's height above the black body.
+/// Read a tablet's or waystone's tooltip as a search. `title_h` is the height of its title
+/// above the black body.
 fn read_tooltip(
     ocr: &sigil_overlay_win::ocr::Ocr,
     frame: &Image,
@@ -1975,6 +1981,27 @@ fn read_tooltip(
     see_through: bool,
 ) -> Option<TipSeen> {
     let t = Instant::now();
+    let (lines, bar) = tooltip_lines(ocr, frame, (x, top, w, h), title_h, see_through)?;
+    let Some(query) = crate::tooltip::parse(&lines) else {
+        tracing::debug!(?lines, "tooltip not understood");
+        if cfg!(test) {
+            println!("  lines {lines:?}");
+        }
+        return None;
+    };
+    tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
+    Some(TipSeen { title: bar, query })
+}
+
+/// OCR a tooltip: the title strip first (cheap), the whole tooltip only for tablets and
+/// waystones. Its lines, and where its title is.
+fn tooltip_lines(
+    ocr: &sigil_overlay_win::ocr::Ocr,
+    frame: &Image,
+    (x, top, w, h): (usize, usize, usize, usize),
+    title_h: usize,
+    see_through: bool,
+) -> Option<(Vec<String>, (f32, f32, f32, f32))> {
     // What shows through a see-through tooltip is dim, its text bright: only the text is
     // left for the reader, or the window's own words behind would break the lines up.
     let crop = |x: usize, y: usize, w: usize, h: usize| {
@@ -2002,15 +2029,7 @@ fn read_tooltip(
     let body = ocr.read(&crop(x, top + title_h, w, h - title_h), w as u32, (h - title_h) as u32);
     let mut lines = header;
     lines.extend(body.iter().map(|l| l.text.clone()));
-    let Some(query) = crate::tooltip::parse(&lines) else {
-        tracing::debug!(?lines, "tooltip not understood");
-        if cfg!(test) {
-            println!("  lines {lines:?}");
-        }
-        return None;
-    };
-    tracing::debug!(?query, took = ?t.elapsed(), "tooltip read");
-    Some(TipSeen { title: bar, query })
+    Some((lines, bar))
 }
 
 /// Where the item's stack size (white digits, top left) ends: its right edge in the frame.
@@ -2377,8 +2396,10 @@ fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &Image, found: &Rare
         }
     }
     // "Corrupted" is written in red under the mods (other red may be anything).
-    if red > 60 && ocr.read(red_mask, bw as u32, bh as u32).iter().any(|l| l.text.to_ascii_lowercase().contains("corrupt")) {
-        lines.push(("Corrupted".to_owned(), lines.last().map_or(0.0, |l| l.1 + 1.0)));
+    let said = if red > 60 { ocr.read(red_mask, bw as u32, bh as u32) } else { Vec::new() };
+    if let Some(state) = said.iter().map(|l| l.text.to_ascii_lowercase()).find(|l| l.contains("corrupt")) {
+        let state = if state.contains("twice") { crate::tooltip::TWICE_CORRUPTED } else { crate::tooltip::CORRUPTED };
+        lines.push((state.to_owned(), lines.last().map_or(0.0, |l| l.1 + 1.0)));
     }
     tracing::debug!(%base, ?lines, ?unread, took = ?t.elapsed(), "rare tooltip read");
     let bottom = lines.last().map_or(by as f32, |l| by as f32 + l.1 + th as f32);
@@ -2386,6 +2407,13 @@ fn read_rare_mask(ocr: &sigil_overlay_win::ocr::Ocr, frame: &Image, found: &Rare
     let area = (tx as f32, ty as f32, tw as f32, bottom - ty as f32);
     // A rare tablet or waystone is searched like any other: by its kind and what it rolls.
     if crate::tooltip::is_map_item(std::slice::from_ref(&base)) {
+        // What a waystone gives stands in grey above its mods: all of its text is read for it.
+        // With a number of it unread there is no price, not one for what its mods do.
+        let end = (bottom as usize + th).min(frame.height);
+        let whole = || tooltip_lines(ocr, frame, (tx, ty, tw, end.checked_sub(ty)?), by - ty, true).map(|(lines, _)| lines);
+        if base.to_uppercase().contains("WAYSTONE") && let Some(all) = whole().filter(|all| crate::tooltip::names_bonuses(all)) {
+            return Some((TipSeen { title: bar, query: crate::tooltip::parse(&all)? }, area));
+        }
         let mut all = vec![base];
         all.extend(lines.into_iter().map(|l| l.0));
         // Every row must have been read, or the search would be for a lesser item.
@@ -2456,20 +2484,6 @@ fn region_hash(frame: &Image, x: usize, y: usize, w: usize, h: usize) -> u64 {
         }
     }
     hash
-}
-
-/// The same search asking for all but one of its mods, whichever: for an item nothing
-/// listed matches in full. `None` with fewer than four mods, where one fewer says too little.
-fn all_but_one(body: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut wider = body.clone();
-    let group = wider["query"]["stats"].as_array_mut()?.iter_mut().find(|g| g["type"] == "and")?;
-    let mods = group["filters"].as_array()?.len();
-    if mods < 4 {
-        return None;
-    }
-    group["type"] = serde_json::json!("count");
-    group["value"] = serde_json::json!({ "min": mods - 1 });
-    Some(wider)
 }
 
 /// When the last search started by hovering a rare began.
@@ -2973,22 +2987,6 @@ mod tests {
         assert_eq!(match_name("ORNATE FRAME", &names), None);
     }
 
-    #[test]
-    fn a_search_with_no_match_is_widened_by_one_mod() {
-        let f = |n: usize| serde_json::json!({ "query": { "stats": [
-            { "type": "count", "value": { "min": 1 }, "filters": [{ "id": "a" }, { "id": "b" }] },
-            { "type": "and", "filters": (0..n).map(|i| serde_json::json!({ "id": format!("s{i}"), "value": { "min": 1 } })).collect::<Vec<_>>() },
-        ] } });
-        let wider = super::all_but_one(&f(5)).unwrap();
-        assert_eq!(wider["query"]["stats"][1]["type"], "count");
-        assert_eq!(wider["query"]["stats"][1]["value"]["min"], 4);
-        // The "either stat" group and every bound stay as they were.
-        assert_eq!(wider["query"]["stats"][0], f(5)["query"]["stats"][0]);
-        assert_eq!(wider["query"]["stats"][1]["filters"], f(5)["query"]["stats"][1]["filters"]);
-        // Three mods: two of them say too little about a price.
-        assert!(super::all_but_one(&f(3)).is_none());
-    }
-
     /// Reads the cards of a saved capture of the uniques collection tab:
     /// `SIGIL_TEST_PNG=<file> cargo test -p sigil cards_of_a_capture -- --ignored --nocapture`.
     #[test]
@@ -3025,6 +3023,9 @@ mod tests {
                 println!("rare tip at {:?}", super::find_rare_tip(&frame));
                 let tip = super::read_rare_tip(&ocr, &frame).map(|(t, _)| t);
                 let _ = &img;
+                if let Some(map) = tip.as_ref().filter(|t| t.query.rare.is_none()) {
+                    println!("map item {:?}", map.query);
+                }
                 if let Some(rare) = tip.and_then(|t| t.query.rare) {
                     println!("rare base {:?}", rare.base);
                     for (l, y) in &rare.lines {

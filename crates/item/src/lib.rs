@@ -493,6 +493,14 @@ fn parse_text(text: &str) -> Result<Item, ParseError> {
             }
         }
     }
+    // The game puts a word before the base's name while there is no other name to put it in.
+    if item.rarity == Some(Rarity::Normal) || item.unidentified {
+        for word in ["Superior ", "Exceptional "] {
+            if let Some(base) = item.base.strip_prefix(word) {
+                item.base = base.to_owned();
+            }
+        }
+    }
     Ok(item)
 }
 
@@ -832,6 +840,18 @@ mod tests {
         assert_eq!(strip_ranges("1.5(1.2-1.8)% of Damage"), "1.5% of Damage");
         assert_eq!(strip_ranges("Grants (augmented) 5"), "Grants (augmented) 5");
         assert_eq!(strip_ranges("Gain 5 (Level 3)"), "Gain 5 (Level 3)");
+    }
+
+    #[test]
+    fn a_base_is_named_without_the_word_before_it() {
+        // As a player reported it: "Unknown item base type".
+        let reported = parse("Item Class: Two Hand Swords\nRarity: Normal\nExceptional Regalia Longsword\n--------\nQuality: +22% (augmented)\nPhysical Damage: 77-127 (augmented)\n--------\nItem Level: 82\n").unwrap();
+        assert_eq!((reported.base.as_str(), reported.quality), ("Regalia Longsword", Some(22)));
+        let unknown = parse("Item Class: Rings\nRarity: Rare\nSuperior Sapphire Ring\n--------\nItem Level: 54\n--------\nUnidentified\n").unwrap();
+        assert_eq!(unknown.base, "Sapphire Ring");
+        // Names of their own, not a word before one.
+        assert_eq!(parse("Item Class: Rings\nRarity: Rare\nX\nSuperior Ring\n").unwrap().base, "Superior Ring");
+        assert_eq!(parse("Item Class: Stackable Currency\nRarity: Currency\nExceptional Verisium\n--------\nStack Size: 1/20\n").unwrap().base, "Exceptional Verisium");
     }
 
     #[test]

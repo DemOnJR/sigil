@@ -7,9 +7,9 @@ fn main() {
     for i in 0..12 {
         let t = Instant::now();
         match sigil_overlay_win::capture_game() {
-            Some(mut frame) if sigil_overlay_win::is_game_foreground() => {
+            Some(frame) if sigil_overlay_win::is_game_foreground() => {
                 let elapsed = t.elapsed();
-                let mut rgba = std::mem::take(&mut frame.bgra);
+                let mut rgba = frame.bgra.to_vec();
                 for px in rgba.chunks_exact_mut(4) {
                     px.swap(0, 2);
                     px[3] = 255;

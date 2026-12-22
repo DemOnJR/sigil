@@ -28,6 +28,9 @@ pub const BUILD: &str = match option_env!("SIGIL_BUILD") {
 const DEFAULT_BASE: &str = "https://github.com/DemOnJR/sigil/releases";
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
+/// The new exe may take this long on a slow or busy link, as long as it keeps coming.
+const DOWNLOAD_AT_MOST: Duration = Duration::from_secs(30 * 60);
+const STALLED_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -52,6 +55,17 @@ static STATE: Mutex<State> = Mutex::new(State { status: Status::Idle, last_check
 static AUTO: AtomicBool = AtomicBool::new(true);
 static MANUAL: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
+/// The version downloaded and handed to `on_ready`, which has yet to be installed.
+static STAGED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What a check calls for.
+enum Outcome {
+    Nothing,
+    /// A verified exe to swap in.
+    Ready(PathBuf),
+    /// The newest build is already waiting to be swapped in.
+    Waiting,
+}
 
 pub fn status() -> Status {
     STATE.lock().unwrap().status.clone()
@@ -152,11 +166,12 @@ pub fn start(rt: &tokio::runtime::Handle, on_ready: impl Fn(PathBuf) + Send + Sy
             let outcome = cycle(&client, &base, &mut etag, &mut latest, manual).await;
             STATE.lock().unwrap().last_check = Some(SystemTime::now());
             match outcome {
-                Ok(Some(path)) => {
+                Ok(Outcome::Ready(path)) => {
                     set_status(Status::Restarting);
                     on_ready(path);
                 }
-                Ok(None) => {
+                Ok(Outcome::Waiting) => set_status(Status::Restarting),
+                Ok(Outcome::Nothing) => {
                     let pending = latest.as_ref().filter(|l| newer(&l.version, BUILD));
                     set_status(match pending {
                         Some(l) => Status::Available(l.version.clone()),
@@ -173,14 +188,14 @@ pub fn start(rt: &tokio::runtime::Handle, on_ready: impl Fn(PathBuf) + Send + Sy
 }
 
 /// One check: fetch latest.json, and if it names a newer build (and updating is allowed) download
-/// and verify it. `Ok(Some(path))` = a verified exe is ready to swap in.
+/// and verify it.
 async fn cycle(
     client: &reqwest::Client,
     base: &str,
     etag: &mut Option<String>,
     latest: &mut Option<Latest>,
     manual: bool,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Outcome> {
     let url = format!("{base}/latest/download/latest.json");
     let mut req = client.get(&url);
     if let (Some(tag), true) = (etag.as_deref(), latest.is_some()) {
@@ -191,29 +206,45 @@ async fn cycle(
         tracing::info!("updater: latest.json not modified");
     } else {
         let resp = resp.error_for_status()?;
-        *etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let tag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let body = resp.text().await?;
         *latest = Some(serde_json::from_str(&body)?);
+        // Only now: the tag of a body that never arrived would keep the older one for good.
+        *etag = tag;
     }
-    let Some(remote) = latest.clone() else { return Ok(None) };
+    let Some(remote) = latest.clone() else { return Ok(Outcome::Nothing) };
     tracing::info!(current = BUILD, latest = %remote.version, "updater: checked");
     if !newer(&remote.version, BUILD) {
-        return Ok(None);
+        return Ok(Outcome::Nothing);
     }
     if !AUTO.load(Ordering::Relaxed) && !manual {
         tracing::info!(latest = %remote.version, "updater: newer build available, automatic updates are off");
-        return Ok(None);
+        return Ok(Outcome::Nothing);
     }
     anyhow::ensure!(
         !remote.version.is_empty() && remote.version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
         "unexpected version string"
     );
-    set_status(Status::Downloading);
     let target = staged_path()?;
-    download(client, &format!("{base}/download/build-{}/sigil.exe", remote.version), &target, &remote).await.inspect_err(|_| {
-        std::fs::remove_file(&target).ok();
-    })?;
-    Ok(Some(target))
+    if STAGED.lock().unwrap().as_deref() == Some(remote.version.as_str()) && target.exists() {
+        return Ok(Outcome::Waiting);
+    }
+    set_status(Status::Downloading);
+    // The exe gets the name it is installed from only after it has been verified.
+    let part = sibling(&std::env::current_exe()?, ".part");
+    let url = format!("{base}/download/build-{}/sigil.exe", remote.version);
+    let fetched = async {
+        download(client, &url, &part, &remote).await?;
+        std::fs::rename(&part, &target)?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(err) = fetched {
+        std::fs::remove_file(&part).ok();
+        return Err(err);
+    }
+    *STAGED.lock().unwrap() = Some(remote.version);
+    Ok(Outcome::Ready(target))
 }
 
 fn staged_path() -> anyhow::Result<PathBuf> {
@@ -231,17 +262,19 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 async fn download(client: &reqwest::Client, url: &str, target: &Path, expect: &Latest) -> anyhow::Result<()> {
     use std::io::Write;
     tracing::info!(%url, size = expect.size, "updater: downloading");
-    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let request = client.get(url).timeout(DOWNLOAD_AT_MOST).send();
+    let mut resp = tokio::time::timeout(STALLED_AFTER, request).await??.error_for_status()?;
     let mut file = std::fs::File::create(target)?;
     let mut hasher = Sha256::new();
     let mut written = 0u64;
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(STALLED_AFTER, resp.chunk()).await?? {
         written += chunk.len() as u64;
         anyhow::ensure!(written <= expect.size, "download is larger than announced");
         hasher.update(&chunk);
         file.write_all(&chunk)?;
     }
-    file.flush()?;
+    // On the disk before it can take the running exe's place.
+    file.sync_all()?;
     drop(file);
     anyhow::ensure!(written == expect.size, "size mismatch: got {written}, expected {}", expect.size);
     let digest = hex(&hasher.finalize());
@@ -286,13 +319,15 @@ pub fn install(staged: &Path) -> anyhow::Result<()> {
 /// Called after a failed [`install`] so the settings window shows why.
 pub fn install_failed(err: &anyhow::Error) {
     tracing::warn!(%err, "updater: install failed, keeping the running build");
+    // The next check downloads it again.
+    *STAGED.lock().unwrap() = None;
     set_status(Status::Failed(err.to_string()));
 }
 
 /// First thing at startup: the leftovers of an update.
 pub fn clean_leftovers() {
     let Ok(exe) = std::env::current_exe() else { return };
-    for suffix in [".old", ".new"] {
+    for suffix in [".old", ".new", ".part"] {
         let path = sibling(&exe, suffix);
         if path.exists() {
             match std::fs::remove_file(&path) {

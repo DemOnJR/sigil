@@ -3,9 +3,9 @@
 //! config.toml at once; shortcuts are re-registered at once (click one, press the keys).
 
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, PathBuilder,
-    Render, SharedString, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px,
-    rgb, size,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, PathBuilder,
+    Render, RetainAllImageCache, SharedString, Subscription, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div,
+    fill, point, prelude::*, px, rgb, size,
 };
 
 use crate::Services;
@@ -38,6 +38,10 @@ pub struct SettingsView {
     /// Pictures of the Divine, Exalted and Chaos Orbs, once loaded.
     orbs: [Option<std::path::PathBuf>; 3],
     _orbs_task: Option<gpui::Task<()>>,
+    /// Those pictures decoded, let go with the window.
+    pictures: Entity<RetainAllImageCache>,
+    /// Ends a recording when another window comes to the front.
+    _activation: Subscription,
 }
 
 /// The sidebar's sections.
@@ -117,6 +121,13 @@ pub fn open(
                     .ok();
                 }
             });
+            // Going back to the game in the middle of a recording must not leave it without
+            // its shortcuts.
+            let activation = cx.observe_window_activation(window, |v: &mut SettingsView, window, cx| {
+                if !window.is_window_active() {
+                    v.end_recording(cx);
+                }
+            });
             SettingsView {
                 focus,
                 recording: None,
@@ -128,6 +139,8 @@ pub fn open(
                 scroll: gpui::ScrollHandle::new(),
                 orbs: [None, None, None],
                 _orbs_task: Some(orbs_task),
+                pictures: RetainAllImageCache::new(cx),
+                _activation: activation,
             }
         })
     });
@@ -145,12 +158,27 @@ pub fn reapply(cx: &mut App) -> Vec<String> {
 }
 
 impl SettingsView {
+    /// Whether the player is choosing a shortcut right now.
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
     fn start_recording(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         // Release every shortcut so the keys reach this window instead of triggering actions.
         cx.update_global::<Hotkeys, _>(|hotkeys, _| hotkeys.suspend());
         self.recording = Some(action);
         self.notice = Some(("Press the new key combination · Esc cancels · Backspace clears".into(), false));
         window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Leave a recording without a new key: the shortcuts released for it are taken again.
+    fn end_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.take().is_none() {
+            return;
+        }
+        let problems = reapply(cx);
+        self.notice = (!problems.is_empty()).then(|| (problems.join("\n").into(), true));
         cx.notify();
     }
 
@@ -737,6 +765,10 @@ impl SettingsView {
             .child(section_icon(section, on))
             .child(section.label())
             .on_click(cx.listener(move |this, _, _, cx| {
+                // The chip waiting for keys is not on the other page.
+                if this.section != section {
+                    this.end_recording(cx);
+                }
                 this.section = section;
                 this.league_open = false;
                 this.status_open = false;
@@ -980,6 +1012,7 @@ impl Render for SettingsView {
             }));
         let pane = div().relative().flex_1().min_w(px(0.)).min_h(px(0.)).child(pane).child(crate::panel::scrollbar(self.scroll.clone()));
         div()
+            .image_cache(self.pictures.clone())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()

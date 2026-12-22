@@ -14,12 +14,12 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Bounds, Context, ScrollHandle, StyledImage, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Task, Window, canvas,
+    App, Bounds, Context, Entity, RetainAllImageCache, ScrollHandle, StyledImage, Subscription, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Task, Window, canvas,
     div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use sigil_item::{Affix, Item, ModKind, Rarity};
 use sigil_proto::{History, Point, Price, Tier, item_id};
-use sigil_trade::{Estimate, ModFilter, PriceCheck, TradeStatus, currency_name, estimate, suggested_min};
+use sigil_trade::{Estimate, Listing, ModFilter, PriceCheck, TradeStatus, currency_name, estimate, suggested_min};
 
 use crate::Services;
 
@@ -106,7 +106,8 @@ enum SortKey {
 }
 
 /// Add the exalted value of every currency in `currencies` missing from `rates`,
-/// from the (cached) Sigil price API.
+/// from the (cached) Sigil price API. A currency the API could not be asked about stays
+/// missing, so that it is asked for again.
 async fn add_rates(
     api: &crate::api::PriceApi,
     league: &str,
@@ -114,30 +115,28 @@ async fn add_rates(
     rates: &mut HashMap<String, Option<f64>>,
 ) {
     rates.entry("exalted".into()).or_insert(Some(1.0));
-    for currency in currencies.into_iter().chain(["divine".to_owned()]) {
+    // Each once: an API that does not answer is not asked again for every listing.
+    let mut wanted: Vec<String> = currencies.into_iter().chain(["divine".to_owned()]).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    for currency in wanted {
         if rates.contains_key(&currency) {
             continue;
         }
-        let rate = match currency_name(&currency) {
-            Some(name) => api.price(league, item_id(name)).await.ok().flatten().map(|p| f64::from(p.exalted)),
-            None => None,
+        let Some(name) = currency_name(&currency) else {
+            rates.insert(currency, None);
+            continue;
         };
-        rates.insert(currency, rate);
+        if let Ok(price) = api.price(league, item_id(name)).await {
+            rates.insert(currency, price.map(|p| f64::from(p.exalted)));
+        }
     }
 }
 
-/// A receiver that changes whenever another window comes to the front. The WinEvent hook
-/// behind it is installed once, on first use.
-fn foreground_changes() -> tokio::sync::watch::Receiver<u64> {
-    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
-    CHANGES
-        .get_or_init(|| {
-            let (tx, _) = tokio::sync::watch::channel(0u64);
-            let hook_tx = tx.clone();
-            sigil_overlay_win::watch_foreground(move || hook_tx.send_modify(|n| *n = n.wrapping_add(1)));
-            tx
-        })
-        .subscribe()
+/// Whether the currency of every listing has been answered for: only then is the estimate
+/// made from all the prices it should be.
+fn all_rated(listings: &[Listing], rates: &HashMap<String, Option<f64>>) -> bool {
+    listings.iter().all(|l| rates.contains_key(&l.currency))
 }
 
 /// Min field text per mod for a mode (empty for mods without numbers and for Any).
@@ -154,6 +153,9 @@ const FILTER_MAX: usize = 40;
 
 /// Whether a target has every word typed in the box: in its text, its lord or what is used.
 fn target_matches(t: &crate::upgrade::Target, filter: &str) -> bool {
+    if filter.trim().is_empty() {
+        return true;
+    }
     let hay = format!("{} {} {}", t.text, t.lord.as_deref().unwrap_or(""), t.steps.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ")).to_lowercase();
     filter.to_lowercase().split_whitespace().all(|word| hay.contains(word))
 }
@@ -228,6 +230,33 @@ fn placed() -> Option<(i32, i32)> {
 
 pub fn set_placed(at: Option<(i32, i32)>) {
     *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = at;
+}
+
+/// Move the popup with the mouse; where it is dropped is where it opens from then on.
+fn drag_popup(hwnd: sigil_overlay_win::RawHwnd, cx: &mut App) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    sigil_overlay_win::drag_window(hwnd, move |at| {
+        tx.send(at).ok();
+    });
+    // A drag that did not move the window drops the sender: nothing is saved.
+    cx.spawn(async move |cx| {
+        let Ok(at) = rx.await else { return };
+        set_placed(Some(at));
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                s.0.popup_at = Some([at.0, at.1]);
+                s.0.save();
+            })
+        });
+    })
+    .detach();
+}
+
+/// Give Escape back to the game.
+fn release_escape(cx: &mut App) {
+    if cx.has_global::<crate::hotkeys::Hotkeys>() {
+        cx.global_mut::<crate::hotkeys::Hotkeys>().set_escape(false);
+    }
 }
 
 /// Add pasted text to a one-line field of at most `max` characters: line breaks and tabs
@@ -375,10 +404,18 @@ pub struct Panel {
     hwnd: Option<sigil_overlay_win::RawHwnd>,
     /// Wakes only when another window comes to the front (WinEvent hook, no polling).
     _watch: Task<()>,
-    /// Re-renders once a minute so the freshness dot ages while the popup is open.
+    /// Re-renders once a minute so the freshness dot ages while the popup is on screen.
     _ticker: Task<()>,
-    /// Closes the popup on Escape where the key could not be made a shortcut.
-    _escape: Task<()>,
+    /// Closes the popup on Escape while the key could not be made a shortcut.
+    escape_watch: Option<Task<()>>,
+    /// Closes a popup that has stayed hidden for `HIDDEN_FOR`.
+    _idle: Option<Task<()>>,
+    /// Gives Escape back however the window is closed (Alt+F4 too).
+    _release: Subscription,
+    /// The pictures this item's popup has shown, let go with it.
+    pictures: Entity<RetainAllImageCache>,
+    /// A problem report on its way: the answer belongs to this item's popup only.
+    _report_task: Option<Task<()>>,
 }
 
 pub const PANEL_W: f32 = 420.;
@@ -430,7 +467,7 @@ fn now() -> u64 {
 }
 
 impl Panel {
-    pub fn new(mut item: Item, services: Services, anchor: Option<Anchor>, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut item: Item, services: Services, anchor: Option<Anchor>, at: Option<(i32, i32)>, cx: &mut Context<Self>) -> Self {
         // A magic item's name wraps its base type: find the base before the first search
         // (from the base list on disk; the card's picture task refreshes it).
         if let Some(bases) = crate::api::PriceApi::bases_now(&crate::config::dir()) {
@@ -439,6 +476,7 @@ impl Panel {
         let league = services.league();
         let id = item.price_id();
         let stats = services.stats.get();
+        let stats = stats.as_deref();
 
         // Uniques are found by name, with their own mods to compare rolls: no totals.
         let folded = if item.priced_by_name() || item.rarity == Some(Rarity::Unique) {
@@ -518,50 +556,19 @@ impl Panel {
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                // A hidden popup is repainted when it is shown again.
+                let alive = this.update(cx, |p: &mut Panel, cx| {
+                    if !p.hidden {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
         });
 
-        // Escape is normally a shortcut held while the popup is up (`sync_visibility`). Should
-        // another program hold it, the key's state is watched instead: the game then gets
-        // the press as well.
-        let escape = cx.spawn(async move |this, cx| {
-            // A press from before the popup came up is not for it.
-            let mut was_down = true;
-            sigil_overlay_win::escape_down();
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                // The popup was dragged and dropped: it opens there from now on.
-                if let Some(at) = sigil_overlay_win::take_drop() {
-                    set_placed(Some(at));
-                    cx.update(|cx| {
-                        cx.update_global::<crate::settings::Settings, _>(|s, _| {
-                            s.0.popup_at = Some([at.0, at.1]);
-                            s.0.save();
-                        })
-                    });
-                }
-                let down = sigil_overlay_win::escape_down();
-                let pressed = down && !was_down;
-                was_down = down;
-                let Ok(close) = this.update(cx, |p: &mut Panel, cx| {
-                    let ours = cx.has_global::<crate::hotkeys::Hotkeys>() && cx.global::<crate::hotkeys::Hotkeys>().escape_taken();
-                    // While a field is typed in, Escape leaves the field (see `on_key`).
-                    (pressed && !ours && !p.pinned && !p.hidden && !p.typing()).then_some(p.hwnd).flatten()
-                }) else {
-                    break;
-                };
-                if let Some(hwnd) = close {
-                    tracing::debug!("escape pressed: closing the price popup");
-                    sigil_overlay_win::close_window(hwnd);
-                    break;
-                }
-            }
-        });
-
-        let mut changes = foreground_changes();
+        let mut changes = crate::front::changes();
         let watch = cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
                 if this.update(cx, |p, cx| p.sync_visibility(cx)).is_err() {
@@ -578,7 +585,7 @@ impl Panel {
             hidden: false,
             hwnd: None,
             _watch: watch,
-            at: sigil_overlay_win::cursor_pos(),
+            at,
             item,
             search,
             folded,
@@ -659,7 +666,11 @@ impl Panel {
             at_kept: None,
             _upgrade_task: None,
             _ticker: ticker,
-            _escape: escape,
+            escape_watch: None,
+            _idle: None,
+            _release: cx.on_release(|_, cx| release_escape(cx)),
+            pictures: RetainAllImageCache::new(cx),
+            _report_task: None,
         };
         panel.load_socket_icons(cx);
         panel.load_picture(cx);
@@ -673,19 +684,19 @@ impl Panel {
     }
 
     /// Show another item in the same popup window (resized and placed again for it).
-    pub fn replace(&mut self, item: Item, services: Services, anchor: Option<Anchor>, cx: &mut Context<Self>) {
-        let (pinned, hwnd) = (self.pinned, self.hwnd);
-        *self = Panel::new(item, services, anchor, cx);
-        // The caller raises the window again; the pin survives a new Alt+E.
+    pub fn replace(&mut self, item: Item, services: Services, anchor: Option<Anchor>, at: Option<(i32, i32)>, cx: &mut Context<Self>) {
+        let pinned = self.pinned;
+        *self = Panel::new(item, services, anchor, at, cx);
+        // The caller raises the window again; the pin survives a new Alt+E. The next render
+        // learns the window again and, the caller being done with it, syncs its visibility.
         self.pinned = pinned;
-        self.hwnd = hwnd;
         cx.notify();
     }
 
     /// Unpinned, the popup is only on screen while the game (or the popup) is in front:
     /// alt-tab, a minimised game or the desktop hide it; the game coming back shows it.
     /// Clicking the popup never takes focus from the game, so it doesn't hide it.
-    fn sync_visibility(&mut self, cx: &mut gpui::App) {
+    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
         let Some(hwnd) = self.hwnd else { return };
         let show = self.pinned
             || sigil_overlay_win::is_game_foreground()
@@ -693,13 +704,91 @@ impl Panel {
         if show && self.hidden {
             sigil_overlay_win::raise_overlay(hwnd);
             self.hidden = false;
+            self._idle = None;
+            // The ticker leaves a hidden popup alone: its ages are brought up to date here.
+            cx.notify();
         } else if !show && !self.hidden {
             sigil_overlay_win::hide_window(hwnd);
             self.hidden = true;
+            // Hidden this long, the player has left the game: the window is closed, so that
+            // what it holds can be let go.
+            self._idle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HIDDEN_FOR).await;
+                this.update(cx, |p: &mut Panel, cx| {
+                    // A problem report being written is not thrown away.
+                    if p.report.as_ref().is_none_or(|text| text.trim().is_empty()) {
+                        p.close(cx);
+                    }
+                })
+                .ok();
+            }));
         }
         // Escape closes the popup while it is up beside the game; a pinned one stays.
+        let wanted = show && !self.pinned;
+        let mut taken = false;
         if cx.has_global::<crate::hotkeys::Hotkeys>() {
-            cx.global_mut::<crate::hotkeys::Hotkeys>().set_escape(show && !self.pinned);
+            let hotkeys = cx.global_mut::<crate::hotkeys::Hotkeys>();
+            hotkeys.set_escape(wanted);
+            taken = hotkeys.escape_taken();
+        }
+        if !wanted || taken {
+            self.escape_watch = None;
+        } else if self.escape_watch.is_none() {
+            self.escape_watch = Some(Self::watch_escape(cx));
+        }
+    }
+
+    /// Escape is normally a shortcut held while the popup is up (`sync_visibility`). While it
+    /// is not ours (another program holds it), the key's state is watched instead: the game
+    /// then gets the press as well.
+    fn watch_escape(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            // A press from before the popup came up is not for it.
+            let mut was_down = true;
+            sigil_overlay_win::escape_down();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let down = sigil_overlay_win::escape_down();
+                let pressed = down && !was_down;
+                was_down = down;
+                let watching = this.update(cx, |p: &mut Panel, cx| {
+                    // The shortcut can be registered a moment after this began: it then does
+                    // the closing.
+                    if cx.has_global::<crate::hotkeys::Hotkeys>() && cx.global::<crate::hotkeys::Hotkeys>().escape_taken() {
+                        p.escape_watch = None;
+                        return false;
+                    }
+                    // While a field is typed in, Escape leaves the field (see `on_key`).
+                    if !pressed || p.typing() {
+                        return true;
+                    }
+                    tracing::debug!("escape pressed: closing the price popup");
+                    p.close(cx);
+                    false
+                });
+                if !watching.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Close the popup's window from the popup's own tasks, which have no `Window` at hand.
+    fn close(&self, cx: &mut App) {
+        release_escape(cx);
+        if let Some(hwnd) = self.hwnd {
+            sigil_overlay_win::close_window(hwnd);
+        }
+    }
+
+    /// Stop waiting for whatever is still being fetched: its answer belongs to the search it
+    /// was asked for, not to the next one.
+    fn drop_pending(&mut self) {
+        self._search_task = None;
+        self.more_task = None;
+        self.row_note = None;
+        if matches!(self.trade, Load::Loading) {
+            self.trade = Load::Skipped;
         }
     }
 
@@ -726,7 +815,7 @@ impl Panel {
     /// The shared-check key of the search the popup would run now.
     fn check_key(&self) -> Option<String> {
         let stats = self.services.stats.get()?;
-        Some(sigil_trade::check_key(&self.league, &self.query(stats)))
+        Some(sigil_trade::check_key(&self.league, &self.query(&stats)))
     }
 
     /// Keep the popup's choices for the next item: the mode, the listing type, how new and
@@ -756,11 +845,7 @@ impl Panel {
         sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
         sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
         if let Some((id, _)) = &self.with_target {
-            let filter = serde_json::json!({ "id": id });
-            match query["query"].get_mut("stats").and_then(|s| s.get_mut(0)).and_then(|s| s.get_mut("filters")).and_then(serde_json::Value::as_array_mut) {
-                Some(filters) => filters.push(filter),
-                None => query["query"]["stats"] = serde_json::json!([{ "type": "and", "filters": [filter] }]),
-            }
+            sigil_trade::and_filters(&mut query).push(serde_json::json!({ "id": id }));
         }
         query
     }
@@ -790,7 +875,7 @@ impl Panel {
             return None;
         }
         let stats = self.services.stats.get()?;
-        sigil_trade::band_key(&self.league, &self.folded, stats, &sigil_trade::identity(&self.folded, stats))
+        sigil_trade::band_key(&self.league, &self.folded, &stats, &sigil_trade::identity(&self.folded, &stats))
     }
 
     /// Whether the search about to run prices this item itself: the opening mods at Exact or
@@ -809,6 +894,13 @@ impl Panel {
     /// Show another user's search from the API if there is one from the last hour; otherwise
     /// search live. Never touches the trade site on a hit.
     fn search_shared_first(&mut self, cx: &mut Context<Self>) {
+        // Nothing of the search before may stay on screen or still arrive.
+        self.drop_pending();
+        self.shared = None;
+        self.similar = None;
+        self.held = None;
+        self.retry_at = None;
+        self._countdown = None;
         let Some(key) = self.check_key() else {
             self.search(cx);
             return;
@@ -825,7 +917,7 @@ impl Panel {
         let (league, s) = (self.league.clone(), self.services.clone());
         let band = self.band_key();
         if let Some(stats) = self.services.stats.get() {
-            let text = sigil_trade::band_text(&self.league, &self.folded, stats, &sigil_trade::identity(&self.folded, stats));
+            let text = sigil_trade::band_text(&self.league, &self.folded, &stats, &sigil_trade::identity(&self.folded, &stats));
             let mods: Vec<String> = self.search.mods.iter().map(|m| format!("{:?} {}", m.kind, m.text)).collect();
             tracing::debug!(base = %self.item.base, ?band, ?text, ?mods, "price check band");
         }
@@ -903,11 +995,12 @@ impl Panel {
         if matches!(self.trade, Load::Loading) {
             return;
         }
+        self.drop_pending();
         let Some(client) = self.services.trade.clone() else {
             self.trade = Load::Failed("trade search is off in Settings".into());
             return;
         };
-        let Some(stats) = self.services.stats.get().cloned() else {
+        let Some(stats) = self.services.stats.get() else {
             self.trade = Load::Failed("trade stat list still loading, try Search again".into());
             return;
         };
@@ -937,40 +1030,47 @@ impl Panel {
         self.dirty = false;
         self.retry_at = None;
         self._countdown = None;
-        self.more_task = None;
-        self.row_note = None;
         self._search_task = Some(cx.spawn(async move |this, cx| {
+            // The result is kept and shared from the network thread: a popup closed or
+            // replaced before the answer comes loses neither.
             let result = s
                 .run(async move {
                     let check = client.price_check_query(&league, &query).await?;
                     let mut rates = HashMap::new();
                     let currencies: Vec<String> = check.listings.iter().map(|l| l.currency.clone()).collect();
                     add_rates(&api, &league, currencies, &mut rates).await;
-                    Ok::<_, sigil_trade::TradeError>((check, rates))
+                    // With a rate missing the estimate is off: it is then neither kept nor shared.
+                    let complete = all_rated(&check.listings, &rates);
+                    if complete {
+                        remember(&key, &check, &rates);
+                    }
+                    let view = TradeView::new(check, rates);
+                    // Share the summary (prices and a count, nothing about sellers) so the
+                    // next player with this search doesn't need the trade site.
+                    let converted = view.estimate.is_some() || view.check.total == 0;
+                    if share && complete && converted {
+                        let prices: Vec<f64> = view.exalted.iter().flatten().copied().collect();
+                        let report = crate::api::CheckReport::of(view.estimate.map(|e| e.value), view.check.total, &prices);
+                        let (api, league, key) = (api.clone(), league.clone(), key.clone());
+                        // On its own, so the listings are not held back until it is sent.
+                        tokio::spawn(async move {
+                            api.report_check(&league, &key, &report).await;
+                            if let Some(band) = band {
+                                api.report_similar(&league, &band, &report).await;
+                            }
+                        });
+                    }
+                    Ok::<_, sigil_trade::TradeError>((key, view))
                 })
                 .await;
             this.update(cx, |p, cx| {
                 p.trade = match result {
-                    Some(Ok((check, rates))) => {
-                        remember(&key, &check, &rates);
-                        p.shown_key = Some(key.clone());
-                        let view = TradeView::new(check, rates);
-                        // Share the summary (prices and a count, nothing about sellers) so the
-                        // next player with this search doesn't need the trade site.
-                        if let (Some(at), Some(e)) = (p.at, view.estimate) {
+                    Some(Ok((key, view))) => {
+                        p.shown_key = Some(key);
+                        if let (Some(at), Some(e)) = (p.at, view.estimate)
+                            && all_rated(&view.check.listings, &view.rates)
+                        {
                             crate::overlay::pin_checked(at, e.value);
-                        }
-                        let converted = view.estimate.is_some() || view.check.total == 0;
-                        if share && converted {
-                            let prices: Vec<f64> = view.exalted.iter().flatten().copied().collect();
-                            let report = crate::api::CheckReport::of(view.estimate.map(|e| e.value), view.check.total, &prices);
-                            let (api, league) = (p.services.api.clone(), p.league.clone());
-                            p.services.rt.spawn(async move {
-                                api.report_check(&league, &key, &report).await;
-                                if let Some(band) = band {
-                                    api.report_similar(&league, &band, &report).await;
-                                }
-                            });
                         }
                         Load::Ready(view)
                     }
@@ -1004,7 +1104,8 @@ impl Panel {
             let result = s
                 .run(async move {
                     let more = client.fetch_more(&check).await?;
-                    let currencies: Vec<String> = more.iter().map(|l| l.currency.clone()).collect();
+                    // The listings already shown too: a rate that could not be had is asked for again.
+                    let currencies: Vec<String> = check.listings.iter().chain(&more).map(|l| l.currency.clone()).collect();
                     add_rates(&api, &league, currencies, &mut rates).await;
                     Ok::<_, sigil_trade::TradeError>((more, rates))
                 })
@@ -1013,9 +1114,17 @@ impl Panel {
                 p.more_task = None;
                 match (result, &mut p.trade) {
                     (Some(Ok((more, rates))), Load::Ready(view)) => {
+                        let had_all = all_rated(&view.check.listings, &view.rates);
                         view.check.listings.extend(more);
                         view.rates = rates;
                         view.reprice();
+                        // The price did not go on its slot while a rate was missing.
+                        if let (Some(at), Some(e)) = (p.at, view.estimate)
+                            && !had_all
+                            && all_rated(&view.check.listings, &view.rates)
+                        {
+                            crate::overlay::pin_checked(at, e.value);
+                        }
                     }
                     (Some(Err(e)), _) => tracing::warn!(%e, "could not load more listings"),
                     _ => {}
@@ -1231,6 +1340,7 @@ impl Panel {
             if let Some((ways, icons, sample)) = found {
                 this.update(cx, |p, cx| {
                     let stats = p.services.stats.get();
+                    let stats = stats.as_deref();
                     let item = &p.item;
                     let stat_of = |text: &str| {
                         let template = crate::upgrade::stat_template(text);
@@ -1304,6 +1414,9 @@ impl Panel {
                         cx.stop_propagation();
                         if can_open {
                             p.upgrade_open = !p.upgrade_open;
+                            if !p.upgrade_open {
+                                p.stop_filter();
+                            }
                             UPGRADE_OPEN.store(p.upgrade_open, std::sync::atomic::Ordering::Relaxed);
                             cx.notify();
                         }
@@ -1626,6 +1739,9 @@ impl Panel {
         self.selected = self.editing != Some((row, is_max)) || !self.selected;
         self.selected &= self.field_mut(row, is_max).is_some_and(|t| !t.is_empty());
         self.editing = Some((row, is_max));
+        // The keys are the field's now, not the modifier search box's.
+        self.filtering = false;
+        self.filter_selected = false;
         window.focus(&self.focus, cx);
         if let Some(h) = self.hwnd {
             sigil_overlay_win::focus_window(h);
@@ -1659,14 +1775,27 @@ impl Panel {
         cx.notify();
     }
 
-    /// Stop typing there (what was typed stays) and hand the keyboard back to the game.
+    /// Stop typing there (what was typed stays) and hand the keyboard back.
     fn stop_filter(&mut self) {
         self.filter_selected = false;
         if std::mem::take(&mut self.filtering) {
-            if let Some(game) = sigil_overlay_win::game_window() {
-                sigil_overlay_win::focus_window(game);
-            }
+            self.hand_back();
         }
+    }
+
+    /// The keyboard goes back to the game, unless the popup has something else to type in.
+    fn hand_back(&self) {
+        if !self.typing()
+            && let Some(game) = sigil_overlay_win::game_window()
+        {
+            sigil_overlay_win::focus_window(game);
+        }
+    }
+
+    /// Whether the keys are for the problem report: a field clicked while it is being written
+    /// has them until it is left.
+    fn reporting(&self) -> bool {
+        self.report.is_some() && self.editing.is_none() && !self.filtering
     }
 
     /// Whether a field of the popup has the keyboard.
@@ -1674,23 +1803,36 @@ impl Panel {
         self.editing.is_some() || self.report.is_some() || self.filtering
     }
 
-    /// Leave the field being typed in and hand the keyboard back to the game.
+    /// Leave the field being typed in, or, when there is none, give up the problem report.
     pub fn cancel_typing(&mut self, cx: &mut Context<Self>) {
-        self.stop_editing();
-        self.stop_filter();
-        if self.report.take().is_some() {
-            if let Some(game) = sigil_overlay_win::game_window() {
-                sigil_overlay_win::focus_window(game);
-            }
+        if self.reporting() {
+            self.close_report();
+        } else {
+            self.stop_editing();
+            self.stop_filter();
         }
         cx.notify();
     }
 
-    /// Open the box for a problem report; the popup takes the keyboard.
+    fn close_report(&mut self) {
+        if self.report.take().is_some() {
+            self.hand_back();
+        }
+    }
+
+    /// Open the box for a problem report.
     fn start_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_editing();
+        // The answer to an earlier report must not close this new one.
+        self._report_task = None;
         self.report = Some(String::new());
         self.report_state = ReportState::Idle;
+        self.type_report(window, cx);
+    }
+
+    /// Type in the problem report (on); the popup takes the keyboard.
+    fn type_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_editing();
+        self.stop_filter();
         window.focus(&self.focus, cx);
         if let Some(h) = self.hwnd {
             sigil_overlay_win::focus_window(h);
@@ -1701,6 +1843,10 @@ impl Panel {
     /// Send what was written, with the item's text and what the popup shows. Nothing about
     /// the player goes with it.
     fn send_report(&mut self, cx: &mut Context<Self>) {
+        // Enter held down asks for it again and again.
+        if self.report_state == ReportState::Sending {
+            return;
+        }
         let Some(message) = self.report.as_ref().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else { return };
         let trade = match &self.trade {
             Load::Loading => "searching".to_owned(),
@@ -1728,22 +1874,28 @@ impl Panel {
         });
         self.report_state = ReportState::Sending;
         let api = self.services.api.clone();
-        let sending = self.services.rt.spawn(async move { api.report_problem(&body).await });
-        cx.spawn(async move |this, cx| {
+        let sending = self.services.rt.spawn(async move {
+            let result = api.report_problem(&body).await;
+            // The popup may be gone by the time the answer comes: a failure is still noted.
+            if let Err(why) = &result {
+                tracing::warn!(%why, "problem report not sent");
+            }
+            result
+        });
+        self._report_task = Some(cx.spawn(async move |this, cx| {
             let result = sending.await.unwrap_or_else(|_| Err("the report was not sent".into()));
             this.update(cx, |p, cx| {
                 match result {
                     Ok(()) => {
                         p.report_state = ReportState::Sent;
-                        p.cancel_typing(cx);
+                        p.close_report();
                     }
                     Err(why) => p.report_state = ReportState::Failed(why),
                 }
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -1788,21 +1940,28 @@ impl Panel {
                 .when(self.report_state == ReportState::Sent, |d| d.child(note("Sent. Thank you.".into(), rgb(UP).into())));
         };
         let sending = self.report_state == ReportState::Sending;
+        let typing = self.reporting();
         div()
             .flex()
             .flex_col()
             .gap_1()
             .child(
                 div()
+                    .id("report-text")
                     .min_h(px(44.))
                     .p_1p5()
                     .rounded_md()
                     .text_xs()
                     .bg(rgba(0x00000040))
                     .border_1()
-                    .border_color(rgb(ACCENT))
+                    .border_color(if typing { rgb(ACCENT).into() } else { Hsla::from(rgba(BORDER)) })
+                    .cursor_text()
                     .when(text.is_empty(), |d| d.text_color(rgba(0xffffff40)).child("What went wrong? (wrong price, no price, a label in the wrong place…)"))
-                    .when(!text.is_empty(), |d| d.text_color(rgb(TEXT)).child(format!("{text}▏"))),
+                    .when(!text.is_empty(), |d| d.text_color(rgb(TEXT)).child(format!("{text}{}", if typing { "▏" } else { "" })))
+                    .on_click(cx.listener(|p, _, window, cx| {
+                        cx.stop_propagation();
+                        p.type_report(window, cx);
+                    })),
             )
             .child(
                 div()
@@ -1828,9 +1987,7 @@ impl Panel {
                             .child("Send")
                             .on_click(cx.listener(|p, _, _, cx| {
                                 cx.stop_propagation();
-                                if p.report_state != ReportState::Sending {
-                                    p.send_report(cx);
-                                }
+                                p.send_report(cx);
                             })),
                     ),
             )
@@ -1840,9 +1997,7 @@ impl Panel {
     fn stop_editing(&mut self) {
         self.selected = false;
         if self.editing.take().is_some() {
-            if let Some(game) = sigil_overlay_win::game_window() {
-                sigil_overlay_win::focus_window(game);
-            }
+            self.hand_back();
         }
     }
 
@@ -1852,7 +2007,7 @@ impl Panel {
         // Ctrl+V: the clipboard's text, as if typed.
         let pasted = (event.keystroke.modifiers.control && event.keystroke.key == "v")
             .then(|| cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default());
-        if self.report.is_some() {
+        if self.reporting() {
             cx.stop_propagation();
             match event.keystroke.key.as_str() {
                 _ if pasted.is_some() => {
@@ -1983,10 +2138,12 @@ impl Panel {
         self.dirty = true;
     }
 
-    /// Next (or previous) Min/Max field among searchable mods, wrapping around.
+    /// Next (or previous) Min/Max field among the searchable mods on screen, wrapping around.
     fn next_field(&self, row: usize, is_max: bool, back: bool) -> (usize, bool) {
         let fields: Vec<(usize, bool)> = (0..self.search.mods.len())
             .filter(|i| self.searchable.get(*i).copied().unwrap_or(false))
+            // The rows `render_mods` draws, and the one being typed in.
+            .filter(|i| *i == row || self.show_hidden || self.chosen.get(*i).copied().unwrap_or(false) || self.default_chosen.get(*i).copied().unwrap_or(false))
             .flat_map(|i| [(i, false), (i, true)])
             .collect();
         let Some(at) = fields.iter().position(|f| *f == (row, is_max)) else { return (row, is_max) };
@@ -2087,7 +2244,6 @@ impl Panel {
             let ex = view.exalted.get(i).copied().flatten().filter(|_| l.currency != "exalted");
             let whisper = l.whisper.clone();
             let send = l.whisper.clone();
-            let link = view.check.seller_url(&l.seller);
             let note = self.row_note.filter(|(row, _, _)| *row == i);
             div()
                 .flex()
@@ -2211,7 +2367,14 @@ impl Panel {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0xffffff14)))
                                 .child("↗")
-                                .on_click(move |_, _, cx: &mut App| cx.open_url(&link)),
+                                // The link is built when asked for, not for every row of every frame.
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if let Load::Ready(view) = &p.trade
+                                        && let Some(l) = view.check.listings.get(i)
+                                    {
+                                        cx.open_url(&view.check.seller_url(&l.seller));
+                                    }
+                                })),
                         ),
                 )
         });
@@ -2354,16 +2517,15 @@ impl Render for Panel {
                 let wanted = f32::from(bounds.size.height).clamp(PANEL_MIN_H, max_h).ceil();
                 if applied.get().is_none_or(|(w, h)| (h - wanted).abs() > 1. || (w - width).abs() > 1.) {
                     applied.set(Some((width, wanted)));
-                    window.on_next_frame(move |window, _| {
-                        window.resize(size(px(width), px(wanted)));
+                    window.on_next_frame(move |window, cx| {
                         // Beside the tooltip, until the player moves or resizes the popup.
-                        if user_placed.get() {
-                            return;
-                        }
-                        if let (Some(a), Some(hwnd)) = (anchor, crate::hwnd(window)) {
+                        if let (Some(a), Some(hwnd), false) = (anchor, crate::hwnd(window), user_placed.get()) {
                             let (x, y) = a.origin(width, wanted);
-                            sigil_overlay_win::move_window(hwnd, x, y);
+                            // Right after this, as `resize` does it: Windows tells GPUI of the
+                            // move at once, and GPUI cannot take that in while it is at work.
+                            cx.spawn(async move |_| sigil_overlay_win::move_window(hwnd, x, y)).detach();
                         }
+                        window.resize(size(px(width), px(wanted)));
                     });
                 }
             },
@@ -2451,6 +2613,8 @@ impl Render for Panel {
             .child(evaluate);
 
         div()
+            // Every picture under here is decoded into the popup's own cache.
+            .image_cache(self.pictures.clone())
             .size_full()
             .rounded_xl()
             .overflow_hidden()
@@ -2519,10 +2683,10 @@ impl Panel {
             .cursor_move()
             .on_mouse_down(MouseButton::Left, {
                 let user_placed = self.user_placed.clone();
-                move |_, window, _| {
+                move |_, window, cx| {
                     if let Some(h) = crate::hwnd(window) {
                         user_placed.set(true);
-                        sigil_overlay_win::drag_window(h);
+                        drag_popup(h, cx);
                     }
                 }
             })
@@ -2591,9 +2755,7 @@ impl Panel {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("✕")
                             .on_click(cx.listener(|_, _, window, cx| {
-                                if cx.has_global::<crate::hotkeys::Hotkeys>() {
-                                    cx.global_mut::<crate::hotkeys::Hotkeys>().set_escape(false);
-                                }
+                                release_escape(cx);
                                 window.remove_window();
                             })),
                     ),
@@ -2678,10 +2840,10 @@ impl Panel {
             // Drag the card to move the popup too.
             .on_mouse_down(MouseButton::Left, {
                 let user_placed = self.user_placed.clone();
-                move |_, window, _| {
+                move |_, window, cx| {
                     if let Some(h) = crate::hwnd(window) {
                         user_placed.set(true);
-                        sigil_overlay_win::drag_window(h);
+                        drag_popup(h, cx);
                     }
                 }
             })
@@ -3421,6 +3583,8 @@ fn short_status(status: TradeStatus) -> &'static str {
     }
 }
 
+/// How long an unpinned popup stays hidden before it closes itself.
+const HIDDEN_FOR: Duration = Duration::from_secs(600);
 /// Height of the seller list's own scroll area: about 7 rows.
 const LIST_MAX_H: f32 = 168.;
 /// Colour of what takes something away from the item: red at half strength.
@@ -3604,6 +3768,17 @@ mod tests {
 
     fn anchor() -> Anchor {
         Anchor { game: sigil_overlay_win::Rect { x: 0, y: 0, width: 1920, height: 1080 }, scale: 1.0 }
+    }
+
+    #[test]
+    fn a_currency_without_an_answer_leaves_the_listings_unrated() {
+        let listing = |currency: &str| Listing { amount: 1.0, currency: currency.into(), seller: String::new(), indexed: String::new(), whisper: None, item: None };
+        let listings = [listing("exalted"), listing("divine")];
+        let mut rates = HashMap::from([("exalted".to_owned(), Some(1.0))]);
+        assert!(!all_rated(&listings, &rates));
+        // Answered for, with a price or without one.
+        rates.insert("divine".to_owned(), None);
+        assert!(all_rated(&listings, &rates));
     }
 
     #[test]

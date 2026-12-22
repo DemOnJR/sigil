@@ -3,11 +3,8 @@
 //! price window) is in front: on the desktop or in any other program every key is the
 //! user's again. Changing a shortcut re-registers it immediately.
 
-use std::collections::HashMap;
-
-use global_hotkey::GlobalHotKeyManager;
-use global_hotkey::hotkey::HotKey;
 use gpui::{Global, Keystroke};
+use sigil_overlay_win::keys::{Keys, Shortcut};
 
 use crate::config::Config;
 
@@ -50,65 +47,66 @@ impl Action {
     }
 }
 
-/// The OS registrations. Lives on the UI thread, whose message loop delivers the presses.
+/// Escape's number among the shortcuts held; an action's is its place in `Action::ALL`, from 1.
+const ESCAPE: u32 = 100;
+
+/// The shortcuts held for Sigil. Lives on the UI thread, whose message loop delivers the presses.
 pub struct Hotkeys {
-    manager: GlobalHotKeyManager,
+    keys: Keys,
     /// The shortcuts of the settings that are valid and free, held or not.
-    wanted: Vec<HotKey>,
+    wanted: Vec<(u32, Shortcut)>,
     /// Whether the shortcuts are held right now (see `set_live`).
     live: bool,
-    registered: Vec<HotKey>,
-    actions: HashMap<u32, Action>,
-    /// Shortcuts whose combination contains Alt: the game then copies the advanced text anyway.
-    with_alt: HashMap<u32, bool>,
+    held: Vec<u32>,
     /// Escape, taken only while an unpinned price popup is on screen (see `set_escape`).
-    escape: Option<HotKey>,
+    escape_wanted: bool,
+    escape_held: bool,
 }
 
 impl Global for Hotkeys {}
 
 impl Hotkeys {
-    pub fn new() -> Self {
+    /// `on_press` gets the number of a shortcut (see `action`) each time it is pressed.
+    pub fn new(on_press: impl Fn(u32) + 'static) -> Self {
         Self {
-            manager: GlobalHotKeyManager::new().expect("global hotkeys"),
+            keys: Keys::new(on_press).expect("a window for the shortcuts"),
             wanted: Vec::new(),
             live: false,
-            registered: Vec::new(),
-            actions: HashMap::new(),
-            with_alt: HashMap::new(),
-            escape: None,
+            held: Vec::new(),
+            escape_wanted: false,
+            escape_held: false,
         }
     }
 
     /// Escape closes the price popup. The key is taken from the game only while an unpinned
     /// popup is showing: that one press closes the popup, every other reaches the game.
     pub fn set_escape(&mut self, on: bool) {
-        match (on, self.escape) {
-            // Never outside the game: there the key is the user's.
-            (true, None) if !self.live => {}
-            (true, None) => {
-                let key = HotKey::new(None, global_hotkey::hotkey::Code::Escape);
-                match self.manager.register(key) {
-                    Ok(()) => self.escape = Some(key),
-                    // Another overlay holds the key: the popup then watches it being pressed.
-                    Err(err) => tracing::debug!(%err, "Escape is held by another program"),
-                }
+        self.escape_wanted = on;
+        self.follow_escape();
+    }
+
+    /// Hold Escape while it is wanted, but never outside the game: there the key is the user's.
+    fn follow_escape(&mut self) {
+        let hold = self.escape_wanted && self.live;
+        if hold && !self.escape_held {
+            match self.keys.hold(ESCAPE, Shortcut { key: 0x1b, ..Shortcut::default() }) {
+                Ok(()) => self.escape_held = true,
+                // Another overlay holds the key: the popup then watches it being pressed.
+                Err(err) => tracing::debug!(%err, "Escape is held by another program"),
             }
-            (false, Some(key)) => {
-                self.manager.unregister(key).ok();
-                self.escape = None;
-            }
-            _ => {}
+        } else if !hold && self.escape_held {
+            self.keys.give_back(ESCAPE);
+            self.escape_held = false;
         }
     }
 
     /// Whether Escape is ours: when another program holds it, the popup watches the key instead.
     pub fn escape_taken(&self) -> bool {
-        self.escape.is_some()
+        self.escape_held
     }
 
     pub fn is_escape(&self, id: u32) -> bool {
-        self.escape.is_some_and(|k| k.id() == id)
+        id == ESCAPE
     }
 
     /// Replace every registration with the ones in `config`. Returns a message per shortcut
@@ -116,30 +114,28 @@ impl Hotkeys {
     pub fn apply(&mut self, config: &Config) -> Vec<String> {
         self.suspend();
         let mut problems = Vec::new();
-        for action in Action::ALL {
+        for (id, action) in (1..).zip(Action::ALL) {
             let spec = action.spec(config).trim();
             if spec.is_empty() {
                 continue;
             }
-            let Ok(hotkey) = spec.parse::<HotKey>() else {
+            let Some(shortcut) = parse(spec) else {
                 problems.push(format!("{}: “{spec}” is not a valid shortcut", action.label()));
                 continue;
             };
-            if self.actions.contains_key(&hotkey.id()) {
+            if self.wanted.iter().any(|(_, s)| *s == shortcut) {
                 problems.push(format!("{}: {} is already used by another action", action.label(), display(spec)));
                 continue;
             }
             // Registered even when not held, to learn now whether another program has the key.
-            match self.manager.register(hotkey) {
+            match self.keys.hold(id, shortcut) {
                 Ok(()) => {
-                    self.wanted.push(hotkey);
+                    self.wanted.push((id, shortcut));
                     if self.live {
-                        self.registered.push(hotkey);
+                        self.held.push(id);
                     } else {
-                        self.manager.unregister(hotkey).ok();
+                        self.keys.give_back(id);
                     }
-                    self.actions.insert(hotkey.id(), action);
-                    self.with_alt.insert(hotkey.id(), spec.contains("Alt"));
                 }
                 Err(err) => problems.push(format!("{}: {} is taken by another program ({err})", action.label(), display(spec))),
             }
@@ -158,40 +154,121 @@ impl Hotkeys {
         }
         self.live = live;
         if live {
-            for key in self.wanted.clone() {
-                match self.manager.register(key) {
-                    Ok(()) => self.registered.push(key),
+            for &(id, shortcut) in &self.wanted {
+                match self.keys.hold(id, shortcut) {
+                    Ok(()) => self.held.push(id),
                     Err(err) => tracing::debug!(%err, "a shortcut is held by another program right now"),
                 }
             }
         } else {
-            if !self.registered.is_empty() {
-                self.manager.unregister_all(&self.registered).ok();
-            }
-            self.registered.clear();
-            // Escape too: the popup asks for it again when it is back on screen.
-            self.set_escape(false);
+            self.give_back_all();
+        }
+        self.follow_escape();
+    }
+
+    fn give_back_all(&mut self) {
+        for id in self.held.drain(..) {
+            self.keys.give_back(id);
         }
     }
 
     /// Release every shortcut (while the user records a new one, so the keys reach the window).
     pub fn suspend(&mut self) {
-        if !self.registered.is_empty() {
-            self.manager.unregister_all(&self.registered).ok();
-        }
+        self.give_back_all();
         self.wanted.clear();
-        self.registered.clear();
-        self.actions.clear();
-        self.with_alt.clear();
     }
 
+    /// The action of a shortcut that was pressed, and whether Alt is part of it: the game then
+    /// copies the advanced text anyway.
     pub fn action(&self, id: u32) -> Option<(Action, bool)> {
-        self.actions.get(&id).map(|a| (*a, self.with_alt.get(&id).copied().unwrap_or(false)))
+        let (_, shortcut) = self.wanted.iter().find(|(i, _)| *i == id)?;
+        Some((*Action::ALL.get(id as usize - 1)?, shortcut.alt))
     }
 }
 
-/// Convert a key press recorded in the settings window to `global-hotkey` syntax
-/// (e.g. `Alt+KeyE`). `None` for keys the OS hotkey API can't use.
+/// A shortcut as the settings file has it: keys joined by `+`, the one that is not a modifier
+/// last (`Alt+KeyE`, `Control+Shift+Digit3`, `F5`).
+fn parse(spec: &str) -> Option<Shortcut> {
+    let mut parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    let mut shortcut = Shortcut { key: key_number(parts.pop()?)?, ..Shortcut::default() };
+    for part in parts {
+        match part.to_ascii_uppercase().as_str() {
+            "CONTROL" | "CTRL" | "COMMANDORCONTROL" | "COMMANDORCTRL" | "CMDORCTRL" | "CMDORCONTROL" => shortcut.control = true,
+            "ALT" | "OPTION" => shortcut.alt = true,
+            "SHIFT" => shortcut.shift = true,
+            "SUPER" | "COMMAND" | "CMD" => shortcut.windows = true,
+            _ => return None,
+        }
+    }
+    Some(shortcut)
+}
+
+/// The Windows number (virtual-key code) of a key by its name in the settings file.
+fn key_number(name: &str) -> Option<u16> {
+    let name = name.to_ascii_uppercase();
+    let rest = |start: &str| name.strip_prefix(start);
+    let number = |start: &str| rest(start).and_then(|n| n.parse::<u16>().ok());
+    // A letter's or a digit's number is its own.
+    if let [c @ (b'A'..=b'Z' | b'0'..=b'9')] = rest("KEY").or(rest("DIGIT")).unwrap_or(&name).as_bytes() {
+        return Some(u16::from(*c));
+    }
+    if let Some(n @ 1..=24) = number("F") {
+        return Some(0x6f + n);
+    }
+    if let Some(n @ 0..=9) = number("NUMPAD").or(number("NUM")) {
+        return Some(0x60 + n);
+    }
+    Some(match name.as_str() {
+        "BACKSPACE" => 0x08,
+        "TAB" => 0x09,
+        "ENTER" | "NUMPADENTER" | "NUMENTER" => 0x0d,
+        "PAUSE" | "PAUSEBREAK" | "MEDIAPAUSE" => 0x13,
+        "CAPSLOCK" => 0x14,
+        "ESCAPE" | "ESC" => 0x1b,
+        "SPACE" => 0x20,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "ARROWLEFT" | "LEFT" => 0x25,
+        "ARROWUP" | "UP" => 0x26,
+        "ARROWRIGHT" | "RIGHT" => 0x27,
+        "ARROWDOWN" | "DOWN" => 0x28,
+        "PRINTSCREEN" => 0x2c,
+        "INSERT" => 0x2d,
+        "DELETE" => 0x2e,
+        "NUMPADMULTIPLY" | "NUMMULTIPLY" => 0x6a,
+        "NUMPADADD" | "NUMADD" | "NUMPADPLUS" | "NUMPLUS" => 0x6b,
+        "NUMPADSUBTRACT" | "NUMSUBTRACT" => 0x6d,
+        "NUMPADDECIMAL" | "NUMDECIMAL" => 0x6e,
+        "NUMPADDIVIDE" | "NUMDIVIDE" => 0x6f,
+        "NUMLOCK" => 0x90,
+        "SCROLLLOCK" => 0x91,
+        "AUDIOVOLUMEMUTE" | "VOLUMEMUTE" => 0xad,
+        "AUDIOVOLUMEDOWN" | "VOLUMEDOWN" => 0xae,
+        "AUDIOVOLUMEUP" | "VOLUMEUP" => 0xaf,
+        "MEDIATRACKNEXT" => 0xb0,
+        "MEDIATRACKPREV" | "MEDIATRACKPREVIOUS" => 0xb1,
+        "MEDIASTOP" => 0xb2,
+        "MEDIAPLAYPAUSE" => 0xb3,
+        "MEDIAPLAY" => 0xfa,
+        "SEMICOLON" | ";" => 0xba,
+        "EQUAL" | "=" => 0xbb,
+        "COMMA" | "," => 0xbc,
+        "MINUS" | "-" => 0xbd,
+        "PERIOD" | "." => 0xbe,
+        "SLASH" | "/" => 0xbf,
+        "BACKQUOTE" | "`" => 0xc0,
+        "BRACKETLEFT" | "[" => 0xdb,
+        "BACKSLASH" | "\\" => 0xdc,
+        "BRACKETRIGHT" | "]" => 0xdd,
+        "QUOTE" | "'" => 0xde,
+        _ => return None,
+    })
+}
+
+/// Convert a key press recorded in the settings window to the settings file's form
+/// (e.g. `Alt+KeyE`). `None` for keys that can't be a shortcut.
 pub fn spec_from_keystroke(k: &Keystroke) -> Option<String> {
     let key = k.key.as_str();
     let code = match key {
@@ -244,7 +321,7 @@ pub fn spec_from_keystroke(k: &Keystroke) -> Option<String> {
         spec.push('+');
     }
     spec.push_str(&code);
-    spec.parse::<HotKey>().is_ok().then_some(spec)
+    parse(&spec).is_some().then_some(spec)
 }
 
 /// Human-readable form of a shortcut: `Alt+KeyE` → `Alt + E`.
@@ -307,6 +384,25 @@ mod tests {
         assert_eq!(spec_from_keystroke(&ks("3", false, true, true)).as_deref(), Some("Control+Shift+Digit3"));
         assert_eq!(spec_from_keystroke(&ks("`", false, true, false)).as_deref(), Some("Control+Backquote"));
         assert_eq!(spec_from_keystroke(&ks("escape", false, false, false)), None);
+    }
+
+    #[test]
+    fn specs_name_keys() {
+        let plain = Shortcut::default();
+        assert_eq!(parse("Alt+KeyE"), Some(Shortcut { alt: true, key: 0x45, ..plain }));
+        assert_eq!(parse("ctrl + shift + 3"), Some(Shortcut { control: true, shift: true, key: 0x33, ..plain }));
+        assert_eq!(parse("Super+ArrowUp"), Some(Shortcut { windows: true, key: 0x26, ..plain }));
+        assert_eq!(parse("F5"), Some(Shortcut { key: 0x74, ..plain }));
+        assert_eq!(parse("F24"), Some(Shortcut { key: 0x87, ..plain }));
+        assert_eq!(parse("Numpad7"), Some(Shortcut { key: 0x67, ..plain }));
+        assert_eq!(parse("Control+Backslash"), Some(Shortcut { control: true, key: 0xdc, ..plain }));
+        // Everything the recorder can produce is understood.
+        for key in ["f", "7", "f13", "space", "enter", "tab", "pageup", "left", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`"] {
+            assert!(spec_from_keystroke(&ks(key, true, false, false)).is_some(), "{key}");
+        }
+        for wrong in ["", "Alt", "Alt+", "KeyE+Alt", "Alt+KeyE+KeyF", "F25", "F0", "KeyEE", "Numpad12", "Hyper+KeyE"] {
+            assert_eq!(parse(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

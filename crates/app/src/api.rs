@@ -8,13 +8,39 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use sigil_proto::{BatchRequest, BatchResponse, History, IconSet, ItemId, MEDIA_TYPE, Meta, Price};
 
+use crate::config::write_whole;
+
+/// Prices by league and item, each with the time it was read; `None` is "has no price".
+type Prices = HashMap<(String, ItemId), (Instant, Option<Price>)>;
+
 pub struct PriceApi {
     http: reqwest::Client,
     base: String,
-    prices: Mutex<HashMap<(String, ItemId), (Instant, Option<Price>)>>,
+    prices: Mutex<Prices>,
+    /// Items of a batch that failed, and when: not asked for again for a moment.
+    failed: Mutex<HashMap<(String, ItemId), Instant>>,
+    /// When a currency picture was last asked for in vain, and how long to wait from then.
+    pictures_failed: tokio::sync::Mutex<Option<(Instant, Duration)>>,
 }
 
 const CACHE_FOR: Duration = Duration::from_secs(15 * 60);
+/// Prices the server failed to answer for are asked for again after this long.
+pub const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Past this many cached prices, those older than a day are dropped.
+const KEEP_PRICES: usize = 20_000;
+
+/// A price past its time still stands in when the server fails, so entries are only dropped
+/// when there are very many of them.
+fn bound(cache: &mut Prices) {
+    if cache.len() > KEEP_PRICES {
+        cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(86_400));
+    }
+}
+
+/// The wait after a failed look for pictures: a minute, then twice the last one, up to an hour.
+fn next_wait(last: Option<Duration>) -> Duration {
+    last.map_or(Duration::from_secs(60), |wait| (wait * 2).min(Duration::from_secs(3600)))
+}
 
 /// The base list, once loaded (shared by every popup).
 static BASES: Mutex<Option<Arc<HashMap<String, Art>>>> = Mutex::new(None);
@@ -27,6 +53,22 @@ pub struct Art {
     pub h: u8,
     #[serde(default)]
     pub c: String,
+}
+
+/// The icon fingerprints, as they were had.
+pub struct Icons {
+    pub set: IconSet,
+    /// The same for the same set, and different for another one.
+    pub stamp: u64,
+    /// Whether it is the server's set of today. Otherwise the server could not be asked.
+    pub checked: bool,
+}
+
+fn stamp(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Middle and highest price per class and group, from (class, price) pairs.
@@ -132,6 +174,8 @@ impl PriceApi {
                 .build()?,
             base: base.trim_end_matches('/').to_owned(),
             prices: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+            pictures_failed: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -181,7 +225,9 @@ impl PriceApi {
             Some(bytes) => Some(sigil_proto::decode::<Price>(&bytes)?),
             None => None,
         };
-        self.prices.lock().unwrap().insert(key, (Instant::now(), price));
+        let mut cache = self.prices.lock().unwrap();
+        cache.insert(key, (Instant::now(), price));
+        bound(&mut cache);
         Ok(price)
     }
 
@@ -273,90 +319,139 @@ impl PriceApi {
         }
     }
 
-    /// Prices of many items in one request (the screen layer asks for every item it sees).
-    /// Served from the cache where possible; unknown items are cached as "no price".
-    pub async fn batch(&self, league: &str, items: &[ItemId]) -> Result<HashMap<ItemId, Price>> {
-        let mut out = HashMap::new();
-        let mut missing = Vec::new();
-        {
-            let cache = self.prices.lock().unwrap();
-            for &item in items {
-                match cache.get(&(league.to_owned(), item)) {
-                    Some((at, cached)) if at.elapsed() < CACHE_FOR => {
-                        if let Some(p) = cached {
-                            out.insert(item, *p);
-                        }
-                    }
-                    _ => missing.push(item),
+    /// What the memory cache knows, without the network: every price it holds, past its time
+    /// or not, and the items to ask for now (never seen, or past their time, and not among
+    /// those the server failed to answer for a moment ago).
+    pub fn cached(&self, league: &str, items: &[ItemId]) -> (HashMap<ItemId, Price>, Vec<ItemId>) {
+        let mut known = HashMap::new();
+        let mut ask = Vec::new();
+        let cache = self.prices.lock().unwrap();
+        let mut failed = self.failed.lock().unwrap();
+        failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+        for &item in items {
+            let key = (league.to_owned(), item);
+            let held = cache.get(&key);
+            if let Some((_, Some(price))) = held {
+                known.insert(item, *price);
+            }
+            if held.is_none_or(|(at, _)| at.elapsed() >= CACHE_FOR) && !failed.contains_key(&key) {
+                ask.push(item);
+            }
+        }
+        (known, ask)
+    }
+
+    /// Ask for many items at once (the screen layer asks for every item it sees); the cache
+    /// holds the answers afterwards, "no price" for an item the server does not know. After an
+    /// error the items not answered for are left alone for `RETRY_AFTER`.
+    pub async fn fetch(&self, league: &str, items: &[ItemId]) -> Result<()> {
+        for (n, chunk) in items.chunks(sigil_proto::MAX_BATCH).enumerate() {
+            let body = match self.ask_batch(league, chunk).await {
+                Ok(body) => body,
+                Err(err) => {
+                    // The chunks after this one are not asked for either.
+                    let rest = &items[n * sigil_proto::MAX_BATCH..];
+                    let now = Instant::now();
+                    self.failed.lock().unwrap().extend(rest.iter().map(|&item| ((league.to_owned(), item), now)));
+                    return Err(err);
                 }
-            }
-        }
-        for chunk in missing.chunks(sigil_proto::MAX_BATCH) {
-            let resp = self
-                .http
-                .post(format!("{}/v1/{}/batch", self.base, encode(league)))
-                .header(reqwest::header::ACCEPT, MEDIA_TYPE)
-                .header(reqwest::header::CONTENT_TYPE, MEDIA_TYPE)
-                .body(sigil_proto::encode(&BatchRequest { items: chunk.to_vec() }))
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                tracing::warn!(status = %resp.status(), "price API batch error");
-                bail!("{UNREACHABLE}");
-            }
-            let body: BatchResponse = sigil_proto::decode(&resp.bytes().await?)?;
+            };
+            let now = Instant::now();
             let mut cache = self.prices.lock().unwrap();
-            for &item in chunk {
-                cache.insert((league.to_owned(), item), (Instant::now(), None));
-            }
-            for p in body.prices {
-                cache.insert((league.to_owned(), p.item), (Instant::now(), Some(p)));
-                out.insert(p.item, p);
-            }
+            cache.extend(chunk.iter().map(|&item| ((league.to_owned(), item), (now, None))));
+            cache.extend(body.prices.into_iter().map(|p| ((league.to_owned(), p.item), (now, Some(p)))));
+            bound(&mut cache);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    async fn ask_batch(&self, league: &str, items: &[ItemId]) -> Result<BatchResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/{}/batch", self.base, encode(league)))
+            .header(reqwest::header::ACCEPT, MEDIA_TYPE)
+            .header(reqwest::header::CONTENT_TYPE, MEDIA_TYPE)
+            .body(sigil_proto::encode(&BatchRequest { items: items.to_vec() }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            tracing::warn!(status = %resp.status(), "price API batch error");
+            bail!("{UNREACHABLE}");
+        }
+        Ok(sigil_proto::decode(&resp.bytes().await?)?)
     }
 
     /// Icon fingerprints, cached on disk with their ETag (re-validated at most once a day).
-    pub async fn icons(&self, cache_dir: &std::path::Path) -> Result<IconSet> {
+    /// Whenever the server cannot give a newer set, the one on disk is used.
+    pub async fn icons(&self, cache_dir: &std::path::Path) -> Result<Icons> {
         let (file, tag_file) = (cache_dir.join("icons.bin"), cache_dir.join("icons.etag"));
-        let cached = std::fs::read(&file).ok().and_then(|b| sigil_proto::decode::<IconSet>(&b).ok());
+        // A set with no icons is no use: it is asked for again and never stands in.
+        let cached = std::fs::read(&file)
+            .ok()
+            .and_then(|b| Some(Icons { set: sigil_proto::decode(&b).ok()?, stamp: stamp(&b), checked: true }))
+            .filter(|icons| !icons.set.icons.is_empty());
         let fresh = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
-        if let (Some(set), true) = (&cached, fresh) {
-            if !set.icons.is_empty() {
-                return Ok(set.clone());
-            }
-        }
+        let cached = match cached {
+            Some(icons) if fresh => return Ok(icons),
+            cached => cached,
+        };
         let mut req = self
             .http
             .get(format!("{}/v1/icons", self.base))
             .header(reqwest::header::ACCEPT, MEDIA_TYPE)
             .timeout(Duration::from_secs(60));
-        if let (Some(_), Ok(tag)) = (&cached, std::fs::read_to_string(&tag_file)) {
+        if cached.is_some()
+            && let Ok(tag) = std::fs::read_to_string(&tag_file)
+        {
             req = req.header(reqwest::header::IF_NONE_MATCH, tag.trim());
         }
-        let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-            if let Some(set) = cached {
-                // Touch the file so the next check is a day away.
-                std::fs::write(&file, sigil_proto::encode(&set)).ok();
-                return Ok(set);
+        // `None`: the set on disk is still the server's.
+        let fetched = async {
+            let resp = req.send().await?;
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED && cached.is_some() {
+                return Ok(None);
             }
+            if !resp.status().is_success() {
+                bail!("icon set unavailable ({})", resp.status());
+            }
+            let tag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let bytes = resp.bytes().await?;
+            let set: IconSet = sigil_proto::decode(&bytes)?;
+            anyhow::ensure!(!set.icons.is_empty() || cached.is_none(), "the server's icon set is empty");
+            Ok::<_, anyhow::Error>(Some((set, bytes, tag)))
         }
-        if !resp.status().is_success() {
-            return cached.ok_or_else(|| anyhow::anyhow!("icon set unavailable ({})", resp.status()));
+        .await;
+        match (fetched, cached) {
+            (Ok(Some((set, bytes, tag))), _) => {
+                // The tag goes in after the set it names: the other way round, a failed write
+                // would have the old set confirmed as the new one.
+                if write_whole(&file, &bytes).is_ok()
+                    && let Some(tag) = tag
+                {
+                    write_whole(&tag_file, tag.as_bytes()).ok();
+                }
+                Ok(Icons { set, stamp: stamp(&bytes), checked: true })
+            }
+            (Ok(None), Some(icons)) => {
+                // A new date puts the next check a day away.
+                let dated = std::fs::File::options()
+                    .write(true)
+                    .open(&file)
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                if dated.is_err() {
+                    write_whole(&file, &sigil_proto::encode(&icons.set)).ok();
+                }
+                Ok(icons)
+            }
+            (Ok(None), None) => bail!("icon set unavailable"),
+            (Err(err), Some(icons)) => {
+                tracing::warn!(%err, "icon set not refreshed, using the one on disk");
+                Ok(Icons { checked: false, ..icons })
+            }
+            (Err(err), None) => Err(err),
         }
-        let tag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let bytes = resp.bytes().await?;
-        let set: IconSet = sigil_proto::decode(&bytes)?;
-        std::fs::create_dir_all(cache_dir).ok();
-        std::fs::write(&file, &bytes).ok();
-        if let Some(tag) = tag {
-            std::fs::write(&tag_file, tag).ok();
-        }
-        Ok(set)
     }
 
     /// What a random unique of each item class is worth: (the middle price, the highest), in
@@ -400,6 +495,10 @@ impl PriceApi {
         let fresh = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
+        // What is in memory is what is on disk: only the lines below write that file.
+        if fresh && let Some(held) = BASES.lock().unwrap().clone() {
+            return Ok(held);
+        }
         let read = || -> Option<HashMap<String, Art>> { serde_json::from_slice(&std::fs::read(&file).ok()?).ok() };
         let map = match (fresh, read()) {
             (true, Some(map)) => map,
@@ -414,8 +513,7 @@ impl PriceApi {
                 .await;
                 match fetched.and_then(|b| Ok((serde_json::from_slice::<HashMap<String, Art>>(&b)?, b))) {
                     Ok((map, bytes)) => {
-                        std::fs::create_dir_all(cache_dir).ok();
-                        std::fs::write(&file, &bytes).ok();
+                        write_whole(&file, &bytes).ok();
                         map
                     }
                     Err(err) => cached.ok_or(err)?,
@@ -484,8 +582,7 @@ impl PriceApi {
                     .filter(|e| e.cat.starts_with("Unique"))
                     .filter_map(|e| Some((e.name, Art { icon: e.icon?, w: e.w.max(1), h: e.h.max(1), c: e.cat })))
                     .collect();
-                std::fs::create_dir_all(cache_dir).ok();
-                std::fs::write(&file, serde_json::to_vec(&map).unwrap_or_default()).ok();
+                write_whole(&file, &serde_json::to_vec(&map).unwrap_or_default()).ok();
                 Ok(map)
             }
             Err(err) => read().ok_or(err),
@@ -540,8 +637,7 @@ impl PriceApi {
         .await;
         match fetched {
             Ok(v) => {
-                std::fs::create_dir_all(cache_dir).ok();
-                std::fs::write(&file, serde_json::to_vec(&v).unwrap_or_default()).ok();
+                write_whole(&file, &serde_json::to_vec(&v).unwrap_or_default()).ok();
                 Ok(to_list(v))
             }
             Err(err) => cached().map(to_list).ok_or(err),
@@ -594,8 +690,7 @@ impl PriceApi {
                     .filter(|e| matches!(e.cat.as_str(), "Runes" | "SoulCores" | "Idols"))
                     .filter_map(|e| Some((e.name, e.icon?)))
                     .collect();
-                std::fs::create_dir_all(cache_dir).ok();
-                std::fs::write(&file, serde_json::to_vec(&map).unwrap_or_default()).ok();
+                write_whole(&file, &serde_json::to_vec(&map).unwrap_or_default()).ok();
                 Ok(map)
             }
             Err(err) => cached().ok_or(err),
@@ -609,42 +704,51 @@ impl PriceApi {
         <[Option<std::path::PathBuf>; 3]>::try_from(found).unwrap_or([None, None, None])
     }
 
-    /// The pictures of currency items by name, in the order asked.
+    /// The pictures of currency items by name, in the order asked. While one is missing, the
+    /// catalog is asked for it again only after a wait that grows with each failure.
     pub async fn named_icons(&self, league: &str, cache_dir: &std::path::Path, names: &[&str]) -> Vec<Option<std::path::PathBuf>> {
-        #[allow(non_snake_case)]
-        let ORBS = names;
         let file = |name: &str| cache_dir.join("icons").join(format!("orb-{}.png", name.split(' ').next().unwrap_or(name).to_ascii_lowercase()));
-        if ORBS.iter().any(|n| !file(n).exists()) {
-            #[derive(serde::Deserialize)]
-            struct Catalog {
-                items: Vec<Entry>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Entry {
-                name: String,
-                icon: Option<String>,
-            }
-            let catalog = async {
-                let resp = self
-                    .http
-                    .get(format!("{}/v1/{}/catalog", self.base, encode(league)))
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .timeout(Duration::from_secs(30))
-                    .send()
-                    .await
-                    .ok()?;
-                resp.json::<Catalog>().await.ok()
-            }
-            .await;
-            for e in catalog.map(|c| c.items).unwrap_or_default() {
-                if let (true, Some(url)) = (ORBS.contains(&e.name.as_str()), &e.icon)
-                    && let Ok(cached) = self.icon_file(url, cache_dir).await
-                {
-                    let _ = std::fs::copy(cached, file(&e.name));
+        let missing = || names.iter().any(|n| !file(n).exists());
+        if missing() {
+            // Held while asking, so that a second caller waits for the pictures and does not
+            // ask for them too.
+            let mut failed = self.pictures_failed.lock().await;
+            let last = *failed;
+            if missing() && last.is_none_or(|(at, wait)| at.elapsed() >= wait) {
+                let started = Instant::now();
+                #[derive(serde::Deserialize)]
+                struct Catalog {
+                    items: Vec<Entry>,
                 }
+                #[derive(serde::Deserialize)]
+                struct Entry {
+                    name: String,
+                    icon: Option<String>,
+                }
+                let catalog = async {
+                    let resp = self
+                        .http
+                        .get(format!("{}/v1/{}/catalog", self.base, encode(league)))
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .timeout(Duration::from_secs(30))
+                        .send()
+                        .await
+                        .ok()?;
+                    resp.json::<Catalog>().await.ok()
+                }
+                .await;
+                for e in catalog.map(|c| c.items).unwrap_or_default() {
+                    if let (true, Some(url)) = (names.contains(&e.name.as_str()), &e.icon)
+                        && let Ok(cached) = self.icon_file(url, cache_dir).await
+                        && let Ok(bytes) = std::fs::read(cached)
+                    {
+                        write_whole(&file(&e.name), &bytes).ok();
+                    }
+                }
+                *failed = missing().then(|| (started, next_wait(last.map(|(_, wait)| wait))));
             }
         }
-        ORBS.iter().map(|n| Some(file(n)).filter(|f| f.exists())).collect()
+        names.iter().map(|n| Some(file(n)).filter(|f| f.exists())).collect()
     }
 
     /// An icon image, downloaded once into `cache_dir/icons/` and read from there afterwards.
@@ -660,8 +764,12 @@ impl PriceApi {
             bail!("icon returned {}", resp.status());
         }
         let bytes = resp.bytes().await?;
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(&path, &bytes)?;
+        // Another caller may have written the same picture and have it open.
+        if let Err(err) = write_whole(&path, &bytes)
+            && !path.exists()
+        {
+            return Err(err.into());
+        }
         Ok(path)
     }
 
@@ -760,5 +868,46 @@ mod live_api_tests {
         let rune = api.icon_file(&runes["Greater Desert Rune"], &dir).await.unwrap();
         assert!(std::fs::metadata(&rune).unwrap().len() > 500);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_price_past_its_time_is_known_and_asked_for_again() {
+        let api = PriceApi::new("http://127.0.0.1:1", "sigil-test").unwrap();
+        let price = |item| Price { item, exalted: 2.0, divine: 0.01, volume: 1, change: 0.0, source: sigil_proto::Source::Exchange, as_of: 0 };
+        let (fresh, old, none, unseen) = (ItemId(1), ItemId(2), ItemId(3), ItemId(4));
+        // A machine started under a quarter hour ago has no such moment to name.
+        let Some(past) = Instant::now().checked_sub(CACHE_FOR) else { return };
+        {
+            let mut cache = api.prices.lock().unwrap();
+            cache.insert(("L".to_owned(), fresh), (Instant::now(), Some(price(fresh))));
+            cache.insert(("L".to_owned(), old), (past, Some(price(old))));
+            cache.insert(("L".to_owned(), none), (Instant::now(), None));
+        }
+        let (known, ask) = api.cached("L", &[fresh, old, none, unseen]);
+        assert!(known.len() == 2 && known.contains_key(&fresh) && known.contains_key(&old));
+        assert_eq!(ask, [old, unseen]);
+        // The server did not answer for one of them a moment ago: it is let be for now.
+        api.failed.lock().unwrap().insert(("L".to_owned(), old), Instant::now());
+        let (known, ask) = api.cached("L", &[old, unseen]);
+        assert!(known.contains_key(&old));
+        assert_eq!(ask, [unseen]);
+    }
+
+    #[test]
+    fn the_wait_for_pictures_doubles_up_to_an_hour() {
+        let mut wait = None;
+        let waits: Vec<u64> = (0..8)
+            .map(|_| {
+                let next = next_wait(wait);
+                wait = Some(next);
+                next.as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
     }
 }

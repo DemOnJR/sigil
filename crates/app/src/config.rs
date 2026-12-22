@@ -1,7 +1,10 @@
 //! User settings, stored as TOML in the platform config directory
 //! (`%APPDATA%\sigil\config.toml` on Windows).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +17,7 @@ pub struct Config {
     pub api_url: String,
     /// Price check with Alt + left click on an item (the click is not passed to the game).
     pub price_check_alt_click: bool,
-    /// Optional keyboard hotkeys, in `global-hotkey` syntax; empty = off.
+    /// Optional keyboard hotkeys, as keys joined by `+` (`Alt+KeyE`); empty = off.
     pub hotkey_price_check: String,
     pub hotkey_price_check_advanced: String,
     pub hotkey_hideout: String,
@@ -214,46 +217,150 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Replace a file in one step, creating its folder if need be: a crash or a full disk leaves
+/// the old file or the new one, never half of one.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Two writers of one file must not share a temporary one.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let temp = path.with_file_name(name);
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    written
+}
+
+/// Set while config.toml holds settings that were never read: they are copied aside before
+/// the first save writes over them.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
+/// Settings on their way to the disk.
+struct Saves {
+    /// What to write next. A newer save takes the place of one not written yet.
+    next: Option<(PathBuf, Config)>,
+    /// A thread is writing.
+    busy: bool,
+}
+
+static SAVES: Mutex<Saves> = Mutex::new(Saves { next: None, busy: false });
+static SAVED: Condvar = Condvar::new();
+
+/// Write until nothing is left to be written.
+fn write_saves() {
+    loop {
+        let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((path, config)) = saves.next.take() else {
+            saves.busy = false;
+            SAVED.notify_all();
+            return;
+        };
+        drop(saves);
+        config.save_to(&path);
+    }
+}
+
+/// Wait for settings still being written: before Sigil ends, or a new build of it starts and
+/// reads them.
+pub fn finish_saves() {
+    let saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(SAVED.wait_timeout_while(saves, Duration::from_secs(5), |saves| saves.busy));
+}
+
+/// Keep a copy of a config.toml that could not be used, as config.toml.bad.
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    std::fs::copy(path, path.with_extension("toml.bad")).map(drop)
+}
+
 impl Config {
     /// Load the config, writing the defaults on first run so users can find and edit it.
     pub fn load() -> Self {
-        let path = dir().join("config.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut config: Self = toml::from_str(&text).unwrap_or_else(|err| {
-                    tracing::warn!(%err, "invalid config.toml, using defaults");
-                    Self::default()
-                });
-                // Earlier defaults (Ctrl+D, then Alt+click) move to the current one: Alt+E.
-                let old_default = config.hotkey_price_check == "Control+KeyD"
-                    || (config.hotkey_price_check.is_empty() && config.price_check_alt_click);
-                if old_default {
-                    config.hotkey_price_check = "Alt+KeyE".to_owned();
-                    config.hotkey_price_check_advanced.clear();
-                    config.price_check_alt_click = false;
-                    std::fs::write(&path, toml::to_string_pretty(&config).unwrap_or_default()).ok();
+        Self::load_from(&dir().join("config.toml"))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let broken = match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(mut config) => {
+                    // Earlier defaults (Ctrl+D, then Alt+click) move to the current one: Alt+E.
+                    let old_default = config.hotkey_price_check == "Control+KeyD"
+                        || (config.hotkey_price_check.is_empty() && config.price_check_alt_click);
+                    if old_default {
+                        config.hotkey_price_check = "Alt+KeyE".to_owned();
+                        config.hotkey_price_check_advanced.clear();
+                        config.price_check_alt_click = false;
+                        config.save_to(path);
+                    }
+                    return config;
                 }
-                config
-            }
-            Err(_) => {
+                Err(err) => err.to_string(),
+            },
+            // Not UTF-8 (saved as ANSI): as unusable as a file that does not parse.
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => err.to_string(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut config = Self::default();
                 config.first_run = true;
                 config.start_with_windows = true;
-                if std::fs::create_dir_all(dir()).is_ok() {
-                    std::fs::write(&path, toml::to_string_pretty(&config).unwrap_or_default()).ok();
-                }
-                config
+                config.save_to(path);
+                return config;
             }
+            Err(err) => {
+                // Locked or not allowed: the file may be fine, so it stays as it is.
+                tracing::warn!(%err, "could not read config.toml, using defaults");
+                UNREAD.store(true, Ordering::Relaxed);
+                return Self::default();
+            }
+        };
+        tracing::warn!(err = %broken, "invalid config.toml, using defaults");
+        let config = Self::default();
+        match set_aside(path) {
+            Ok(()) => config.save_to(path),
+            Err(err) => {
+                tracing::warn!(%err, "could not copy config.toml aside");
+                UNREAD.store(true, Ordering::Relaxed);
+            }
+        }
+        config
+    }
+
+    /// Write the settings back to config.toml, in the background: a busy disk or a virus
+    /// scanner can take its time, and what was clicked should not wait for that.
+    pub fn save(&self) {
+        self.save_soon(dir().join("config.toml"));
+    }
+
+    fn save_soon(&self, path: PathBuf) {
+        {
+            let mut saves = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+            saves.next = Some((path, self.clone()));
+            if std::mem::replace(&mut saves.busy, true) {
+                return;
+            }
+        }
+        if std::thread::Builder::new().name("sigil-save".to_owned()).spawn(write_saves).is_err() {
+            write_saves();
         }
     }
 
-    /// Write the settings back to config.toml.
-    pub fn save(&self) {
-        let path = dir().join("config.toml");
-        if std::fs::create_dir_all(dir()).is_ok() {
-            if let Err(err) = std::fs::write(&path, toml::to_string_pretty(self).unwrap_or_default()) {
-                tracing::warn!(%err, "could not save config.toml");
+    fn save_to(&self, path: &Path) {
+        if UNREAD.load(Ordering::Relaxed) {
+            match set_aside(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(%err, "config.toml not saved: the one on disk cannot be copied aside");
+                    return;
+                }
+                _ => UNREAD.store(false, Ordering::Relaxed),
             }
+        }
+        if let Err(err) = write_whole(path, toml::to_string_pretty(self).unwrap_or_default().as_bytes()) {
+            tracing::warn!(%err, "could not save config.toml");
         }
     }
 
@@ -264,7 +371,40 @@ impl Config {
 
 #[cfg(test)]
 mod show_tests {
-    use super::{Config, Show};
+    use super::{Config, Show, finish_saves, write_whole};
+
+    #[test]
+    fn only_a_missing_file_is_a_first_run_and_a_broken_one_is_kept() {
+        let folder = std::env::temp_dir().join(format!("sigil-config-{}", std::process::id()));
+        let (path, bad) = (folder.join("config.toml"), folder.join("config.toml.bad"));
+        std::fs::remove_dir_all(&folder).ok();
+        let first = Config::load_from(&path);
+        assert!(first.first_run && first.start_with_windows && path.exists() && !bad.exists());
+        for broken in [&b"league = "[..], &b"league = \"\xe9\""[..]] {
+            write_whole(&path, broken).unwrap();
+            let c = Config::load_from(&path);
+            assert!(!c.first_run && !c.start_with_windows);
+            assert_eq!(std::fs::read(&bad).unwrap(), broken);
+            assert!(toml::from_str::<Config>(&std::fs::read_to_string(&path).unwrap()).is_ok());
+        }
+        // No temporary file stays behind.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Many clicks in a row: the last one is what stays.
+    #[test]
+    fn saves_in_the_background_end_with_the_newest() {
+        let folder = std::env::temp_dir().join(format!("sigil-saves-{}", std::process::id()));
+        let path = folder.join("config.toml");
+        for n in 0..50 {
+            Config { league: format!("League {n}"), ..Config::default() }.save_soon(path.clone());
+        }
+        finish_saves();
+        assert_eq!(Config::load_from(&path).league, "League 49");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(&folder).ok();
+    }
 
     #[test]
     fn old_switches_still_read() {

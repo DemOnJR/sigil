@@ -5,8 +5,11 @@
 
 mod api;
 mod config;
+mod front;
+mod gpu;
 mod hotkeys;
 mod icon;
+mod labels;
 mod overlay;
 mod panel;
 mod ratebar;
@@ -17,10 +20,9 @@ mod upgrade;
 mod updater;
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Task, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
@@ -41,26 +43,67 @@ pub struct Services {
     pub rt: tokio::runtime::Handle,
     pub api: Arc<PriceApi>,
     pub trade: Option<Arc<TradeClient>>,
-    pub stats: Arc<OnceLock<StatIndex>>,
-    league: Arc<RwLock<String>>,
+    pub stats: Stats,
+    league: Arc<RwLock<League>>,
     /// Leagues the price API has prices for, most active first.
     pub leagues: Arc<RwLock<Vec<String>>>,
 }
 
+/// The trade site's list of mods, once there is one. It can be replaced by a newer one at any
+/// time: whoever needs it for several steps keeps what `get` gave.
+#[derive(Clone, Default)]
+pub struct Stats(Arc<RwLock<Option<Arc<StatIndex>>>>);
+
+impl Stats {
+    pub fn get(&self) -> Option<Arc<StatIndex>> {
+        self.0.read().unwrap().clone()
+    }
+
+    fn set(&self, index: StatIndex) {
+        tracing::info!(stats = index.len(), "trade stat list ready");
+        *self.0.write().unwrap() = Some(Arc::new(index));
+    }
+}
+
+/// The league to price in.
+struct League {
+    /// As chosen in Settings; empty = the current league, whichever that is.
+    choice: String,
+    name: String,
+}
+
 impl Services {
     pub fn league(&self) -> String {
-        self.league.read().unwrap().clone()
+        self.league.read().unwrap().name.clone()
     }
 
     /// Switch league: an empty choice means "the current league", resolved automatically.
     pub fn set_league(&self, choice: &str) {
-        let league = if choice.is_empty() {
+        let name = if choice.is_empty() {
             current_league(&self.leagues.read().unwrap()).unwrap_or_else(|| "Standard".into())
         } else {
             choice.to_owned()
         };
-        tracing::info!(%league, "league selected");
-        *self.league.write().unwrap() = league;
+        let mut league = self.league.write().unwrap();
+        if league.name != name {
+            tracing::info!(league = %name, "league selected");
+        }
+        *league = League { choice: choice.to_owned(), name };
+    }
+
+    /// The leagues the price API has prices for. With no league chosen, a new challenge
+    /// league becomes the one priced in.
+    fn set_leagues(&self, leagues: Vec<String>) {
+        let current = current_league(&leagues);
+        *self.leagues.write().unwrap() = leagues;
+        let mut league = self.league.write().unwrap();
+        if league.choice.is_empty()
+            && let Some(name) = current
+            && league.name != name
+        {
+            tracing::info!(league = %name, "league selected");
+            league.name = name;
+        }
     }
 
     /// Run a future on the tokio runtime and await its output from GPUI.
@@ -77,7 +120,6 @@ impl Services {
     }
 }
 
-/// Pick the league and load the trade stat list (cached on disk for a day).
 /// The current challenge league: the most active league that isn't a permanent one
 /// (Standard, Hardcore) or a hardcore/solo variant.
 pub fn current_league(leagues: &[String]) -> Option<String> {
@@ -88,47 +130,109 @@ pub fn current_league(leagues: &[String]) -> Option<String> {
     leagues.iter().find(|l| !permanent(l)).or(leagues.first()).cloned()
 }
 
-async fn warm_up(services: Services, configured_league: String) {
-    match services.api.meta().await {
-        Ok(meta) => {
-            *services.leagues.write().unwrap() = meta.leagues.clone();
-            if configured_league.is_empty() {
-                services.set_league("");
-            }
-        }
-        Err(err) => tracing::warn!(%err, "price API unreachable"),
+/// How long to wait after each try that failed: twice as long every time, up to ten minutes.
+pub struct Patience(Duration);
+
+impl Patience {
+    pub fn starting(first: Duration) -> Self {
+        Self(first)
     }
-    let Some(trade) = services.trade.clone() else { return };
-    let path = config::dir().join("trade-stats.json");
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
-    let body = if fresh {
-        std::fs::read_to_string(&path).ok()
-    } else {
-        match trade.stats_json().await {
-            Ok(body) => {
-                std::fs::write(&path, &body).ok();
-                Some(body)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "could not load trade stats");
-                std::fs::read_to_string(&path).ok()
-            }
-        }
-    };
-    if let Some(index) = body.and_then(|b| StatIndex::from_json(&b).ok()) {
-        tracing::info!(stats = index.len(), "trade stat list ready");
-        services.stats.set(index).ok();
+
+    pub async fn wait(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(Duration::from_secs(600));
     }
 }
 
+/// How often Sigil looks for what only a new league or a patch changes. It can run for weeks.
+pub const LOOK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// What Sigil asks for before the player needs it. Started with Windows, it can be running
+/// before the network is there: whatever fails is tried again.
+async fn warm_up(services: Services) {
+    let bases = async {
+        let mut patience = Patience::starting(Duration::from_secs(5));
+        loop {
+            match services.api.bases(&config::dir()).await {
+                Ok(_) => {
+                    patience = Patience::starting(Duration::from_secs(5));
+                    tokio::time::sleep(LOOK_EVERY).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not load the item bases");
+                    patience.wait().await;
+                }
+            }
+        }
+    };
+    tokio::join!(follow_leagues(&services), follow_stats(&services), bases);
+}
+
+/// Keep the list of leagues, and so the current one, up to date for as long as Sigil runs.
+async fn follow_leagues(services: &Services) {
+    /// Until the first list comes Standard is priced in, which may not be the league played.
+    const FIRST_LIST: Duration = Duration::from_secs(60);
+    let mut patience = Patience::starting(Duration::from_secs(5));
+    loop {
+        match services.api.meta().await {
+            Ok(meta) if !meta.leagues.is_empty() => {
+                services.set_leagues(meta.leagues);
+                patience = Patience::starting(Duration::from_secs(5));
+                tokio::time::sleep(LOOK_EVERY).await;
+                continue;
+            }
+            Ok(_) => tracing::warn!("the price API names no league"),
+            Err(err) => tracing::warn!(%err, "price API unreachable"),
+        }
+        if services.leagues.read().unwrap().is_empty() {
+            patience.0 = patience.0.min(FIRST_LIST);
+        }
+        patience.wait().await;
+    }
+}
+
+/// Keep the trade site's list of mods up to date. It is kept on disk, and asked for again when
+/// a day old.
+async fn follow_stats(services: &Services) {
+    let Some(trade) = &services.trade else { return };
+    let path = config::dir().join("trade-stats.json");
+    let parse = |body: &str| StatIndex::from_json(body).ok().filter(|index| !index.is_empty());
+    let mut patience = Patience::starting(Duration::from_secs(30));
+    loop {
+        // The one on disk does until a newer one comes: an older list is nearly as good.
+        if services.stats.get().is_none()
+            && let Some(index) = std::fs::read_to_string(&path).ok().and_then(|body| parse(&body))
+        {
+            services.stats.set(index);
+        }
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
+        if fresh && services.stats.get().is_some() {
+            tokio::time::sleep(LOOK_EVERY).await;
+            continue;
+        }
+        match trade.stats_json().await.map(|body| (parse(&body), body)) {
+            Ok((Some(index), body)) => {
+                config::write_whole(&path, body.as_bytes()).ok();
+                services.stats.set(index);
+                patience = Patience::starting(Duration::from_secs(30));
+                tokio::time::sleep(LOOK_EVERY).await;
+                continue;
+            }
+            Ok((None, _)) => tracing::warn!("the trade site's list of mods could not be read"),
+            Err(err) => tracing::warn!(%err, "could not load trade stats"),
+        }
+        patience.wait().await;
+    }
+}
 
 fn open_panel(
     cx: &mut App,
     item: sigil_item::Item,
     services: Services,
     anchor: Option<Anchor>,
+    at: Option<(i32, i32)>,
 ) -> Task<anyhow::Result<WindowHandle<Panel>>> {
     // Beside the game's tooltip (the panel fits and re-places itself once it has measured its
     // content); without a game window, near the top-left of the screen.
@@ -148,21 +252,21 @@ fn open_panel(
     };
     cx.open_window(options, move |window, cx| {
         if let Some(h) = hwnd(window) {
-            sigil_overlay_win::style_overlay(h, false);
+            sigil_overlay_win::style_overlay(h);
         }
-        cx.new(|cx| Panel::new(item, services, anchor, cx))
+        cx.new(|cx| Panel::new(item, services, anchor, at, cx))
     })
 }
 
 /// Save the game's picture as PNG in `%APPDATA%\sigil\diagnostics` (Sigil's own windows are
 /// excluded from captures, so the picture shows exactly what recognition sees).
 fn save_snapshot() -> anyhow::Result<std::path::PathBuf> {
-    let mut frame = sigil_overlay_win::capture_game().ok_or_else(|| anyhow::anyhow!("game window not found"))?;
+    let frame = sigil_overlay_win::capture_game().ok_or_else(|| anyhow::anyhow!("game window not found"))?;
     let dir = config::dir().join("diagnostics");
     std::fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let path = dir.join(format!("sigil-{stamp}.png"));
-    let mut rgba = std::mem::take(&mut frame.bgra);
+    let mut rgba = frame.bgra.to_vec();
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
         px[3] = 255;
@@ -191,12 +295,12 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
     if typing {
         cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
     }
-    // Blocking clipboard work happens off the UI thread.
-    let text = cx
-        .background_executor()
-        .spawn(async move { sigil_overlay_win::copy_hovered_item(advanced) })
-        .await;
-    let Some(text) = text else {
+    // Where the item is: the mouse may be elsewhere by the time everything is ready.
+    let at = sigil_overlay_win::cursor_pos();
+    // Blocking clipboard work happens off the UI thread, which meanwhile gets ready to draw.
+    let copying = cx.background_executor().spawn(async move { sigil_overlay_win::copy_hovered_item(advanced) });
+    cx.update(gpu::need);
+    let Some(text) = copying.await else {
         tracing::info!(
             game_foreground = sigil_overlay_win::is_game_foreground(),
             "price check: the game copied no item text (is the cursor over an item?)"
@@ -212,7 +316,7 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
     };
     tracing::info!(base = %item.base, name = ?item.name, rarity = ?item.rarity, class = %item.class, quest = item.is_quest(), "price check: parsed item");
     if item.is_quest()
-        && let Some((x, y)) = sigil_overlay_win::cursor_pos()
+        && let Some((x, y)) = at
     {
         overlay::mark_quest_at(x, y);
     }
@@ -223,7 +327,7 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
     if let Some(handle) = popup.as_ref() {
         let (item, services) = (item.clone(), services.clone());
         let reused = handle.update(cx, |panel, window, cx| {
-            panel.replace(item, services, anchor, cx);
+            panel.replace(item, services, anchor, at, cx);
             if let Some(h) = hwnd(window) {
                 sigil_overlay_win::raise_overlay(h);
             }
@@ -234,7 +338,7 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
         }
     }
     let services = services.clone();
-    let opening = cx.update(|cx| open_panel(cx, item, services, anchor));
+    let opening = cx.update(|cx| open_panel(cx, item, services, anchor, at));
     match opening.await {
         Ok(handle) => {
             tracing::info!("price check: popup opened");
@@ -244,8 +348,8 @@ async fn price_check(cx: &mut AsyncApp, services: &Services, advanced: bool, pop
     }
 }
 
-/// Everything that wakes the UI thread. A blocking thread per source forwards into one
-/// channel, so the UI sleeps until something happens (no polling: zero CPU while idle).
+/// Everything that wakes the UI thread: it sleeps until something happens (no polling: zero
+/// CPU while idle).
 enum Event {
     Hotkey(u32),
     AltClick,
@@ -316,26 +420,37 @@ fn main() {
             .trade_search
             .then(|| TradeClient::new(&config.user_agent()).ok().map(|c| Arc::new(c.with_lock_file(config::dir().join("trade-lock")))))
             .flatten(),
-        stats: Arc::new(OnceLock::new()),
-        league: Arc::new(RwLock::new(if config.league.is_empty() { "Standard".into() } else { config.league.clone() })),
+        stats: Stats::default(),
+        league: Arc::new(RwLock::new(League {
+            choice: config.league.clone(),
+            name: if config.league.is_empty() { "Standard".into() } else { config.league.clone() },
+        })),
         leagues: Arc::new(RwLock::new(Vec::new())),
     };
-    rt_handle.spawn(warm_up(services.clone(), config.league.clone()));
+    rt_handle.spawn(warm_up(services.clone()));
 
     // Sigil lives in the tray: closing its last window (Settings, with no price on screen)
-    // must not end it. Only the tray's Quit and an update do.
-    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
+    // must not end it. Only the tray's Quit and an update do. It starts without a graphics
+    // device: see `gpu`.
+    let app = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).with_windowing(gpui::WindowingRequest::Headless);
+    app.run(move |cx: &mut App| {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
 
         // Shortcuts are registered on the UI thread, whose message loop delivers them.
         let first_run = config.first_run;
-        cx.set_global(Hotkeys::new());
+        {
+            let tx = tx.clone();
+            cx.set_global(Hotkeys::new(move |id| {
+                tx.send(Event::Hotkey(id)).ok();
+            }));
+        }
         panel::set_placed(config.popup_at.map(|[x, y]| (x, y)));
         cx.set_global(Settings(config));
         settings::reapply(cx);
         // The shortcuts are held only while the game or Sigil's price window is in front; in
         // any other program (and in Settings) the keys stay the user's.
         cx.spawn(async move |cx: &mut AsyncApp| {
+            let mut changes = front::changes();
             let mut was = None;
             loop {
                 let live = sigil_overlay_win::is_game_foreground()
@@ -345,29 +460,20 @@ fn main() {
                     was = Some(live);
                     cx.update(|cx| cx.global_mut::<Hotkeys>().set_live(live));
                 }
-                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if changes.changed().await.is_err() {
+                    break;
+                }
             }
         })
         .detach();
         {
-            // The mouse hook is cheap and does nothing unless Alt+click is switched on.
             let tx = tx.clone();
-            sigil_overlay_win::watch_alt_click(move || {
-                tx.send(Event::AltClick).ok();
+            sigil_overlay_win::watch_input(move |input| match input {
+                sigil_overlay_win::Input::Front => front::changed(),
+                sigil_overlay_win::Input::AltClick => {
+                    tx.send(Event::AltClick).ok();
+                }
             });
-        }
-        {
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name("sigil-hotkeys".into())
-                .spawn(move || {
-                    while let Ok(event) = GlobalHotKeyEvent::receiver().recv() {
-                        if event.state == HotKeyState::Pressed && tx.send(Event::Hotkey(event.id)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .expect("hotkey thread");
         }
 
         {
@@ -428,8 +534,8 @@ fn main() {
         }
         if cx.global::<Settings>().0.screen_prices {
             overlay::start(cx, services.clone());
-            ratebar::start(cx, services.clone());
         }
+        ratebar::start(cx, services.clone());
         tracing::info!(
             hotkey = %cx.global::<Settings>().0.hotkey_price_check,
             "Sigil ready: hover an item in Path of Exile 2 and press the price-check shortcut (change it from the tray icon)"
@@ -440,6 +546,8 @@ fn main() {
             let _tray = tray; // keep the icon alive
             let mut popup: Option<WindowHandle<Panel>> = None;
             let mut settings_window: Option<WindowHandle<SettingsView>> = None;
+            // Brings a build that could not be put in place yet up again: one at a time.
+            let mut _update_later: Option<Task<()>> = None;
             while let Some(event) = events.recv().await {
                 match event {
                     Event::AltClick => {
@@ -489,8 +597,8 @@ fn main() {
                         }
                     }
                     Event::OpenSettings => {
-                        let existing = settings_window.clone();
-                        if let Some(opening) = cx.update(|cx| settings::open(cx, existing, services.clone())) {
+                        cx.update(gpu::need);
+                        if let Some(opening) = cx.update(|cx| settings::open(cx, settings_window, services.clone())) {
                             match opening.await {
                                 Ok(handle) => settings_window = Some(handle),
                                 Err(err) => tracing::warn!(%err, "could not open settings"),
@@ -498,15 +606,17 @@ fn main() {
                         }
                     }
                     Event::UpdateReady(path) => {
-                        // Never restart under an open price popup (a search may be running in it).
+                        // Never restart under an open price popup (a search may be running in it),
+                        // nor while a shortcut is being chosen in the settings.
                         let popup_open = popup.as_ref().is_some_and(|h| h.update(cx, |_, _, _| ()).is_ok());
-                        if popup_open {
-                            tracing::info!("updater: a price popup is open, waiting for it to close");
+                        let recording = settings_window.as_ref().is_some_and(|h| h.update(cx, |v, _, _| v.recording()).unwrap_or(false));
+                        if popup_open || recording {
+                            tracing::info!("updater: one of Sigil's windows is in use, waiting for it to close");
                             let tx = update_tx.clone();
-                            services.rt.spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            _update_later = Some(cx.spawn(async move |cx: &mut AsyncApp| {
+                                cx.background_executor().timer(Duration::from_secs(15)).await;
                                 tx.send(Event::UpdateReady(path)).ok();
-                            });
+                            }));
                             continue;
                         }
                         match updater::install(&path) {
@@ -529,4 +639,6 @@ fn main() {
         })
         .detach();
     });
+    // What was last clicked in the settings may still be on its way to the disk.
+    config::finish_saves();
 }

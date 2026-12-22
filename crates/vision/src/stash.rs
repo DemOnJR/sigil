@@ -4,6 +4,7 @@
 //! slots both show the picture (empty ones darkened), so a tab is told apart even when empty,
 //! and only slots that are bright enough get a price.
 
+use crate::sample::Sample;
 use crate::{Catalog, Image, SMALL_MAX};
 
 /// One slot: centre and size in reference pixels, and the item the game keeps there.
@@ -83,6 +84,7 @@ pub fn free_slots(img: &Image, layouts: &StashLayouts, read: &StashRead) -> Vec<
 /// The open special tab, if one is open.
 pub fn read_stash(img: &Image, layouts: &StashLayouts, catalog: &Catalog) -> Option<StashRead> {
     let k = img.height as f32 / layouts.reference_height;
+    let mut sample = Sample::default();
     let mut best: Option<(f32, StashRead)> = None;
     for (t, tab) in layouts.tabs.iter().enumerate() {
         for drop in [0.0, layouts.folder_drop] {
@@ -99,21 +101,24 @@ pub fn read_stash(img: &Image, layouts: &StashLayouts, catalog: &Catalog) -> Opt
             // must not make the whole tab unknown.
             let probe = tab.slots.len().min(PROBE);
             let step = (tab.slots.len() / probe.max(1)).max(1);
-            let matched = tab
-                .slots
-                .iter()
-                .step_by(step)
-                .take(probe)
-                .filter(|s| catalog.compare(img, rect(s), s.item).is_some_and(|(d, _)| d <= SMALL_MAX))
-                .count();
-            if (matched as f32) < probe as f32 * OPEN_SHARE {
+            let needed = probe as f32 * OPEN_SHARE;
+            let (mut matched, mut left) = (0, probe);
+            for s in tab.slots.iter().step_by(step).take(probe) {
+                left -= 1;
+                matched += catalog.compare_within(img, rect(s), s.item, SMALL_MAX, &mut sample).is_some_and(|(d, _)| d <= SMALL_MAX) as usize;
+                // Settled one way or the other.
+                if matched as f32 >= needed || ((matched + left) as f32) < needed {
+                    break;
+                }
+            }
+            if (matched as f32) < needed {
                 continue;
             }
             let mut shown = 0;
             let mut hits = Vec::new();
             for s in &tab.slots {
                 let r = rect(s);
-                let Some((distance, brightness)) = catalog.compare(img, r, s.item) else { continue };
+                let Some((distance, brightness)) = catalog.compare_within(img, r, s.item, FILLED_MAX, &mut sample) else { continue };
                 if distance <= SMALL_MAX {
                     shown += 1;
                     hits.push(SlotHit { rect: r, item: s.item, distance, brightness });

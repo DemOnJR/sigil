@@ -6,12 +6,15 @@
 //! No calibration: grids are found by their 1-pixel cell lines, at any resolution.
 
 mod grid;
+mod lines;
 mod matcher;
+mod sample;
 mod stash;
 mod tooltip;
+mod wide;
 
 pub use grid::{Grid, find_grids};
-pub use matcher::{Catalog, Hit, Icon, SMALL_MARGIN, SMALL_MAX, SMALL_SURE, recognise};
+pub use matcher::{Catalog, Hit, Icon, Memory, SMALL_MARGIN, SMALL_MAX, SMALL_SURE, recognise};
 pub use stash::{FILLED_BRIGHTNESS, Slot, SlotHit, StashLayouts, StashRead, TabLayout, free_slots, read_stash};
 pub use tooltip::{Panel, find_tooltip};
 
@@ -71,32 +74,4 @@ pub fn fingerprint(rgba: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) 
         }
     }
     out
-}
-
-/// Average colour (RGB) of a screen rectangle shrunk to `out_w`×`out_h` cells, written as
-/// RGB into `out` (len `out_w * out_h * 3`).
-pub(crate) fn sample_rect(img: &Image, x: f32, y: f32, w: f32, h: f32, out_w: usize, out_h: usize, out: &mut [f32]) {
-    for oy in 0..out_h {
-        let ya = (y + h * oy as f32 / out_h as f32) as usize;
-        let yb = ((y + h * (oy + 1) as f32 / out_h as f32) as usize).max(ya + 1).min(img.height);
-        for ox in 0..out_w {
-            let xa = (x + w * ox as f32 / out_w as f32) as usize;
-            let xb = ((x + w * (ox + 1) as f32 / out_w as f32) as usize).max(xa + 1).min(img.width);
-            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-            for yy in ya..yb {
-                for xx in xa..xb {
-                    let [pr, pg, pb] = img.rgb(xx, yy);
-                    r += pr as u32;
-                    g += pg as u32;
-                    b += pb as u32;
-                    n += 1;
-                }
-            }
-            let n = n.max(1) as f32;
-            let o = (oy * out_w + ox) * 3;
-            out[o] = r as f32 / n / 255.0;
-            out[o + 1] = g as f32 / n / 255.0;
-            out[o + 2] = b as f32 / n / 255.0;
-        }
-    }
 }

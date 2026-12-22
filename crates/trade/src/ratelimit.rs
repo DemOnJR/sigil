@@ -44,6 +44,12 @@ pub struct Limiter {
 /// Safety margin: treat each rule as one request smaller than the server says.
 const MARGIN: u32 = 1;
 
+/// The requests of a window never sent: one, or a quarter of them while someone else searches
+/// from this IP, whose requests between ours are invisible.
+fn margin(rule: &Rule, shared: bool) -> u32 {
+    if shared { MARGIN.max(rule.max / 4) } else { MARGIN }
+}
+
 impl Limiter {
     /// Until the first response arrives we assume conservative limits.
     pub fn new() -> Self {
@@ -63,13 +69,9 @@ impl Limiter {
         }
         self.prune(now);
         let mut wait = Duration::ZERO;
-        // Someone else searches from this IP: their requests between ours are invisible, so
-        // leave them a quarter of each window instead of one request.
-        let longest = self.rules.iter().map(|r| r.period).max().unwrap_or_default();
-        let shared = self.foreign.is_some_and(|at| now - at < longest);
+        let shared = self.shared(now);
         for rule in &self.rules {
-            let margin = if shared { MARGIN.max(rule.max / 4) } else { MARGIN };
-            let allowed = rule.max.saturating_sub(margin).max(1) as usize;
+            let allowed = rule.max.saturating_sub(margin(rule, shared)).max(1) as usize;
             let in_window: Vec<_> = self.sent.iter().filter(|t| now - **t < rule.period).collect();
             if in_window.len() >= allowed {
                 // Wait until enough old requests leave the window.
@@ -145,11 +147,32 @@ impl Limiter {
         self.prune(now);
         self.rules
             .iter()
-            .map(|rule| {
-                let used = self.sent.iter().filter(|t| now - **t < rule.period).count() as u32;
-                Budget { remaining: rule.max.saturating_sub(used), max: rule.max, period: rule.period }
-            })
+            .map(|rule| Budget { remaining: self.left(rule, now), max: rule.max, period: rule.period })
             .min_by_key(|b| (b.remaining, std::cmp::Reverse(b.period)))
+    }
+
+    /// Whether a request the player did not ask for may go out. It leaves them `reserve`
+    /// requests of every window of a minute or more, and half of a shorter one, which is full
+    /// again in moments.
+    pub fn spares(&mut self, now: Instant, reserve: u32) -> bool {
+        self.prune(now);
+        let shared = self.shared(now);
+        self.rules.iter().all(|rule| {
+            // What the margin takes is not the player's to use either.
+            let left = self.left(rule, now).checked_sub(margin(rule, shared));
+            left.is_some_and(|left| if rule.period >= Duration::from_secs(60) { left >= reserve } else { left * 2 >= rule.max })
+        })
+    }
+
+    /// Whether someone else has been searching from this IP lately.
+    fn shared(&self, now: Instant) -> bool {
+        let longest = self.rules.iter().map(|r| r.period).max().unwrap_or_default();
+        self.foreign.is_some_and(|at| now - at < longest)
+    }
+
+    fn left(&self, rule: &Rule, now: Instant) -> u32 {
+        let used = self.sent.iter().filter(|t| now - **t < rule.period).count() as u32;
+        rule.max.saturating_sub(used)
     }
 
     fn prune(&mut self, now: Instant) {
@@ -233,6 +256,38 @@ mod tests {
         }
         let wait = l.delay(t0 + Duration::from_secs(4));
         assert_eq!(wait, Duration::from_secs(6)); // first request leaves the window at t=10
+    }
+
+    #[test]
+    fn requests_nobody_asked_for_leave_some_to_the_player() {
+        let mut l = Limiter::new();
+        let now = Instant::now();
+        assert!(l.spares(now, 4), "nothing sent yet");
+        l.record(now);
+        l.update(now, headers(&[
+            ("X-Rate-Limit-Rules", "Ip"),
+            ("X-Rate-Limit-Ip", "5:10:60,15:60:300,30:300:1800"),
+            ("X-Rate-Limit-Ip-State", "1:10:0,1:60:0,1:300:0"),
+        ]));
+        assert_eq!(l.budget(now).map(|b| (b.remaining, b.max)), Some((4, 5)));
+        assert!(l.spares(now, 4), "four of the short window's five are left");
+        l.record(now);
+        assert!(!l.spares(now, 4), "another one would leave less than half of the short window");
+        // Ten seconds later that one is full again; the longer ones fill up.
+        let later = now + Duration::from_secs(11);
+        assert!(l.spares(later, 4));
+        assert!(l.spares(later, 12), "13 of 15 are left");
+        assert!(!l.spares(later, 13));
+        // Another program has sent 6 of the minute's 15 as well: a quarter (3) is kept for it,
+        // so of the 7 left the player can use 4.
+        l.update(later, headers(&[
+            ("X-Rate-Limit-Rules", "Ip"),
+            ("X-Rate-Limit-Ip", "5:10:60,15:60:300,30:300:1800"),
+            ("X-Rate-Limit-Ip-State", "0:10:0,8:60:0,8:300:0"),
+        ]));
+        assert!(l.spares(later, 4));
+        l.record(later);
+        assert!(!l.spares(later, 4), "that would leave the player three");
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub enum TradeError {
     Http(#[from] reqwest::Error),
     #[error("trade site error {code}: {message}")]
     Api { code: i64, message: String },
-    /// The site itself failed (its answer, twice, for 502-504).
+    /// The site itself failed (502-504 is asked once more first, when the limits allow it soon).
     #[error("the trade site is having trouble ({0}). Press Search to try again")]
     Down(u16),
     #[error("rate limited, retry in {0:?}")]
@@ -53,6 +53,9 @@ pub struct StatIndex {
     /// and `(Flask)`. A mod's own text does not say which one it is, so a search asks for
     /// any of them.
     variants: HashMap<(String, String), Vec<String>>,
+    /// The texts of `by_kind_and_text` by group, each after its [`loose`] form: what a line
+    /// read off the screen is compared with, made once rather than on every look.
+    words: HashMap<String, Vec<(Box<str>, Box<str>)>>,
 }
 
 impl StatIndex {
@@ -80,7 +83,11 @@ impl StatIndex {
             }
             by_kind_and_text.entry((group.to_owned(), text)).or_insert(entry.id);
         }
-        Ok(Self { by_kind_and_text, local, variants })
+        let mut words = HashMap::<String, Vec<(Box<str>, Box<str>)>>::new();
+        for (group, text) in by_kind_and_text.keys() {
+            words.entry(group.clone()).or_default().push((loose(text).into(), text.as_str().into()));
+        }
+        Ok(Self { by_kind_and_text, local, variants, words })
     }
 
     /// The stat of a mod as it is on `item`: the "(Local)" one where the trade site has it
@@ -131,18 +138,19 @@ impl StatIndex {
         if want.len() < 6 {
             return None;
         }
+        let known = self.words.get(group)?;
+        // The very words of a known text, as most lines read: nothing can be closer.
+        if let Some((_, text)) = known.iter().find(|(have, _)| **have == *want) {
+            return Some(&**text);
+        }
         let mut best: Option<(&str, f32)> = None;
-        for (g, text) in self.by_kind_and_text.keys() {
-            if g != group {
-                continue;
-            }
-            let have = loose(text);
+        for (have, text) in known {
             if have.len().abs_diff(want.len()) > 3 {
                 continue;
             }
-            let s = similarity(&want, &have);
+            let s = similarity(&want, have);
             if s >= 0.9 && best.is_none_or(|(_, b)| s > b) {
-                best = Some((text.as_str(), s));
+                best = Some((&**text, s));
             }
         }
         best.map(|(t, _)| t)
@@ -153,19 +161,20 @@ impl StatIndex {
     /// Like [`StatIndex::closest`], comparing the words only: for a line whose numbers
     /// were not read.
     pub fn closest_words(&self, group: &str, words: &str) -> Option<&str> {
-        let bare = |t: &str| loose(t).replace('#', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-        let want = bare(words);
+        // A loose text without its numbers' places.
+        let bare = |t: &str| t.replace('#', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let want = bare(&loose(words));
         if want.len() < 8 {
             return None;
         }
-        self.by_kind_and_text
-            .keys()
-            .filter(|(g, _)| g == group)
-            .find(|(_, text)| {
-                let have = bare(text);
+        self.words
+            .get(group)?
+            .iter()
+            .find(|(have, _)| {
+                let have = bare(have);
                 have.len().abs_diff(want.len()) <= 2 && similarity(&want, &have) >= 0.92
             })
-            .map(|(_, text)| text.as_str())
+            .map(|(_, text)| &**text)
     }
 }
 
@@ -476,11 +485,25 @@ pub fn require(query: &mut Value, group: &str, key: &str, min: f64) {
         query["query"]["filters"][group]["filters"][key] = if key == "area_level" { json!({ "min": min, "max": min }) } else { json!({ "min": min }) };
         return;
     }
-    let filter = json!({ "id": key, "value": { "min": min } });
-    match query["query"].get_mut("stats").and_then(|s| s.get_mut(0)).and_then(|s| s.get_mut("filters")).and_then(Value::as_array_mut) {
-        Some(filters) => filters.push(filter),
-        None => query["query"]["stats"] = json!([{ "type": "and", "filters": [filter] }]),
+    and_filters(query).push(json!({ "id": key, "value": { "min": min } }));
+}
+
+/// The filters of a search's stat group of type "and", which is added when there is none: a
+/// filter every listing has to match must not join an "any one of" group.
+pub fn and_filters(query: &mut Value) -> &mut Vec<Value> {
+    let stats = &mut query["query"]["stats"];
+    if !stats.is_array() {
+        *stats = json!([]);
     }
+    let groups = stats.as_array_mut().expect("an array of groups");
+    let at = match groups.iter().position(|g| g["type"] == "and" && g["filters"].is_array()) {
+        Some(at) => at,
+        None => {
+            groups.push(json!({ "type": "and", "filters": [] }));
+            groups.len() - 1
+        }
+    };
+    groups[at]["filters"].as_array_mut().expect("an array of filters")
 }
 
 /// How long ago a listing may have been made, as the trade site names it.
@@ -752,9 +775,8 @@ impl TradeClient {
     pub fn with_lock_file(mut self, file: std::path::PathBuf) -> Self {
         let until = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        // A lockout never lasts longer than half an hour: anything more is a bad clock.
-        if until > now && until - now <= 1800 {
-            self.search_limit.get_mut().block_for(Instant::now(), Duration::from_secs(until - now));
+        if let Some(left) = lockout_left(until, now) {
+            self.search_limit.get_mut().block_for(Instant::now(), left);
         }
         self.lock_file = Some(file);
         self
@@ -778,6 +800,11 @@ impl TradeClient {
 
     pub async fn search_budget(&self) -> Option<Budget> {
         self.search_limit.lock().await.budget(Instant::now())
+    }
+
+    /// Whether a search the player did not ask for may go out (see [`Limiter::spares`]).
+    pub async fn spares_search(&self, reserve: u32) -> bool {
+        self.search_limit.lock().await.spares(Instant::now(), reserve)
     }
 
     /// `GET /api/trade2/data/stats`, raw body (cache it on disk; refresh daily).
@@ -874,13 +901,17 @@ impl TradeClient {
         tokio::time::sleep(wait).await;
         limiter.record(Instant::now());
         // The trade site now and then answers 502-504 for a request that works a moment
-        // later: such an answer is asked once more (and counted as a request of its own).
+        // later: such an answer is asked once more (and counted as a request of its own),
+        // unless the limits would keep that waiting: the limiter is held all the while.
         let again = req.try_clone();
         let mut resp = req.send().await?;
         if matches!(resp.status().as_u16(), 502..=504) && let Some(again) = again {
-            tokio::time::sleep(Duration::from_millis(1200).max(limiter.delay(Instant::now()))).await;
-            limiter.record(Instant::now());
-            resp = again.send().await?;
+            let wait = Duration::from_millis(1200).max(limiter.delay(Instant::now()));
+            if wait <= Duration::from_secs(5) {
+                tokio::time::sleep(wait).await;
+                limiter.record(Instant::now());
+                resp = again.send().await?;
+            }
         }
         let now = Instant::now();
         let headers = resp.headers().clone();
@@ -916,6 +947,12 @@ impl TradeClient {
         }
         Ok(resp)
     }
+}
+
+/// How long a saved lockout (the Unix second it ends) still lasts. None of the trade site's
+/// lasts two hours: one further off was saved by a wrong clock.
+fn lockout_left(until: u64, now: u64) -> Option<Duration> {
+    (until > now && until - now <= 7200).then(|| Duration::from_secs(until - now))
 }
 
 /// Display name of a trade-site currency id (`divine` → `Divine Orb`), so its value can be
@@ -1155,6 +1192,70 @@ mod tests {
         {"id":"implicit.stat_4220027924","text":"#% to Cold Resistance","type":"implicit"}]}]}"##;
 
     const RARE: &str = "Item Class: Rings\nRarity: Rare\nGloom Loop\nSapphire Ring\n--------\nItem Level: 75\n--------\n+20% to Cold Resistance (implicit)\n--------\n+32 to maximum Life\n+15% to Fire Resistance\nSome unknown mod 5\n";
+
+    #[test]
+    fn a_required_stat_never_joins_an_any_one_of_group() {
+        let mut query = json!({ "query": { "stats": [
+            { "type": "count", "value": { "min": 1 }, "filters": [{ "id": "a" }, { "id": "b" }] },
+            { "type": "weight2", "filters": [] },
+        ] } });
+        require(&mut query, "stat", "c", 2.0);
+        and_filters(&mut query).push(json!({ "id": "d" }));
+        let groups = query["query"]["stats"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["filters"].as_array().unwrap().len(), 2);
+        assert_eq!(groups[2], json!({ "type": "and", "filters": [{ "id": "c", "value": { "min": 2.0 } }, { "id": "d" }] }));
+        let mut bare = json!({ "query": {} });
+        assert!(and_filters(&mut bare).is_empty());
+        assert_eq!(bare["query"]["stats"], json!([{ "type": "and", "filters": [] }]));
+    }
+
+    #[test]
+    fn a_saved_lockout_holds_unless_the_clock_was_wrong() {
+        assert_eq!(lockout_left(4_600, 1_000), Some(Duration::from_secs(3600)));
+        assert_eq!(lockout_left(8_200, 1_000), Some(Duration::from_secs(7200)));
+        assert_eq!(lockout_left(8_201, 1_000), None);
+        assert_eq!(lockout_left(1_000, 1_000), None);
+        assert_eq!(lockout_left(0, 1_000), None);
+    }
+
+    #[test]
+    fn the_prepared_texts_find_what_a_walk_of_the_whole_list_finds() {
+        let stats = StatIndex::from_json(STATS).unwrap();
+        // Walks every stat and lower-cases it on the spot: the plain way to the same answers.
+        let closest = |group: &str, read: &str| {
+            let want = loose(read);
+            let mut best: Option<(&str, f32)> = None;
+            for (g, text) in stats.by_kind_and_text.keys() {
+                let have = loose(text);
+                if want.len() < 6 || g != group || have.len().abs_diff(want.len()) > 3 {
+                    continue;
+                }
+                let s = similarity(&want, &have);
+                if s >= 0.9 && best.is_none_or(|(_, b)| s > b) {
+                    best = Some((text.as_str(), s));
+                }
+            }
+            best.map(|(t, _)| t)
+        };
+        let closest_words = |group: &str, read: &str| {
+            let bare = |t: &str| loose(t).replace('#', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let want = bare(read);
+            stats.by_kind_and_text.keys().find_map(|(g, text)| {
+                let have = bare(text);
+                (want.len() >= 8 && g == group && have.len().abs_diff(want.len()) <= 2 && similarity(&want, &have) >= 0.92)
+                    .then_some(text.as_str())
+            })
+        };
+        // As written, in other letters and signs, a letter misread, and no stat at all.
+        for read in ["# to maximum life", "+32 to Maximum Life", "+32 to maximun Life", "15% to Fire Resistance", "+15 to Fire Resistancc", "to Cold Resistance", "Some unknown mod 5", "Life"] {
+            for group in ["explicit", "implicit", "rune"] {
+                assert_eq!(stats.closest(group, read), closest(group, read), "{group}: {read}");
+                assert_eq!(stats.closest_words(group, read), closest_words(group, read), "{group}: {read}");
+            }
+        }
+        assert_eq!(stats.closest("explicit", "+32 to maximun Life"), Some("# to maximum life"));
+    }
 
     #[test]
     fn stat_index_matches_item_mods() {

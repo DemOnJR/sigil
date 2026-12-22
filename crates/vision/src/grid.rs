@@ -4,6 +4,8 @@
 //! the lattice has holes, but the empty cells around them keep enough crossings to find it.
 
 use crate::Image;
+use crate::lines::{RIDGE as LINE_RIDGE, crossings};
+use crate::wide::{light, wide, word};
 
 /// One grid on screen: top-left corner, cell size (px, may be fractional), and size in cells.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,26 +29,38 @@ impl Grid {
         let inset = w * 0.18;
         let (x0, y0) = ((x + inset) as usize, (y + inset) as usize);
         let (x1, y1) = (((x + w - inset) as usize).min(img.width), ((y + h - inset) as usize).min(img.height));
-        let (mut sum, mut sq, mut n) = (0f32, 0f32, 0f32);
-        for yy in y0..y1 {
-            for xx in x0..x1 {
-                let [r, g, b] = img.rgb(xx, yy);
-                let v = (r as f32 + g as f32 + b as f32) / 3.0;
-                sum += v;
-                sq += v * v;
-                n += 1.0;
-            }
-        }
-        if n == 0.0 {
+        if x0 >= x1 || y0 >= y1 {
             return false;
         }
-        let mean = sum / n;
-        let std = (sq / n - mean * mean).max(0.0).sqrt();
+        let (sum, squares) = light_sums(img.bgra, img.width, (x0, x1), (y0, y1));
+        let n = ((x1 - x0) * (y1 - y0)) as f64;
+        let mean = sum as f64 / 3.0 / n;
+        let std = (squares as f64 / 9.0 / n - mean * mean).max(0.0).sqrt();
         mean < 22.0 && std < 7.0
     }
 }
 
-const RIDGE: i16 = 6;
+wide! {
+    /// The light of every pixel in columns `x` and rows `y` (first to one past the last), three
+    /// times its grey, added up; and the squares of those. In whole numbers.
+    fn light_sums(bgra: &[u8], width: usize, x: (usize, usize), y: (usize, usize)) -> (u64, u64) {
+        let (mut sum, mut squares) = (0u64, 0u64);
+        for yy in y.0..y.1 {
+            let (px, _) = bgra[(yy * width + x.0) * 4..(yy * width + x.1) * 4].as_chunks::<4>();
+            let (mut s, mut q) = (0u32, 0u32);
+            for p in px {
+                let v = light(word(p));
+                s += v;
+                q += v * v;
+            }
+            sum += u64::from(s);
+            squares += u64::from(q);
+        }
+        (sum, squares)
+    }
+}
+
+const RIDGE: i16 = LINE_RIDGE as i16;
 
 /// Find every item grid in the picture.
 pub fn find_grids(img: &Image) -> Vec<Grid> {
@@ -54,68 +68,7 @@ pub fn find_grids(img: &Image) -> Vec<Grid> {
     if w < 64 || h < 64 {
         return Vec::new();
     }
-    let gray: Vec<i16> = img.bgra.chunks_exact(4).map(|p| (p[0] as i16 + p[1] as i16 + p[2] as i16) / 3).collect();
-    let g = |x: usize, y: usize| gray[y * w + x];
-    let min_run = (h / 40).max(16);
-
-    // Long vertical and horizontal runs of ridge pixels (gaps of up to 2 px are bridged).
-    let mut vert = vec![false; w * h];
-    for x in 2..w - 2 {
-        let mut start = None;
-        let mut last = 0;
-        for y in 0..=h {
-            let ridge = y < h && {
-                let c = g(x, y);
-                c > g(x - 2, y) + RIDGE && c > g(x + 2, y) + RIDGE
-            };
-            if ridge {
-                if start.is_none() {
-                    start = Some(y);
-                }
-                last = y;
-            } else if let Some(s) = start {
-                if y >= h || y - last > 2 {
-                    if last + 1 - s >= min_run {
-                        for yy in s..=last {
-                            vert[yy * w + x] = true;
-                        }
-                    }
-                    start = None;
-                }
-            }
-        }
-    }
-    let mut points: Vec<(usize, usize)> = Vec::new();
-    for y in 2..h - 2 {
-        let mut start = None;
-        let mut last = 0;
-        for x in 0..=w {
-            let ridge = x < w && {
-                let c = g(x, y);
-                c > g(x, y - 2) + RIDGE && c > g(x, y + 2) + RIDGE
-            };
-            if ridge {
-                if start.is_none() {
-                    start = Some(x);
-                }
-                last = x;
-            } else if let Some(s) = start {
-                if x >= w || x - last > 2 {
-                    if last + 1 - s >= min_run {
-                        // Crossings with a long vertical run (±1 px) along this horizontal run.
-                        for xx in s..=last {
-                            let hit = (y.saturating_sub(1)..=(y + 1).min(h - 1))
-                                .any(|yy| (xx.saturating_sub(1)..=(xx + 1).min(w - 1)).any(|xc| vert[yy * w + xc]));
-                            if hit {
-                                points.push((xx, y));
-                            }
-                        }
-                    }
-                    start = None;
-                }
-            }
-        }
-    }
+    let points = crossings(img, (h / 40).max(16));
     lattices(img, &dedupe(points), h)
 }
 

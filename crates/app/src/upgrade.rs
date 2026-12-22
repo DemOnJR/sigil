@@ -219,7 +219,7 @@ fn kind(class: &str) -> Option<&'static str> {
         Some("Jewel")
     } else if has(&["Body Armour", "Helmet", "Glove", "Boot", "Shield", "Buckler", "Foci", "Focus"]) {
         Some("Armour")
-    } else if has(&["Mace", "Sword", "Axe", "Bow", "Wand", "Stave", "Staff", "Sceptre", "Spear", "Flail", "Dagger", "Claw"]) {
+    } else if has(&["Mace", "Sword", "Axe", "Bow", "Crossbow", "Wand", "Stave", "Quarterstave", "Staff", "Sceptre", "Spear", "Flail", "Dagger", "Claw", "Talisman"]) {
         Some("Weapon")
     } else {
         None
@@ -697,6 +697,20 @@ mod tests {
         for t in &found {
             let way: Vec<&str> = t.steps.iter().map(|c| c.name.as_str()).collect();
             println!("  {:?} {} {} [{:?}] · {} · {:.1} ex · one of {}", t.seen, if t.prefix { "P" } else { "S" }, t.text, t.lord, way.join(" + "), t.cost_ex, t.among);
+        }
+    }
+
+    #[test]
+    fn every_weapon_class_is_a_weapon() {
+        let classes = [
+            "Claws", "Daggers", "One Hand Swords", "One Hand Axes", "One Hand Maces", "Spears", "Flails", "Two Hand Swords", "Two Hand Axes",
+            "Two Hand Maces", "Quarterstaves", "Talismans", "Bows", "Crossbows", "Wands", "Sceptres", "Staves",
+        ];
+        let mut weapon = item("Rare", "");
+        for class in classes {
+            weapon.class = class.into();
+            assert!(weapon.trade_category().is_some_and(|c| c.starts_with("weapon.")), "{class}");
+            assert_eq!(kind(class), Some("Weapon"), "{class}");
         }
     }
 

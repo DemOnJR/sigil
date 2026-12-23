@@ -207,14 +207,15 @@ pub fn ladders(item: &Item, possible: &Possible) -> Vec<Ladder> {
         .zip(1u16..)
         .filter_map(|(head, block)| {
             let (affix, name) = affixes(head).pop()?;
-            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| m.block == block).collect();
+            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| m.of_block(block)).collect();
             let side = if affix == Affix::Prefix { &possible.prefix } else { &possible.suffix };
             let named = || side.iter().filter(|f| f.tiers.iter().any(|t| t.name == name));
             // Two modifiers can share a name: then the one that says what the item says.
             let says = |f: &&Family| f.tiers.iter().any(|t| t.text.lines().any(|l| mods.iter().any(|m| m.template() == stat_template(l))));
             let family = named().find(says).or_else(|| named().next())?;
             let at = family.tiers.iter().position(|t| t.name == name)?;
-            let own = mods.iter().find_map(|m| m.tier).map_or(family.tiers.len() - at, usize::from);
+            let tier = head.split_once("(Tier: ").and_then(|(_, t)| t.split(')').next()?.trim().parse().ok());
+            let own = tier.unwrap_or(family.tiers.len() - at);
             let bands = family
                 .tiers
                 .iter()

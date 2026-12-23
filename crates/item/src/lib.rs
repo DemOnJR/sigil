@@ -113,11 +113,19 @@ pub struct Mod {
     /// Which `{ ... }` line of the advanced copy the mod stands under, counted from 1 (0:
     /// none). One modifier can take several lines.
     pub block: u16,
+    /// The other modifiers a line adds up, by the same count (a listed item's: the trade site
+    /// writes two rolls of one stat as one line).
+    pub also: Vec<u16>,
     /// A modifier corruption put on a unique (`{ Vaal Unique Modifier }`).
     pub vaal: bool,
 }
 
 impl Mod {
+    /// Whether the line is that modifier's (see [`Mod::block`]), or counts it in.
+    pub fn of_block(&self, block: u16) -> bool {
+        block > 0 && (self.block == block || self.also.contains(&block))
+    }
+
     /// The text with every number replaced by `#`, the form used by the trade stat list.
     /// `+32 to maximum Life` → `+# to maximum Life`.
     pub fn template(&self) -> String {
@@ -698,7 +706,7 @@ fn parse_mod(line: &str, header: &Header, advanced: bool) -> Option<Mod> {
     }
     let kind = named.or(header.kind).unwrap_or_default();
     let source = header.name.clone().filter(|_| kind == ModKind::Rune && header.affix.is_none());
-    Some(Mod { text, display, kind, values, ranges, affix: header.affix, tier: header.tier, source, block: header.block, vaal: header.vaal })
+    Some(Mod { text, display, kind, values, ranges, affix: header.affix, tier: header.tier, source, block: header.block, also: Vec::new(), vaal: header.vaal })
 }
 
 /// Whether the number between two pieces of a modifier's text belongs to its words, not to what

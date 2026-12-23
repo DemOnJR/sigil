@@ -718,6 +718,9 @@ pub fn listed_item(v: &Value) -> Option<Item> {
         properties.push(format!("Requires: {}", needs.join(", ")));
     }
     let mut mods = Vec::new();
+    // Its prefixes and suffixes, headed as the game's advanced copy heads them: that is what
+    // finds their tiers.
+    let mut heads: Vec<String> = Vec::new();
     for (key, kind) in [
         ("enchantMods", ModKind::Enchant),
         ("runeMods", ModKind::Rune),
@@ -737,16 +740,39 @@ pub fn listed_item(v: &Value) -> Option<Item> {
                 _ => None,
             };
             let tier = rolled.get(1..).and_then(|t| t.parse::<u8>().ok());
+            let mut blocks: Vec<u16> = Vec::new();
+            for part in m["mods"].as_array().into_iter().flatten() {
+                let (name, tier) = (part["name"].as_str().unwrap_or(""), part["tier"].as_str().unwrap_or(""));
+                let side = match tier.chars().next() {
+                    Some('P') => "Prefix",
+                    Some('S') => "Suffix",
+                    _ => continue,
+                };
+                let head = format!("{{ {side} Modifier \"{name}\" (Tier: {}) }}", &tier[1..]);
+                // A modifier of two lines is named at both.
+                let at = heads.iter().position(|h| *h == head).unwrap_or_else(|| {
+                    heads.push(head);
+                    heads.len() - 1
+                });
+                blocks.push(at as u16 + 1);
+            }
+            let block = if blocks.is_empty() { 0 } else { blocks.remove(0) };
             for part in plain(line).lines() {
                 let text = part.to_owned();
-                mods.push(Mod { display: text.clone(), text, kind, affix, tier, ..Mod::default() });
+                mods.push(Mod { display: text.clone(), text, kind, affix, tier, block, also: blocks.clone(), ..Mod::default() });
             }
         }
     }
+    // A magic item has its base inside its name.
+    let (name, base) = match text("baseType").filter(|b| rarity == Some(Rarity::Magic) && *b != base) {
+        Some(inner) => (Some(base), inner),
+        None => (text("name"), base),
+    };
     Some(Item {
+        raw: heads.join("\n"),
         class,
         rarity,
-        name: text("name"),
+        name,
         base,
         item_level: v["ilvl"].as_u64().map(|l| l as u32).filter(|l| *l > 0),
         corrupted: v["corrupted"].as_bool().unwrap_or(false),
@@ -1187,6 +1213,23 @@ mod tests {
         assert_eq!((item.mods[2].affix, item.mods[2].tier), (Some(sigil_item::Affix::Prefix), Some(1)));
         let lines: Vec<_> = item.mods.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(lines, ["Allies in your Presence deal 40% increased Damage", "+190 to maximum Mana", "+4 to Level of all Minion Skills"]);
+    }
+
+    #[test]
+    fn a_listed_items_modifiers_are_told_apart() {
+        let v = serde_json::json!({
+            "rarity": "Magic", "name": "", "typeLine": "Heavy Maul of Skill", "baseType": "Maul",
+            "explicitMods": [
+                { "description": "90% increased [Physical] Damage", "mods": [{ "name": "Heavy", "tier": "P5" }, { "name": "Squire's", "tier": "P7" }] },
+                { "description": "+30 to [Accuracy|Accuracy] Rating", "mods": [{ "name": "Squire's", "tier": "P7" }] },
+                { "description": "5% increased Attack Speed", "mods": [{ "name": "of Skill", "tier": "S8" }] },
+            ],
+        });
+        let item = super::listed_item(&v).unwrap();
+        assert_eq!((item.name.as_deref(), item.base.as_str()), (Some("Heavy Maul of Skill"), "Maul"));
+        assert_eq!(item.raw.lines().collect::<Vec<_>>(), ["{ Prefix Modifier \"Heavy\" (Tier: 5) }", "{ Prefix Modifier \"Squire's\" (Tier: 7) }", "{ Suffix Modifier \"of Skill\" (Tier: 8) }"]);
+        assert_eq!(item.mods.iter().map(|m| (m.block, m.also.clone())).collect::<Vec<_>>(), [(1, vec![2]), (2, vec![]), (3, vec![])]);
+        assert!(item.mods[0].of_block(2) && !item.mods[1].of_block(1));
     }
 
     #[test]

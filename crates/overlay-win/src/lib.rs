@@ -236,6 +236,12 @@ mod imp {
         unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8001 != 0 }
     }
 
+    /// Whether Alt is held right now.
+    pub fn alt_down() -> bool {
+        // SAFETY: reads a key's state.
+        unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
+    }
+
     /// Hide one of Sigil's own windows without closing it (`raise_overlay` shows it again).
     pub fn hide_window(hwnd: RawHwnd) {
         // SAFETY: visibility change on a window we own.
@@ -578,6 +584,7 @@ mod imp {
     pub fn hide_window(_: RawHwnd) {}
     pub fn close_window(_: RawHwnd) {}
     pub fn escape_down() -> bool { false }
+    pub fn alt_down() -> bool { false }
     pub fn focus_window(_: RawHwnd) {}
     pub fn style_overlay(_: RawHwnd) {}
     pub fn raise_overlay(_: RawHwnd) {}

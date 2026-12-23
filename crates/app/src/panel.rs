@@ -38,6 +38,19 @@ enum Look {
     Listing(usize),
     /// The tiers a modifier comes in.
     Mod(usize),
+    /// The same for a modifier of the seller's item that is open.
+    SellerMod(usize),
+}
+
+/// A seller's item, open beside the list.
+#[derive(Clone, Copy)]
+struct Opened {
+    listing: usize,
+    y: Pixels,
+    /// A click on the row keeps it open until the next.
+    kept: bool,
+    /// The mouse is on it.
+    under: bool,
 }
 
 /// Searches this copy of Sigil ran in the last few minutes, by shared-check key: the same
@@ -378,6 +391,9 @@ pub struct Panel {
     /// What the mouse is on, and how far down the window it is.
     look: Option<Look>,
     look_y: Pixels,
+    opened: Option<Opened>,
+    /// The tiers of the listed items looked into, by listing.
+    seller_ladders: HashMap<usize, Vec<crate::upgrade::Ladder>>,
     /// Ends a look when the mouse leaves the window (no hover event comes then).
     look_task: Option<Task<()>>,
     /// Whisper being typed into game chat (one at a time: one click → one message).
@@ -660,6 +676,8 @@ impl Panel {
             full: None,
             look: None,
             look_y: px(0.),
+            opened: None,
+            seller_ladders: HashMap::new(),
             look_task: None,
             whisper_task: None,
             list_scroll: ScrollHandle::new(),
@@ -811,6 +829,7 @@ impl Panel {
         self._search_task = None;
         self.more_task = None;
         self.row_note = None;
+        self.close_seller();
         if matches!(self.trade, Load::Loading) {
             self.trade = Load::Skipped;
         }
@@ -1849,51 +1868,170 @@ impl Panel {
         }
         self.look = look;
         self.look_y = window.mouse_position().y;
-        if look.is_none() {
+        // Kept, or with Alt held, the open item stays while the mouse goes over to it.
+        if !self.opened.is_some_and(|o| o.kept || o.under || sigil_overlay_win::alt_down()) {
+            self.follow_row();
+        }
+        self.watch_look(cx);
+        cx.notify();
+    }
+
+    /// Open the item of the row under the mouse, or none.
+    fn follow_row(&mut self) {
+        self.opened = match self.look {
+            Some(Look::Listing(listing)) => Some(Opened { listing, y: self.look_y, kept: false, under: false }),
+            _ => None,
+        };
+    }
+
+    /// A click on a seller's row keeps the item open; another one lets go of it.
+    fn keep_open(&mut self, listing: usize, window: &Window, cx: &mut Context<Self>) {
+        let kept = !self.opened.is_some_and(|o| o.kept && o.listing == listing);
+        let y = self.opened.filter(|o| o.listing == listing).map_or(window.mouse_position().y, |o| o.y);
+        self.opened = Some(Opened { listing, y, kept, under: false });
+        self.watch_look(cx);
+        cx.notify();
+    }
+
+    /// The mouse came onto the open item, or left it.
+    fn on_seller_card(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.opened else { return };
+        open.under = on;
+        let listing = open.listing;
+        if on {
+            self.load_seller_ladders(listing, cx);
+        }
+        self.watch_look(cx);
+    }
+
+    /// No hover event comes when the mouse leaves the window or Alt is let go: look, while
+    /// something is open that ends with either.
+    fn watch_look(&mut self, cx: &mut Context<Self>) {
+        if self.look.is_none() && self.opened.is_none_or(|o| o.kept) {
             self.look_task = None;
         } else if self.look_task.is_none() {
             self.look_task = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(150)).await;
-                    let gone = this.update(cx, |p, cx| {
-                        let window = p.hwnd.and_then(sigil_overlay_win::game_rect_of);
-                        let inside = window.zip(sigil_overlay_win::cursor_pos()).is_some_and(|(w, (x, y))| {
-                            (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
-                        });
-                        if !inside {
-                            p.look = None;
-                            p.look_task = None;
-                            cx.notify();
-                        }
-                        !inside
-                    });
-                    if gone.unwrap_or(true) {
+                    if !this.update(cx, |p, cx| p.look_goes_on(cx)).unwrap_or(false) {
                         break;
                     }
                 }
             }));
         }
-        cx.notify();
     }
 
-    /// The box beside the row the mouse is on: over the item card, its right edge at the
-    /// rows' left one, and never past the window.
-    fn render_look(&self, window: &Window) -> Option<impl IntoElement> {
-        let shown = match self.look? {
-            Look::Listing(i) => {
-                let Load::Ready(view) = &self.trade else { return None };
-                let l = view.check.listings.get(i)?;
-                div().w(px(CARD_W)).child(self.render_card(l.item.as_ref()?, Some(l)))
+    fn look_goes_on(&mut self, cx: &mut Context<Self>) -> bool {
+        let window = self.hwnd.and_then(sigil_overlay_win::game_rect_of);
+        let inside = window.zip(sigil_overlay_win::cursor_pos()).is_some_and(|(w, (x, y))| {
+            (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
+        });
+        if !inside {
+            self.look = None;
+        }
+        let (before, row) = (self.opened.map(|o| o.listing), self.look);
+        if let Some(open) = &mut self.opened {
+            open.under &= inside;
+            if !open.kept && !open.under && row != Some(Look::Listing(open.listing)) && !(inside && sigil_overlay_win::alt_down()) {
+                self.follow_row();
             }
-            Look::Mod(i) => self.render_bands(i, f32::from(window.viewport_size().height))?,
-        };
-        let at = point(px(CARD_W + self.card_extra + 6.), self.look_y - px(28.));
-        Some(deferred(anchored().anchor(gpui::Anchor::TopRight).position(at).snap_to_window_with_margin(px(4.)).child(shown)))
+        }
+        if !inside || before != self.opened.map(|o| o.listing) {
+            cx.notify();
+        }
+        let on = self.look.is_some() || self.opened.is_some_and(|o| !o.kept);
+        if !on {
+            self.look_task = None;
+        }
+        on
     }
 
-    /// Every band a modifier comes in, best first: its tier, what it rolls and the item level
-    /// it needs, the item's own lit. When all of them do not fit the window's height (`room`),
-    /// those around the item's own.
+    /// Another search has other sellers.
+    fn close_seller(&mut self) {
+        self.opened = None;
+        self.seller_ladders.clear();
+        self.look = self.look.filter(|l| matches!(l, Look::Mod(_)));
+    }
+
+    /// Ask the API for the tiers of a listed item's base, once the mouse goes into the item.
+    fn load_seller_ladders(&mut self, listing: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.listed(listing).and_then(|l| l.item.clone()) else { return };
+        if self.seller_ladders.contains_key(&listing) || item.raw.is_empty() || crate::upgrade::room(&item).is_none() {
+            return;
+        }
+        self.seller_ladders.insert(listing, Vec::new());
+        let s = self.services.clone();
+        cx.spawn(async move |this, cx| {
+            let (api, base) = (s.api.clone(), item.base.clone());
+            let possible = s.run(async move { api.possible_mods(&base).await }).await.flatten();
+            this.update(cx, |p, cx| {
+                // Another search can have come in between.
+                if p.listed(listing).and_then(|l| l.item.as_ref()) != Some(&item) {
+                    return;
+                }
+                match possible {
+                    Some(possible) => p.seller_ladders.insert(listing, crate::upgrade::ladders(&item, &possible)),
+                    // Asked again when the mouse comes back.
+                    None => p.seller_ladders.remove(&listing),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn listed(&self, listing: usize) -> Option<&Listing> {
+        let Load::Ready(view) = &self.trade else { return None };
+        view.check.listings.get(listing)
+    }
+
+    /// The boxes beside what the mouse is on, never past the window: a seller's item over the
+    /// item card, its right edge at the rows' left one, and the tiers of a modifier.
+    fn render_look(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::Deferred> {
+        let edge = px(CARD_W + self.card_extra + 6.);
+        let float = |anchor, x: Pixels, y: Pixels, shown: gpui::AnyElement| {
+            deferred(anchored().anchor(anchor).position(point(x, y)).snap_to_window_with_margin(px(4.)).child(shown))
+        };
+        let room = f32::from(window.viewport_size().height);
+        let mut boxes = Vec::new();
+        let opened = self.opened.and_then(|o| Some((o, self.listed(o.listing)?)));
+        let opened = opened.and_then(|(o, l)| Some((o, l, l.item.as_ref()?)));
+        if let Some((o, l, item)) = opened {
+            let hint = if o.kept { "Click the row again to close" } else { "Click the row or hold Alt to keep this open" };
+            let card = div()
+                .id("seller-card")
+                .occlude()
+                .w(px(CARD_W))
+                .on_hover(cx.listener(|p, on: &bool, _, cx| p.on_seller_card(*on, cx)))
+                .child(self.render_card(item, Some(l), cx).child(div().mt_1p5().w_full().text_center().text_color(rgb(MUTED)).child(hint)));
+            boxes.push(float(gpui::Anchor::TopRight, edge, o.y - px(28.), card.into_any_element()));
+        }
+        let y = self.look_y - px(28.);
+        match self.look {
+            Some(Look::Mod(i)) => {
+                if let Some(bands) = self.render_bands(i, room) {
+                    boxes.push(float(gpui::Anchor::TopRight, edge, y, bands.into_any_element()).with_priority(1));
+                }
+            }
+            // To the right of the item it belongs to.
+            Some(Look::SellerMod(i)) => {
+                if let Some((o, _, item)) = opened
+                    && let Some(m) = item.mods.get(i)
+                    && let Some(ladders) = self.seller_ladders.get(&o.listing)
+                {
+                    let ladders: Vec<_> = ladders.iter().filter(|l| m.of_block(l.block)).collect();
+                    if let Some(bands) = bands_box(item, &ladders, room) {
+                        boxes.push(float(gpui::Anchor::TopLeft, edge + px(4.), y, bands.into_any_element()).with_priority(1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        boxes
+    }
+
+    /// The tiers of the modifier or modifiers a row of the popup stands for.
     fn render_bands(&self, index: usize, room: f32) -> Option<gpui::Div> {
         let m = self.search.mods.get(index)?;
         // A line made of several of the item's modifiers stands for all of them.
@@ -1903,52 +2041,7 @@ impl Panel {
         let mut blocks: Vec<u16> = own.map(|o| o.block).collect();
         blocks.dedup();
         let ladders: Vec<_> = self.ladders.iter().filter(|l| blocks.contains(&l.block)).collect();
-        if ladders.is_empty() {
-            return None;
-        }
-        // A line of text is 19 px; a modifier takes one for its side, one or two for its words.
-        let near = bands_that_fit(&ladders.iter().map(|l| (l.bands.iter().find(|b| b.here).map_or(0, |b| b.tier), l.bands.len())).collect::<Vec<_>>(), room);
-        let level = self.item.item_level.unwrap_or(u32::MAX);
-        let mut list = div()
-            .w(px(250.))
-            .flex()
-            .flex_col()
-            .p_2()
-            .rounded_lg()
-            .text_xs()
-            .bg(rgb(0x15171e))
-            .border_1()
-            .border_color(rgba(0xffffff33))
-            .shadow_lg();
-        for (n, ladder) in ladders.into_iter().enumerate() {
-            let side = if ladder.affix == Affix::Prefix { "Prefix" } else { "Suffix" };
-            let lines = self.item.mods.iter().filter(|o| o.block == ladder.block).map(|o| {
-                let (text, marks) = rolled(&o.display);
-                div().text_color(rgb(IMPLICIT)).child(StyledText::new(text).with_highlights(marks))
-            });
-            let at = ladder.bands.iter().find(|b| b.here).map_or(0, |b| b.tier);
-            let rows = ladder.bands.iter().filter(move |b| b.tier.abs_diff(at) <= near).map(|b| {
-                let color = mod_tier_color(b.tier);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .rounded_sm()
-                    .when(b.here, |d| d.bg(rgba(0xffffff1f)))
-                    // Out of this item's reach.
-                    .when(!b.here && u32::from(b.level) > level, |d| d.opacity(0.45))
-                    .child(div().w(px(24.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(format!("T{}", b.tier)))
-                    .child(div().flex_1().min_w(px(0.)).text_color(rgb(TEXT)).child(b.rolls.clone()))
-                    .child(div().flex_shrink_0().text_color(rgb(if b.here { TEXT } else { MUTED })).child(b.level.to_string()))
-            });
-            list = list
-                .when(n > 0, |d| d.child(div().my_1p5().h(px(1.)).w_full().bg(rgba(BORDER))))
-                .child(div().px_1().flex().justify_between().text_color(rgb(MUTED)).child(side).child("Item Level"))
-                .child(div().px_1().pb_1().flex().flex_col().children(lines))
-                .children(rows);
-        }
-        Some(list)
+        bands_box(&self.item, &ladders, room)
     }
 
     /// Start typing in a Min/Max field: the popup takes the keyboard (otherwise the keys
@@ -2469,9 +2562,13 @@ impl Panel {
             let note = self.row_note.filter(|(row, _, _)| *row == i);
             div()
                 .id(("listing", i))
-                // While the mouse is on the row, the seller's item shows beside it.
-                .when(l.item.is_some() && shown, |d| d.on_hover(cx.listener(move |p, on: &bool, window, cx| p.look_at(Look::Listing(i), *on, window, cx))))
-                .when(self.look == Some(Look::Listing(i)), |d| d.bg(rgba(SURFACE)))
+                // While the mouse is on the row, the seller's item shows beside it; a click keeps it.
+                .when(l.item.is_some() && shown, |d| {
+                    d.on_hover(cx.listener(move |p, on: &bool, window, cx| p.look_at(Look::Listing(i), *on, window, cx)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |p, _, window, cx| p.keep_open(i, window, cx)))
+                })
+                .when(self.opened.is_some_and(|o| o.listing == i), |d| d.bg(rgba(if self.opened.is_some_and(|o| o.kept) { 0x7aa2ff26 } else { SURFACE })))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2539,7 +2636,10 @@ impl Panel {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0xffffff14)))
                                 .child(message_icon(true))
-                                .on_click(cx.listener(move |p, _, _, cx| p.send_whisper(i, w.clone(), cx))),
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    cx.stop_propagation();
+                                    p.send_whisper(i, w.clone(), cx);
+                                })),
                             None => div().id(("send", i)).size(px(20.)),
                         })
                         // This seller's listings on the trade website (Travel to Hideout is there).
@@ -2555,6 +2655,7 @@ impl Panel {
                                 .child("↗")
                                 // The link is built when asked for, not for every row of every frame.
                                 .on_click(cx.listener(move |p, _, _, cx| {
+                                    cx.stop_propagation();
                                     if let Load::Ready(view) = &p.trade
                                         && let Some(l) = view.check.listings.get(i)
                                     {
@@ -2663,6 +2764,58 @@ fn parts_text(parts: &[Part]) -> Option<gpui::Div> {
         }
     };
     (!parts.is_empty()).then(|| div().w_full().text_center().text_color(rgb(MUTED)).child(parts.iter().map(one).collect::<Vec<_>>().join(" · ")))
+}
+
+/// Every band the modifiers come in, best first: its tier, what it rolls and the item level it
+/// needs, the item's own lit. When all of them do not fit the window's height (`room`), those
+/// around the item's own.
+fn bands_box(item: &Item, ladders: &[&crate::upgrade::Ladder], room: f32) -> Option<gpui::Div> {
+    if ladders.is_empty() {
+        return None;
+    }
+    // A line of text is 19 px; a modifier takes one for its side, one or two for its words.
+    let near = bands_that_fit(&ladders.iter().map(|l| (l.bands.iter().find(|b| b.here).map_or(0, |b| b.tier), l.bands.len())).collect::<Vec<_>>(), room);
+    let level = item.item_level.unwrap_or(u32::MAX);
+    let mut list = div()
+        .w(px(250.))
+        .flex()
+        .flex_col()
+        .p_2()
+        .rounded_lg()
+        .text_xs()
+        .bg(rgb(0x15171e))
+        .border_1()
+        .border_color(rgba(0xffffff33))
+        .shadow_lg();
+    for (n, ladder) in ladders.iter().enumerate() {
+        let side = if ladder.affix == Affix::Prefix { "Prefix" } else { "Suffix" };
+        let lines = item.mods.iter().filter(|o| o.of_block(ladder.block)).map(|o| {
+            let (text, marks) = rolled(&o.display);
+            div().text_color(rgb(IMPLICIT)).child(StyledText::new(text).with_highlights(marks))
+        });
+        let at = ladder.bands.iter().find(|b| b.here).map_or(0, |b| b.tier);
+        let rows = ladder.bands.iter().filter(move |b| b.tier.abs_diff(at) <= near).map(|b| {
+            let color = mod_tier_color(b.tier);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .rounded_sm()
+                .when(b.here, |d| d.bg(rgba(0xffffff1f)))
+                // Out of this item's reach.
+                .when(!b.here && u32::from(b.level) > level, |d| d.opacity(0.45))
+                .child(div().w(px(24.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(format!("T{}", b.tier)))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(TEXT)).child(b.rolls.clone()))
+                .child(div().flex_shrink_0().text_color(rgb(if b.here { TEXT } else { MUTED })).child(b.level.to_string()))
+        });
+        list = list
+            .when(n > 0, |d| d.child(div().my_1p5().h(px(1.)).w_full().bg(rgba(BORDER))))
+            .child(div().px_1().flex().justify_between().text_color(rgb(MUTED)).child(side).child("Item Level"))
+            .child(div().px_1().pb_1().flex().flex_col().children(lines))
+            .children(rows);
+    }
+    Some(list)
 }
 
 /// How many tiers above and below an item's own can be listed for each of its modifiers
@@ -2852,7 +3005,7 @@ impl Render for Panel {
             // Each column keeps its own height: the card ends where its text ends.
             .items_start()
             .child(measure)
-            .when(card, |d| d.child(div().w(px(CARD_W + self.card_extra)).flex_shrink_0().flex().flex_col().child(self.render_card(&self.item, None)).children(unfolded)))
+            .when(card, |d| d.child(div().w(px(CARD_W + self.card_extra)).flex_shrink_0().flex().flex_col().child(self.render_card(&self.item, None, cx)).children(unfolded)))
             .child(evaluate);
 
         div()
@@ -2871,7 +3024,7 @@ impl Render for Panel {
             .child(self.resize_zone("resize-bottom", false, true, cx))
             .child(self.resize_zone("resize-corner", true, true, cx))
             .when(card, |d| d.child(self.card_zone(cx)))
-            .children(self.render_look(window).filter(|_| card))
+            .when(card, |d| d.children(self.render_look(window, cx)))
     }
 }
 
@@ -3067,7 +3220,7 @@ impl Panel {
     /// A copy of the game's tooltip from the advanced copy: the player's own item (its mods are
     /// the rows of the popup), or a seller's, with every mod, Prefix/Suffix in the margin and
     /// its tier at the end.
-    fn render_card(&self, item: &Item, seller: Option<&Listing>) -> gpui::Div {
+    fn render_card(&self, item: &Item, seller: Option<&Listing>, cx: &mut Context<Self>) -> gpui::Div {
         let own = seller.is_none();
         let color = rarity_color(item.rarity);
         let separator = || div().my_1p5().h(px(1.)).w_full().bg(color.opacity(0.35));
@@ -3158,13 +3311,19 @@ impl Panel {
                 .when(item.sockets > 0 && !own, |d| d.child(property(&format!("Sockets: {}", item.sockets))));
         }
 
-        let mod_line = |m: &sigil_item::Mod, text_color: u32| {
+        let mod_line = |i: usize, m: &sigil_item::Mod, text_color: u32| {
             let margin = match m.affix {
                 Some(Affix::Prefix) => "Prefix",
                 Some(Affix::Suffix) => "Suffix",
                 None => "",
             };
             div()
+                .id(("seller-mod", i))
+                .when(m.block > 0, |d| {
+                    d.rounded_sm()
+                        .hover(|s| s.bg(rgba(0xffffff14)))
+                        .on_hover(cx.listener(move |p, on: &bool, window, cx| p.look_at(Look::SellerMod(i), *on, window, cx)))
+                })
                 .w_full()
                 .flex()
                 .items_start()
@@ -3190,16 +3349,16 @@ impl Panel {
             (&[ModKind::Explicit, ModKind::Fractured, ModKind::Desecrated, ModKind::Crafted], IMPLICIT),
         ];
         for (kinds, text_color) in groups {
-            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| kinds.contains(&m.kind)).collect();
+            let mods: Vec<(usize, &sigil_item::Mod)> = item.mods.iter().enumerate().filter(|(_, m)| kinds.contains(&m.kind)).collect();
             // The player's own mods are the rows of the popup: the card lists only a seller's.
             if !mods.is_empty() && !own {
-                card = card.child(separator()).children(mods.into_iter().map(|m| {
+                card = card.child(separator()).children(mods.into_iter().map(|(i, m)| {
                     let c = match m.kind {
                         ModKind::Fractured => 0xa29162,
                         ModKind::Desecrated => 0xb4524b,
                         _ => text_color,
                     };
-                    mod_line(m, c)
+                    mod_line(i, m, c)
                 }));
             }
         }

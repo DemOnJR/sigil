@@ -53,6 +53,9 @@ pub struct Art {
     pub h: u8,
     #[serde(default)]
     pub c: String,
+    /// A unique's base type.
+    #[serde(default)]
+    pub b: String,
 }
 
 /// The icon fingerprints, as they were had.
@@ -537,7 +540,7 @@ impl PriceApi {
 
     /// Unique items' pictures and sizes by name, from the league's catalog (cached a day).
     pub async fn unique_art(&self, league: &str, cache_dir: &std::path::Path) -> Result<HashMap<String, Art>> {
-        let file = cache_dir.join(format!("uniques-{:016x}.json", sigil_proto::item_id(league).0));
+        let file = cache_dir.join(format!("uniques2-{:016x}.json", sigil_proto::item_id(league).0));
         let fresh = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
@@ -559,6 +562,8 @@ impl PriceApi {
             w: u8,
             #[serde(default)]
             h: u8,
+            #[serde(default)]
+            base: Option<String>,
         }
         let fetched = async {
             let resp = self
@@ -580,13 +585,37 @@ impl PriceApi {
                     .items
                     .into_iter()
                     .filter(|e| e.cat.starts_with("Unique"))
-                    .filter_map(|e| Some((e.name, Art { icon: e.icon?, w: e.w.max(1), h: e.h.max(1), c: e.cat })))
+                    .filter_map(|e| Some((e.name, Art { icon: e.icon?, w: e.w.max(1), h: e.h.max(1), c: e.cat, b: e.base.unwrap_or_default() })))
                     .collect();
                 write_whole(&file, &serde_json::to_vec(&map).unwrap_or_default()).ok();
                 Ok(map)
             }
             Err(err) => read().ok_or(err),
         }
+    }
+
+    /// The uniques an unidentified one of this base can turn out to be, dearest first.
+    pub async fn uniques_on(&self, league: &str, base: &str, cache_dir: &std::path::Path) -> Vec<(String, f32)> {
+        let Ok(all) = self.unique_art(league, cache_dir).await else { return Vec::new() };
+        let names: Vec<&String> = all.iter().filter(|(_, art)| art.b == base).map(|(name, _)| name).collect();
+        let prices = self.prices_of(league, names.iter().map(|n| n.as_str())).await;
+        let mut out: Vec<(String, f32)> = names.into_iter().filter_map(|n| Some((n.clone(), *prices.get(n.as_str())?))).collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// The prices of a few things by name, in exalted: from memory, or asked for in one go.
+    pub async fn prices_of<'a>(&self, league: &str, names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, f32> {
+        let names: Vec<(&str, ItemId)> = names.map(|n| (n, sigil_proto::item_id(n))).collect();
+        let ids: Vec<ItemId> = names.iter().map(|(_, id)| *id).collect();
+        let (_, ask) = self.cached(league, &ids);
+        if !ask.is_empty()
+            && let Err(err) = self.fetch(league, &ask).await
+        {
+            tracing::debug!(%err, "no prices for what is in the item");
+        }
+        let (known, _) = self.cached(league, &ids);
+        names.into_iter().filter_map(|(n, id)| Some((n, known.get(&id)?.exalted))).collect()
     }
 
     /// What one of each rune, soul core and idol adds, per kind of item (from the league's
@@ -644,10 +673,11 @@ impl PriceApi {
         }
     }
 
-    /// Icon URLs of socketable items (runes, soul cores, idols) by name, from the league's
+    /// Icon URLs of socketable items (runes, soul cores, idols) and of the emotions that anoint
+    /// an amulet by name, from the league's
     /// catalog. Kept on disk next to icons.bin and refreshed at most once a day.
     pub async fn socketable_icons(&self, league: &str, cache_dir: &std::path::Path) -> Result<HashMap<String, String>> {
-        let file = cache_dir.join(format!("socketables-{:016x}.json", sigil_proto::item_id(league).0));
+        let file = cache_dir.join(format!("socketables2-{:016x}.json", sigil_proto::item_id(league).0));
         let fresh = std::fs::metadata(&file)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
@@ -687,7 +717,7 @@ impl PriceApi {
                 let map: HashMap<String, String> = catalog
                     .items
                     .into_iter()
-                    .filter(|e| matches!(e.cat.as_str(), "Runes" | "SoulCores" | "Idols"))
+                    .filter(|e| matches!(e.cat.as_str(), "Runes" | "SoulCores" | "Idols" | "Delirium"))
                     .filter_map(|e| Some((e.name, e.icon?)))
                     .collect();
                 write_whole(&file, &serde_json::to_vec(&map).unwrap_or_default()).ok();
@@ -782,7 +812,7 @@ impl PriceApi {
     }
 }
 
-fn encode(segment: &str) -> String {
+pub(crate) fn encode(segment: &str) -> String {
     segment
         .bytes()
         .map(|b| match b {

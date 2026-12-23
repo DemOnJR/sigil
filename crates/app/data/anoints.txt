@@ -1,0 +1,955 @@
+A Debt to Darkness	cbi
+A Thirst for More	gcd
+Abasement	dgh
+Acceleration	hef
+Adaptable Assault	ebe
+Adaptive Skin	fjb
+Admonisher	fif
+Adrenaline Rush	fah
+Advanced Munitions	bhc
+Adverse Growth	adf
+Afterimage	bcf
+Aftershocks	gbc
+Against the Elements	fae
+Aggravation	gie
+Agile Sprinter	dha
+Agile Succession	ccf
+Agonising Calamity	fij
+Alchemical Oil	ajb
+All For One	dfi
+All Natural	hhc
+Altered Brain Chemistry	aeb
+Alternating Current	aai
+Among the Hordes	ici
+Ancestral Alacrity	idb
+Ancestral Artifice	iii
+Ancestral Blockade	ebg
+Ancestral Boon	eca
+Ancient Aegis	gde
+Anticipation	fag
+Apocalypse	idc
+Apostle of Decay	dcg
+Arcane Alchemy	ecc
+Arcane Blossom	egg
+Arcane Intensity	fhg
+Arcane Mixtures	ddb
+Arcane Nature	bja
+Arcane Remnants	gbe
+Archon of Undeath	bij
+Archon of the Blizzard	jha
+Archon of the Storm	hjb
+Armed Force	edb
+Arohongui's Crescent	gii
+Arsonist	jcg
+Artillery Strike	iih
+Asceticism	jab
+Aspiring Genius	icc
+At your Command	ige
+Augmented Flesh	mii
+Authority	cei
+Autumn Forest	cbe
+Avalanche	efa
+Avoiding Deflection	fci
+Back in Action	abc
+Backup Plan	cca
+Bannerman	ica
+Barbaric Strength	bge
+Barbed Head	cad
+Barrier of Venarius	gce
+Bashing Beast	gdf
+Bastion of Light	mhg
+Battle Dance	fee
+Battle Fever	fbj
+Battle Trance	jfh
+Bear's Roar	dec
+Beastial Skin	cfe
+Beef	hfh
+Behemoth	hjc
+Bestial Rage	afh
+Bhatair's Storm	bhj
+Biting Frost	bjb
+Blackfire Brew	faa
+Blade Capacitor	fac
+Blade Catcher	heb
+Blade Flurry	eeg
+Blade Transistor	caf
+Bladekeeper	fde
+Blademaster	ecf
+Blazing Arms	ieg
+Bleeding Out	gih
+Blessing of the Moon	hbg
+Blighted Barbs	gec
+Blighted Blade	iai
+Blinding Strike	ehe
+Blistering Sandstorm	bhb
+Blood Rush	bhf
+Blood Transfusion	ddi
+Blood of Rage	jgj
+Blood of the Wolf	jag
+Bloodletting	hia
+Bloodthirsty	ffh
+Blurred Motion	gda
+Bolstering Yell	ifd
+Bond of the Ape	gdj
+Bond of the Cat	eaa
+Bond of the Mamba	acf
+Bond of the Owl	bag
+Bond of the Viper	aaf
+Bond of the Wolf	dde
+Bone Armour	ajd
+Bone Spike	hgh
+Boon of the Beast	hid
+Boundless Growth	hdc
+Bounty Hunter	gib
+Brain Freeze	cai
+Brain Storm	ibb
+Branching Bolts	ifa
+Bravado	ibg
+Breakage	hec
+Breaking Blows	fff
+Breaking Point	hdh
+Breath of Fire	haj
+Breath of Ice	ifi
+Breath of Lightning	fdj
+Brinerot Ferocity	iah
+Bringer of Order	ehf
+Briny Carapace	bad
+Brother in Arms	aci
+Brush Off	aia
+Brute Strength	aij
+Building Toxins	cjj
+Burn Away	hff
+Burning Nature	cjc
+Burning Strikes	efj
+Burnout	jcd
+Cacophony	jbh
+Captivating Companionship	jbc
+Careful Aim	bbd
+Careful Consideration	ddc
+Careful Planning	aah
+Casting Cascade	hcj
+Cataclysm	eij
+Catalysis	jjd
+Catalytic Trigger	ifh
+Catapult	efb
+Celestial Concoction	hfd
+Chakra of Breathing	hib
+Chakra of Elements	cic
+Chakra of Impact	ccg
+Chakra of Life	hjh
+Chakra of Rhythm	bcg
+Chakra of Sight	ggf
+Chakra of Stability	chd
+Chakra of Thought	hfb
+Champion of Sarn	jgc
+Champion of Theopolis	egj
+Channelled Heritage	eeh
+Chilled to the Bone	igg
+Chillproof	dff
+Chronomancy	ghg
+Cirel of Tarth's Light	jad
+Clawed Hammer	ecg
+Clever Construction	fjj
+Climate Change	cjg
+Close Confines	ada
+Cluster Bombs	ijf
+Coagulation	ibh
+Coated Arms	hcd
+Cold Coat	ege
+Cold Nature	ehb
+Colossal Shield	ffi
+Colossal Weapon	hca
+Combat Prowess	ace
+Coming Calamity	fji
+Commanding Rage	fbi
+Conall the Hunted	ged
+Concussive Attack	fcc
+Conductive Embrace	djb
+Congelation	bdg
+Conjurer's Catalyst	afb
+Conjurer's Cocktail	hdg
+Conservative Casting	ffa
+Consistent Intake	bca
+Constricting	hcc
+Convalescence	fic
+Cooked	iae
+Core of the Guardian	dch
+Counterstancing	bbh
+Coursing Energy	efd
+Cranial Impact	cdf
+Craving Slaughter	agh
+Cremating Cries	gid
+Cremation	jfj
+Crippling Toxins	eje
+Cross Strike	bce
+Cruel Methods	ied
+Crushing Fear	bgd
+Crushing Judgement	cja
+Crushing Verdict	eia
+Crypt Acolyte	bde
+Crypt Keeper	jfc
+Crystal Elixir	hic
+Crystalline Flesh	gdi
+Crystalline Resistance	jhg
+Crystallised Immunities	jji
+Cull the Hordes	gbi
+Curved Weapon	chc
+Cut to the Bone	gej
+Danger Close	bgb
+Dangerous Blossom	dej
+Dark Entries	gjj
+Dark Entropy	ljf
+Dead can Dance	gha
+Deadly Flourish	eab
+Deadly Invocations	jae
+Deafening Cries	fbd
+Death from Afar	jhb
+Deceptive Coin	hjg
+Decisive Retreat	eea
+Decrepifying Curse	jeg
+Deep Chalice	aab
+Deep Freeze	fja
+Deep Trance	hag
+Defensive Reflexes	caa
+Defensive Stance	fhj
+Defiance	eba
+Dekhara Swiftness	dce
+Delayed Danger	gaf
+Demolitionist	aie
+Dependable Ward	ahe
+Desensitisation	eic
+Desert's Scorn	mhi
+Desperate Times	gfa
+Despoliation	cdg
+Deterioration	ddj
+Devastating Devices	jbg
+Dimensional Weakspot	cij
+Direct Approach	fdd
+Disciplined Training	dfb
+Disorientation	fdf
+Dispatch Foes	eed
+Dissimulation	jdi
+Distant Dreamer	die
+Distilled Power	cbg
+Distracted Target	gfg
+Dizzying Hits	age
+Dizzying Sweep	geg
+Dominion	mij
+Dominus' Providence	bie
+Doomsayer	dbf
+Draiocht Cleansing	gai
+Dread Engineer's Concoction	icb
+Dreamcatcher	fih
+Drenched	jia
+Dynamism	jca
+Easy Going	idj
+Easy Target	bch
+Echoing Flames	bif
+Echoing Frost	ibc
+Echoing Pulse	hea
+Echoing Thunder	gia
+Effervescent	ije
+Efficient Alchemy	hab
+Efficient Casting	cde
+Efficient Contraptions	hdb
+Efficient Inscriptions	djc
+Efficient Killing	ebd
+Efficient Loading	dgj
+Eldritch Will	jbj
+Electric Amplification	jhf
+Electric Blood	jjb
+Electrified Claw	bhi
+Electrifying Daze	jfe
+Electrifying Nature	ecd
+Electrocuting Exposure	hha
+Electrocution	dic
+Electrotherapy	iab
+Embodiment of Death	gch
+Embodiment of Frost	dja
+Embodiment of Lightning	jda
+Emboldened Avatar	ifc
+Emboldening Casts	cff
+Emboldening Lead	aeh
+Embracing Frost	hhb
+Emergency Cork	gca
+Empowering Infusions	ieb
+Empowering Remains	eah
+Empowering Remnants	bhd
+Encompassing Domain	hfe
+Endless Blizzard	jih
+Endless Circuit	jgg
+Endless Dance	cgh
+Endurance	bje
+Endured Suffering	cbh
+Enduring Archon	fjd
+Enduring Deflection	icg
+Energise	jbd
+Energising Archon	jde
+Energising Deflection	dci
+Engineered Blaze	agj
+Engineering Enigma	gah
+Enhanced Barrier	jdj
+Enhanced Reflexes	hae
+Enhancing Attacks	ebf
+Entropic Incarnation	iie
+Enveloping Presence	hch
+Equilibrium	hig
+Erraticism	gcb
+Escalating Mayhem	jba
+Escalating Toxins	gjf
+Escalation	jcb
+Escape Strategy	gdg
+Escape Velocity	cfi
+Essence Infusion	eec
+Eternal Agony	icf
+Ether Flow	ece
+Event Horizon	gjb
+Everlasting Glory	fai
+Everlasting Infusions	big
+Evocational Practitioner	dei
+Excruciation	aff
+Expendable Army	acj
+Exploit	fej
+Exploit the Elements	chj
+Explosive Empowerment	dig
+Explosive Impact	cfh
+Exposed to the Cosmos	jhd
+Exposed to the Inferno	jef
+Exposed to the Storm	ejg
+Extinguishing Exhalation	igd
+Eye for Trouble	eae
+Falcon Technique	iig
+Fan the Flames	idg
+Far Sighted	bah
+Fast Acting Toxins	dcj
+Fate Finding	hgc
+Fated End	fjg
+Favourable Odds	gcf
+Fearful Paralysis	fha
+Feathered Fletching	jii
+Feel the Earth	dif
+Fervour	hbj
+Festering Wounds	ihh
+Final Barrage	jgf
+Finality	jbe
+Finesse	hif
+Finish Them	igb
+Finish the Job	abf
+Firestarter	cjb
+First Approach	dah
+First Principle of the Hollow	dgf
+First Teachings of the Keeper	fcg
+Flamekeeper	baa
+Flamewalker	ihc
+Flare	ffg
+Flash Storm	daj
+Flashy Parrying	cbc
+Fleshcrafting	jch
+Flip the Script	afa
+Flow of Life	ieh
+Flow of Time	fhi
+Flurry	aca
+Focused Channel	ggh
+Focused Thrust	hac
+For Battle	jdh
+For Honour	eaj
+For Justice	iid
+Forager	adb
+Forces of Nature	ija
+Forcewave	cdd
+Forthcoming	gci
+Fortified Aegis	jea
+Fortified Flask	bae
+Fortified Location	igf
+Fortifying Blood	cdh
+Frantic Fighter	abi
+Frantic Reach	fgh
+Frantic Swings	fgg
+Frazzled	gfd
+Freedom of Movement	cce
+Frenetic	aib
+Frostwalker	dhi
+Frozen Claw	iea
+Frozen Limit	ceh
+Fuel the Fight	hgb
+Full Counter	bbc
+Full Recovery	geb
+Full Salvo	ajc
+Fulmination	iic
+Gelid Fangs	fei
+Gem Enthusiast	jci
+General Electric	jic
+General's Bindings	dhe
+Giants Bellow	egc
+Giantslayer	gjg
+Gigantic Following	ebj
+Glaciated	cgc
+Glaciation	dbj
+Glancing Deflection	iee
+Glazed Flesh	jhh
+Glorious Anticipation	dgg
+Goring	ajj
+Grace of the Ancestors	keh
+Grandstanding	dae
+Gravedigger	ahf
+Greatest Defence	ihf
+Greatsword	bfe
+Grenadier	dhj
+Grip of Evil	jga
+Grit	ife
+Groundbreaking	hgg
+Grounded Chalice	bac
+Growing Peril	kig
+Growing Swarm	bdh
+Guided Hand	hee
+Guts	iaa
+Guttural Roar	daf
+Hail	fhc
+Hale Heart	gdc
+Hale Traveller	eff
+Hallowed	gff
+Harmonic Generator	dhg
+Harness the Elements	ffj
+Harsh Winter	hga
+Hastening Barrier	dcd
+Headshot	hai
+Heart Tissue	dga
+Heart of the Brave	bhh
+Heartstopping Presence	jai
+Heatproof	ffc
+Heavy Ammunition	bcc
+Heavy Armour	ghc
+Heavy Blade	cjf
+Heavy Buffer	cdj
+Heavy Contact	aeg
+Heavy Drinker	eee
+Heavy Frost	ghd
+Heavy Weaponry	dfe
+Hefty Unit	afi
+Hidden Hand	dai
+Hide of the Bear	ief
+High Alert	aac
+Hindered Capabilities	ice
+Hindering Obstacles	fbg
+Hinekora's Fury	ejh
+Hinekora's Protection	edh
+Hoarfrost	bga
+Holy Protector	fgi
+Honed Blade	bfa
+Honourless	abh
+Hulking Smash	fbb
+Hunker Down	ggd
+Hunter	hbf
+Hunter's Talisman	ddd
+Hunting Companion	bea
+Ice Storm	djf
+Ice Walls	hdf
+Icebreaker	adh
+Ichlotl's Inferno	eid
+Ignore Pain	ghi
+Ikiaho's Teachings	cah
+Illuminated Crown	idi
+Imbibed Power	afd
+Immaterial	afe
+Immolation	agf
+Immortal Infamy	eih
+Immortal Thirst	bib
+Impact Area	def
+Impact Force	hah
+Impair	eif
+Impending Doom	eja
+Impenetrable Shell	dda
+In Your Face	hce
+In the Thick of It	fgc
+Incendiary	jfb
+Inescapable Cold	adj
+Infernal Limit	ech
+Infused Edge	dfc
+Infused Flesh	cee
+Infused Limits	cjd
+Infusing Power	hdi
+Infusion of Power	gbh
+Ingenuity	aji
+Inherited Strength 	eig
+Initiative	cae
+Inner Faith	ecj
+Insightfulness	bfh
+Inspiring Ally	aig
+Inspiring Leader	dcc
+Instilled Venom	hgi
+Insulated Treads	aaa
+Insulating Hide	bci
+Intense Dose	hhf
+Intense Flames	bih
+Investing Energies	aae
+Invigorating Archon	ejd
+Invigorating Hate	efg
+Invocated Echoes	bcj
+Invocated Efficiency	jed
+Invocated Limit	jac
+Iron Slippers	jeb
+Irreparable	bgf
+Jack of all Trades	che
+Javelin	cgf
+Kaom's Blessing	lhj
+Kaom's Roar	ega
+Kept at Bay	bdi
+Killer Instinct	cdc
+Kitava's Voracity	fii
+Kite Runner	ajg
+Knight of Chitus	jhe
+Knight of Izaro	hjf
+Knight of Tarcus	fjh
+Last Stand	dhh
+Lasting Anguish	hfc
+Lasting Boons	jhc
+Lasting Incantations	jcf
+Lasting Toxins	gje
+Lasting Trauma	ide
+Lavianga's Brew	hja
+Lay Siege	heh
+Lead by Example	feg
+Leather Bound Gauntlets	cia
+Leeching Toxins	cii
+Left Hand of Darkness	jie
+Left Ventricle	hei
+Licking Wounds	hfa
+Lifelong Friend	gga
+Light on your Feet	fjc
+Lightning Quick	hhj
+Lightning Rod	ijj
+Lightning Storm	bgj
+Lingering Horror	jff
+Lingering Whispers	jge
+Living Death	cif
+Lockdown	bgg
+Locked On	gfe
+Lone Warrior	idf
+Long Distance Relationship	bed
+Loose Flesh	ahc
+Lord of Horrors	jja
+Lord of the Squall	mjg
+Low Tolerance	icj
+Lucidity	efi
+Lucky Rabbit Foot	jfa
+Lunaris' Despair	gad
+Lust for Power	jbb
+Lust for Sacrifice	fid
+Made to Last	ihb
+Madness in the Bones	adi
+Magnum Opus	lgj
+Maiming Strike	gja
+Marathon Runner	dhb
+Marked Agility	gfi
+Marked for Death	jib
+Marked for Sickness	bfj
+Martial Artistry	jah
+Mass Hysteria	ffe
+Mass Rejuvenation	adc
+Master Fletching	hgf
+Master of Hexes	ihi
+Material Solidification	eej
+Mauling Stuns	dbi
+Meat Recycling	dgb
+Mechanical Genius	gge
+Melding	bei
+Melting Flames	hdd
+Mending Deflection	geh
+Mental Alacrity	hed
+Mental Perseverance	afc
+Mental Toughness	ehc
+Might of the Ossuary	hfi
+Mighty Tower	ddg
+Mind Eraser	had
+Molten Being	bjf
+Molten Carapace	bfi
+Molten Claw	icd
+Moment of Truth	aif
+Momentum	ebi
+Morgana, the Storm Seer	egd
+Multi Shot	ajf
+Multitasking	dfh
+Mutewind Agility	iei
+Mystic Avalanche	lji
+Mystical Rage	jce
+Natural Immunity	cid
+Nature's Bite	agi
+Near Sighted	aed
+Near at Hand	djd
+Necrolyte	hhh
+Necromantic Ward	beh
+Necrosectomy	hii
+Necrotic Touch	ggi
+Necrotised Flesh	hbh
+Ngamahu's Scorching	gcg
+Nimble Strength	cgj
+Non Lethal	ccc
+Nourishing Ally	ahb
+Nurturing Guardian	dgi
+Oath of the Brotherhood	dib
+Off-Balancing Retort	chi
+One For All	fdi
+One With Flame	ccj
+One with the River	bdj
+One with the Storm	jif
+Ossification	gjc
+Overexposure	ijc
+Overflowing Power	jec
+Overheating Blow	fib
+Overload	dje
+Overwhelm	ghe
+Overwhelming Strike	gef
+Overzealous	hgj
+Pack Encouragement	jfg
+Paragon	ljg
+Paranoia	bai
+Passthrough Rounds	cbj
+Patient Barrier	ijh
+Pefected Priming	bfg
+Perandus Heirloom	gfh
+Perfect Opportunity	aii
+Perfectly Placed Knife	hdj
+Perforation	cci
+Perpetual Freeze	baj
+Perpetual Motion	cfd
+Personal Touch	fga
+Pierce the Heart	gjd
+Piercing Claw	cag
+Piercing Ice	jbf
+Piercing Shot	fbf
+Pile On	jaa
+Pin and Run	fgf
+Pin their Motivation	cgg
+Planned Departure	gbb
+Pliable Flesh	cfj
+Pocket Sand	dbd
+Polished Iron	dbg
+Polymathy	jid
+Potent Incantation	ddf
+Potent Port	dea
+Power Conduction	bii
+Power Shots	dji
+Practised Hunter	ehg
+Precise Point	beg
+Precision Salvo	gee
+Preemptive Strike	bfc
+Presence Present	ahj
+Preservation	fia
+Press the Advantage	gba
+Price of Freedom	eha
+Primal Growth	ehh
+Primal Protection	bcd
+Primal Rage	ibd
+Primal Sundering	bha
+Primed to Explode	iff
+Prism Guard	iga
+Profane Commander	bjj
+Proficiency	hbd
+Projectile Bulwark	ahg
+Proliferating Weeds	iad
+Prolonged Assault	bgi
+Prolonged Fury	acg
+Prospero's Due	mjj
+Prospero's Pact	jee
+Protraction	gfb
+Psychic Fragmentation	dfj
+Punctured Lung	hbc
+Pure Chaos	ejb
+Pure Power	ibi
+Pyromancer	bbb
+Quick Fingers	eie
+Quick Recovery	gic
+Quick Sand	aba
+Rallying Form	cjh
+Rallying Icon	cgb
+Ramako's Solstice	ihe
+Rapid Reload	hbi
+Rapid Strike	ahh
+Rapier	haf
+Rattled	cha
+Raw Mana	iaj
+Reaching Strike	jdb
+Readied Recovery	iji
+Ready to Strike	bcb
+Reaving	gae
+Redblade Discipline	ggc
+Refills	caj
+Refocus	dia
+Regenerative Flesh	cfc
+Reinforced Rallying	aej
+Reinvigoration	fea
+Relentless Fallen	ghj
+Remnant Attraction	gfj
+Repeating Explosives	igj
+Replenishing Horde	kjf
+Reprisal	agg
+Repulsion	fdg
+Resolute Reach	afg
+Resolute Reprisal	gag
+Resolution	efe
+Restless Dead	ghf
+Resurging Archon	ejf
+Retaliation	ahi
+Return to Nature	hba
+Reusable Ammunition	djg
+Revenge	afj
+Reverberating Parry	bdd
+Reverberation	dbh
+Rhythm of Fire	bba
+Rhythm of Ice	bab
+Right Hand of Darkness	eji
+Ripping Blade	gbj
+Rivers of Blood	gig
+Roaring Cries	igc
+Roil	fca
+Roll and Strike	bdf
+Rongokurai's Grace	hfg
+Ruin	cgi
+Ruination	iec
+Ruinic Helm	djh
+Run and Gun	idh
+Sacrificial Blood	eci
+Sand in the Eyes	ggg
+Sanguimantic Rituals	dij
+Sanguine Rite	ffd
+Sanguinic Corruption	gjh
+Saqawal's Guidance	bej
+Saqawal's Hide	fhf
+Saqawal's Talon	fhe
+Savagery	ihd
+Savoured Blood	gaa
+Savouring	faj
+Scales of the Wyvern	hhi
+Searing Heat	gif
+Secrets of the Orb	fig
+Seeing Stars	abd
+Self Immolation	igh
+Self Mortification	aee
+Shadow Dancing	gbg
+Sharpened Claw	acc
+Sharpened Storm	gij
+Shatter Palm	cgd
+Shattered Crystal	iha
+Shattering	chg
+Shattering Blow	hbb
+Shattering Claws	hde
+Shattering Daze	fje
+Shedding Skin	ead
+Shield Expertise	fch
+Shimmering	eei
+Shimmering Mirage	egh
+Shocking Limit	deh
+Shockproof	fcf
+Shockwaves	cda
+Short Shot	ibe
+Short Temper	fba
+Shrapnel	bbf
+Shredding Force	bjc
+Shuriken 	ddh
+Sic 'Em	dcf
+Sigil of Fire	iba
+Sigil of Ice	ifb
+Sigil of Lightning	did
+Silent Guardian	hcf
+Silent Steps	fie
+Singular Purpose	feh
+Siphon	deb
+Sitting Duck	ggb
+Skullcrusher	aja
+Slicing Stance	fgd
+Sling Shots	eai
+Slippery Ice	gfc
+Slow Burn	bid
+Smoke Inhalation	jeh
+Sniper	jig
+Solaris' Wrath	agd
+Soul Bloom	gaj
+Spaghettification	jgh
+Specialised Shots	bbi
+Specialty Sapper	dge
+Spectral Ward	ehi
+Spell Haste	abj
+Spellblade	ghh
+Spike Pit	jjc
+Spiked Armour	gbf
+Spiked Shield	hih
+Spiral into Depression	egi
+Spiral into Insanity	cje
+Spiral into Mania	aei
+Spirit of Daresso	iej
+Spirit of the Bear	ceg
+Spirit of the Wolf	dii
+Spirit of the Wyvern	aic
+Splinters	edg
+Split Shot	ahd
+Split the Earth	jdf
+Splitting Ground	iij
+Spray and Pray	hci
+Spreading Shocks	bff
+Spring Forest	ade
+Spring Well	bbg
+Stacking Toxins	jfd
+Staggering Palm	bjg
+Staggering Wounds	dcb
+Stand Ground	cdb
+Stand and Deliver	fcj
+Staunch Deflection	bgh
+Staunching	egf
+Steadfast Resolve	bjd
+Stigmata	fbh
+Stimulants	gcc
+Stomped	cig
+Stopping Power	fab
+Storm Driven	aaj
+Storm Surge	ejc
+Storm Swell	eii
+Storm's Rebuke	kii
+Stormbreaker	jgb
+Stormcharged	hhe
+Stormkeeper	abb
+Stormwalker	ich
+Straight Shot	edj
+Strike Fast	eef
+Stripped Defences	fjf
+Strong Brew	aec
+Strong Chin	dab
+Stupefy	dgd
+Sturdy Ally	hcg
+Stylebender	cdi
+Substitution	bdc
+Subterfuge Mask	aid
+Succour	fgb
+Sudden Escalation	fdh
+Sudden Infuriation	hij
+Sundering	fda
+Surging Beast	faf
+Surging Currents	hej
+Sweeping Flame	bfb
+Swift Blocking	aha
+Swift Claw	ihg
+Swift Flight	iib
+Swift Interruption	bec
+Symbol of Defiance	gac
+Tactical Retreat	dfg
+Tainted Strike	agc
+Tasalio's Torrent	ida
+Taste for Blood	eac
+Taut Flesh	fad
+Tawhoa's Cultivation	ehd
+Tawhoa's Overgrowth	jbi
+Tempered Chalice	acb
+Tempered Defences	hbe
+Tempered Mind	jgd
+Temporal Mastery	dhf
+Tenfold Attacks	chb
+Thaumaturgic Generator	kfj
+The Fabled Stag	gdh
+The Frenzied Bear	ebh
+The Great Boar	eib
+The Howling Primate	bgc
+The Molten One's Gift	bic
+The Noble Wolf	hcb
+The Power Within	edi
+The Quick Fox	jgi
+The Raging Ox	iaf
+The Soul Meridian	efh
+The Spring Hare	fgj
+The Wild Cat	fhb
+The Winter Owl	cch
+Thickened Arteries	ebc
+Thicket Warding	dhd
+Thin Ice	iac
+Thirst for Endurance	gea
+Thirst for Power	eag
+Thornhide	ach
+Thrill of Battle	bia
+Thrill of the Fight	gei
+Thrill of the Hunt	jdd
+Throatseeker	cej
+Throne of Blades	fce
+Thunderstruck	gdd
+Tides of Change	dih
+Time Manipulation	hge
+Titanic	gdb
+Tolerant Equipment	bjh
+Torturer's Thrill	ehj
+Total Incineration	bji
+Touch of the Grave	cib
+Touch the Arcane	gji
+Towering Shield	agb
+Toxic Sludge	ibf
+Toxic Tolerance	ihj
+Trained Deflection	igi
+Trained Turrets	cga
+Tribal Fury	jaj
+Trick Shot	ijb
+Tukohama's Brew	jdc
+Tukohama's Fury	iia
+Turn the Clock Back	hhg
+Turn the Clock Forward	ghb
+Unbending	hgd
+Unbothering Cold	hjd
+Unbound Forces	feb
+Unbreakable	ajh
+Unerring Impact	cfa
+Unexpected Finesse	gcj
+Unfettered	meg
+Unforgiving	jcc
+Unhindered	idd
+Unimpeded	jej
+Unleash Fire	fbc
+Unnatural Resilience	jjj
+Unsight	ifg
+Unspoken Bond	cge
+Unstoppable Barrier	hda
+Unyielding	fef
+Urgent Call	hji
+Utility Ordnance	fge
+Utmost Offering	dhc
+Valako's Tempest	hfj
+Vale Shelter	cfg
+Vampiric Embrace	aga
+Vampiric Transfusion	hje
+Vastiri Storm	dbe
+Veil Beyond Death	ifj
+Vengeance	bhe
+Vengeful Fury	iag
+Versatile Arms	aje
+Vial of Blood	dgc
+Viciousness	fcd
+Vigilance	beb
+Vigorous Remnants	egb
+Vile Mending	chh
+Viridi's Will	adg
+Vivisection	fhd
+Vocal Empowerment	jjg
+Void	jaf
+Volatile Grenades	dag
+Volcanic Skin	ijd
+Voll's Protection	jdg
+Voracious	cji
+Vulgar Methods	abg
+Waning Hindrances	cih
+Warding Fetish	hie
+Warding Potions	ced
+Warlord Berserker	fhh
+Warlord Leader	hhd
+Warm the Heart	aih
+Wary Dodging	iif
+Wasting	bhg
+Wasting Casts	heg
+Waters of Life	chf
+Weary Traveller	dbb
+Well of Power	haa
+Wellspring	fcb
+Whirling Assault	efc
+Whispers from the Dark	ggj
+Wide Barrier	ejj
+Wild Storm	jhj
+Wither Away	bbj
+Wolf's Claw	fdc
+Woodland Aspect	ibj
+Wrapped Quiver	cie
+Wyvern's Breath	bfd
+Zarokh's Gift	klm
+Zone of Control	jje

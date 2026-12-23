@@ -17,6 +17,7 @@ mod settings;
 mod startmenu;
 mod tooltip;
 mod upgrade;
+mod worth;
 mod updater;
 
 use std::future::Future;

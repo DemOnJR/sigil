@@ -14,20 +14,30 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Bounds, Context, Entity, RetainAllImageCache, ScrollHandle, StyledImage, Subscription, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Task, Window, canvas,
-    div, fill, point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, Context, Entity, HighlightStyle, RetainAllImageCache, ScrollHandle, StyledImage, StyledText, Subscription, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Task, Window, anchored, canvas,
+    deferred, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use sigil_item::{Affix, Item, ModKind, Rarity};
 use sigil_proto::{History, Point, Price, Tier, item_id};
 use sigil_trade::{Estimate, Listing, ModFilter, Opening, PriceCheck, Property, Row, TradeStatus, currency_name, estimate};
 
 use crate::Services;
+use crate::worth::{self, Part};
 
 enum Load<T> {
     Loading,
     Ready(T),
     Failed(SharedString),
     Skipped,
+}
+
+/// The row the mouse is on, when there is more to see of it: a box beside the row shows it.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// A seller's item.
+    Listing(usize),
+    /// The tiers a modifier comes in.
+    Mod(usize),
 }
 
 /// Searches this copy of Sigil ran in the last few minutes, by shared-check key: the same
@@ -365,10 +375,11 @@ pub struct Panel {
     row_note: Option<(usize, &'static str, bool)>,
     /// The exalted amount the mouse is on: it shows in full instead of as `8.8k`.
     full: Option<usize>,
-    /// The listing whose eye the mouse is on: its item shows in the card.
-    peek: Option<usize>,
+    /// What the mouse is on, and how far down the window it is.
+    look: Option<Look>,
+    look_y: Pixels,
     /// Ends a look when the mouse leaves the window (no hover event comes then).
-    peek_task: Option<Task<()>>,
+    look_task: Option<Task<()>>,
     /// Whisper being typed into game chat (one at a time: one click → one message).
     whisper_task: Option<Task<()>>,
     /// What sits in each socket (`item.socketed_with`, once the rune effects are known, so
@@ -376,6 +387,15 @@ pub struct Panel {
     socketed: Vec<Option<String>>,
     /// Icon file of each of `socketed`, once known.
     socket_icons: Vec<Option<std::path::PathBuf>>,
+    /// The same things counted, with their prices, and what taking them out costs.
+    runes: Vec<Part>,
+    extraction: Option<f32>,
+    /// The emotions that anointed it.
+    anoint: Vec<Part>,
+    /// An unidentified unique: those of its base, with their prices.
+    uniques: Vec<(String, f32)>,
+    /// The bands each of the item's modifiers comes in.
+    ladders: Vec<crate::upgrade::Ladder>,
     /// The item's picture (downloaded once, kept on disk) and its size in cells.
     picture: Option<(std::path::PathBuf, u8, u8)>,
     _picture_task: Option<Task<()>>,
@@ -567,7 +587,14 @@ impl Panel {
             }
         });
 
-        let props: Vec<_> = properties.into_iter().map(|p| { let on = p.wanted; (p, on) }).collect();
+        let mut props: Vec<_> = properties.into_iter().map(|p| { let on = p.wanted; (p, on) }).collect();
+        // Room for another modifier is worth something too: asked for on request.
+        let (free_p, free_s) = crate::upgrade::free(&item).unwrap_or_default();
+        for (label, key, free) in [("Empty Prefixes", "pseudo.pseudo_number_of_empty_prefix_mods", free_p), ("Empty Suffixes", "pseudo.pseudo_number_of_empty_suffix_mods", free_s)] {
+            if free > 0 {
+                props.push((Property { label, group: "stat", key, value: free as f64, exact: true, wanted: false }, false));
+            }
+        }
         let item_socketed = item.socketed();
         let mut panel = Self {
             pinned: false,
@@ -631,8 +658,9 @@ impl Panel {
             sort: (SortKey::Price, false),
             row_note: None,
             full: None,
-            peek: None,
-            peek_task: None,
+            look: None,
+            look_y: px(0.),
+            look_task: None,
             whisper_task: None,
             list_scroll: ScrollHandle::new(),
             upgrade_scroll: ScrollHandle::new(),
@@ -640,6 +668,11 @@ impl Panel {
             picture: None,
             _picture_task: None,
             socket_icons: Vec::new(),
+            runes: Vec::new(),
+            extraction: None,
+            anoint: Vec::new(),
+            uniques: Vec::new(),
+            ladders: Vec::new(),
             _icons_task: None,
             upgrade: None,
             upgrade_open: UPGRADE_OPEN.load(std::sync::atomic::Ordering::Relaxed),
@@ -663,7 +696,7 @@ impl Panel {
             pictures: RetainAllImageCache::new(cx),
             _report_task: None,
         };
-        panel.load_socket_icons(cx);
+        panel.load_parts(cx);
         panel.load_picture(cx);
         panel.load_upgrade(cx);
         // The key press that opened the popup buys exactly one search, and first asks the API
@@ -1345,6 +1378,7 @@ impl Panel {
             let Some(possible) = s.run(async move { api2.possible_mods(&base).await }).await.flatten() else { return };
             let Some(plan) = crate::upgrade::plan(&item, &possible) else { return };
             this.update(cx, |p, cx| {
+                p.ladders = crate::upgrade::ladders(&item, &possible);
                 p.upgrade = Some(plan.clone());
                 cx.notify();
             })
@@ -1732,41 +1766,189 @@ impl Panel {
             })
     }
 
-    fn load_socket_icons(&mut self, cx: &mut Context<Self>) {
-        if !self.item.mods.iter().any(|m| m.kind == ModKind::Rune) {
+    /// What is in the sockets or was anointed on the item, with pictures and prices; for an
+    /// unidentified unique, which ones it can be.
+    fn load_parts(&mut self, cx: &mut Context<Self>) {
+        let runes = self.item.mods.iter().any(|m| m.kind == ModKind::Rune);
+        let anoint = worth::anoint(&self.item);
+        let unknown = self.item.rarity == Some(Rarity::Unique) && self.item.unidentified && self.item.name.is_none();
+        if !runes && anoint.is_empty() && !unknown {
             return;
         }
         let (s, league, item) = (self.services.clone(), self.league.clone(), self.item.clone());
-        let api = s.api.clone();
         self._icons_task = Some(cx.spawn(async move |this, cx| {
+            let (api, lg) = (s.api.clone(), league.clone());
             let found = s
                 .run(async move {
                     let dir = crate::config::dir();
+                    if unknown {
+                        return (Vec::new(), Vec::new(), Vec::new(), api.uniques_on(&lg, &item.base, &dir).await);
+                    }
                     // Count identical runes the game merged into one line.
-                    let names = match api.socketable_effects(&league, &dir).await {
-                        Ok(effects) => item.socketed_with(&effects),
-                        Err(_) => item.socketed(),
+                    let names = if !runes {
+                        Vec::new()
+                    } else {
+                        match api.socketable_effects(&lg, &dir).await {
+                            Ok(effects) => item.socketed_with(&effects),
+                            Err(_) => item.socketed(),
+                        }
                     };
-                    let Ok(urls) = api.socketable_icons(&league, &dir).await else { return (names, Vec::new()) };
+                    let urls = api.socketable_icons(&lg, &dir).await.unwrap_or_default();
+                    let picture = async |name: Option<&String>| api.icon_file(urls.get(name?)?, &dir).await.ok();
                     let mut files = Vec::new();
                     for name in &names {
-                        let url = name.as_ref().and_then(|n| urls.get(n));
-                        files.push(match url {
-                            Some(url) => api.icon_file(url, &dir).await.ok(),
-                            None => None,
-                        });
+                        files.push(picture(name.as_ref()).await);
                     }
-                    (names, files)
+                    let mut anoint = worth::parts(anoint);
+                    for part in &mut anoint {
+                        part.icon = picture(Some(&part.name)).await;
+                    }
+                    (names, files, anoint, Vec::new())
                 })
                 .await;
-            let Some((names, files)) = found else { return };
-            this.update(cx, |p, cx| {
-                p.socketed = names;
+            let Some((names, files, mut anoint, uniques)) = found else { return };
+            let mut runes = worth::parts(names.iter().flatten().cloned());
+            let shown = this.update(cx, |p, cx| {
+                p.socketed = if names.is_empty() { p.item.socketed() } else { names };
                 p.socket_icons = files;
+                p.anoint = anoint.clone();
+                p.uniques = uniques;
+                cx.notify();
+            });
+            if shown.is_err() || runes.is_empty() && anoint.is_empty() {
+                return;
+            }
+            let api = s.api.clone();
+            let priced = s
+                .run(async move {
+                    let mut wanted: Vec<String> = runes.iter().chain(&anoint).map(|p| p.name.clone()).collect();
+                    if !runes.is_empty() {
+                        wanted.push(worth::EXTRACTION.to_owned());
+                    }
+                    let prices = api.prices_of(&league, wanted.iter().map(String::as_str)).await;
+                    for part in runes.iter_mut().chain(&mut anoint) {
+                        part.ex = prices.get(part.name.as_str()).copied();
+                    }
+                    (runes, anoint, prices.get(worth::EXTRACTION).copied())
+                })
+                .await;
+            let Some((runes, anoint, extraction)) = priced else { return };
+            this.update(cx, |p, cx| {
+                (p.runes, p.anoint, p.extraction) = (runes, anoint, extraction);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// The mouse came onto a row there is more to see of, or left it.
+    fn look_at(&mut self, what: Look, on: bool, window: &Window, cx: &mut Context<Self>) {
+        let look = if on { Some(what) } else { self.look.filter(|at| *at != what) };
+        if self.look == look {
+            return;
+        }
+        self.look = look;
+        self.look_y = window.mouse_position().y;
+        if look.is_none() {
+            self.look_task = None;
+        } else if self.look_task.is_none() {
+            self.look_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let gone = this.update(cx, |p, cx| {
+                        let window = p.hwnd.and_then(sigil_overlay_win::game_rect_of);
+                        let inside = window.zip(sigil_overlay_win::cursor_pos()).is_some_and(|(w, (x, y))| {
+                            (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
+                        });
+                        if !inside {
+                            p.look = None;
+                            p.look_task = None;
+                            cx.notify();
+                        }
+                        !inside
+                    });
+                    if gone.unwrap_or(true) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// The box beside the row the mouse is on: over the item card, its right edge at the
+    /// rows' left one, and never past the window.
+    fn render_look(&self, window: &Window) -> Option<impl IntoElement> {
+        let shown = match self.look? {
+            Look::Listing(i) => {
+                let Load::Ready(view) = &self.trade else { return None };
+                let l = view.check.listings.get(i)?;
+                div().w(px(CARD_W)).child(self.render_card(l.item.as_ref()?, Some(l)))
+            }
+            Look::Mod(i) => self.render_bands(i, f32::from(window.viewport_size().height))?,
+        };
+        let at = point(px(CARD_W + self.card_extra + 6.), self.look_y - px(28.));
+        Some(deferred(anchored().anchor(gpui::Anchor::TopRight).position(at).snap_to_window_with_margin(px(4.)).child(shown)))
+    }
+
+    /// Every band a modifier comes in, best first: its tier, what it rolls and the item level
+    /// it needs, the item's own lit. When all of them do not fit the window's height (`room`),
+    /// those around the item's own.
+    fn render_bands(&self, index: usize, room: f32) -> Option<gpui::Div> {
+        let m = self.search.mods.get(index)?;
+        // A line made of several of the item's modifiers stands for all of them.
+        let own = self.item.mods.iter().filter(|o| {
+            o.affix.is_some() && o.block > 0 && (o.block == m.block || o.kind == m.kind && o.template() == m.template() || sigil_trade::part_of(o, m))
+        });
+        let mut blocks: Vec<u16> = own.map(|o| o.block).collect();
+        blocks.dedup();
+        let ladders: Vec<_> = self.ladders.iter().filter(|l| blocks.contains(&l.block)).collect();
+        if ladders.is_empty() {
+            return None;
+        }
+        // A line of text is 19 px; a modifier takes one for its side, one or two for its words.
+        let near = bands_that_fit(&ladders.iter().map(|l| (l.bands.iter().find(|b| b.here).map_or(0, |b| b.tier), l.bands.len())).collect::<Vec<_>>(), room);
+        let level = self.item.item_level.unwrap_or(u32::MAX);
+        let mut list = div()
+            .w(px(250.))
+            .flex()
+            .flex_col()
+            .p_2()
+            .rounded_lg()
+            .text_xs()
+            .bg(rgb(0x15171e))
+            .border_1()
+            .border_color(rgba(0xffffff33))
+            .shadow_lg();
+        for (n, ladder) in ladders.into_iter().enumerate() {
+            let side = if ladder.affix == Affix::Prefix { "Prefix" } else { "Suffix" };
+            let lines = self.item.mods.iter().filter(|o| o.block == ladder.block).map(|o| {
+                let (text, marks) = rolled(&o.display);
+                div().text_color(rgb(IMPLICIT)).child(StyledText::new(text).with_highlights(marks))
+            });
+            let at = ladder.bands.iter().find(|b| b.here).map_or(0, |b| b.tier);
+            let rows = ladder.bands.iter().filter(move |b| b.tier.abs_diff(at) <= near).map(|b| {
+                let color = mod_tier_color(b.tier);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .rounded_sm()
+                    .when(b.here, |d| d.bg(rgba(0xffffff1f)))
+                    // Out of this item's reach.
+                    .when(!b.here && u32::from(b.level) > level, |d| d.opacity(0.45))
+                    .child(div().w(px(24.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(format!("T{}", b.tier)))
+                    .child(div().flex_1().min_w(px(0.)).text_color(rgb(TEXT)).child(b.rolls.clone()))
+                    .child(div().flex_shrink_0().text_color(rgb(if b.here { TEXT } else { MUTED })).child(b.level.to_string()))
+            });
+            list = list
+                .when(n > 0, |d| d.child(div().my_1p5().h(px(1.)).w_full().bg(rgba(BORDER))))
+                .child(div().px_1().flex().justify_between().text_color(rgb(MUTED)).child(side).child("Item Level"))
+                .child(div().px_1().pb_1().flex().flex_col().children(lines))
+                .children(rows);
+        }
+        Some(list)
     }
 
     /// Start typing in a Min/Max field: the popup takes the keyboard (otherwise the keys
@@ -1965,18 +2147,18 @@ impl Panel {
                             p.start_report(window, cx);
                         })),
                 )
-                .when_some(url, |d, url| {
-                    d.child(
-                        div()
-                            .id("open-trade")
-                            .text_xs()
-                            .text_color(rgb(ACCENT))
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .child("Open this search on the trade site ↗")
-                            .on_click(move |_, _, cx: &mut App| cx.open_url(&url)),
-                    )
-                })
+                .child(
+                    div().flex().gap_3().text_xs().text_color(rgb(ACCENT)).children(
+                        worth::pages(&self.item).into_iter().flatten().chain(url.map(|url| ("This search", url))).map(|(name, url)| {
+                            div()
+                                .id(name)
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .child(format!("{name} ↗"))
+                                .on_click(move |_, _, cx: &mut App| cx.open_url(&url))
+                        }),
+                    ),
+                )
                 .when(self.report_state == ReportState::Sent, |d| d.child(note("Sent. Thank you.".into(), rgb(UP).into())));
         };
         let sending = self.report_state == ReportState::Sending;
@@ -2260,10 +2442,10 @@ impl Panel {
                     cx.notify();
                 }))
         };
-        // Gear has an item level worth a column, and a card for the eye to show the item in.
-        let eyes = has_card(&self.item);
-        let levels = eyes && view.check.listings.iter().any(|l| l.item.as_ref().is_some_and(|it| it.item_level.is_some()));
-        let actions = if eyes { 78. } else { 56. };
+        // Gear has an item level worth a column, and the room beside the list to show the item in.
+        let shown = has_card(&self.item);
+        let levels = shown && view.check.listings.iter().any(|l| l.item.as_ref().is_some_and(|it| it.item_level.is_some()));
+        let actions = 56.;
         let head = div()
             .flex()
             .items_center()
@@ -2286,6 +2468,10 @@ impl Panel {
             let send = l.whisper.clone();
             let note = self.row_note.filter(|(row, _, _)| *row == i);
             div()
+                .id(("listing", i))
+                // While the mouse is on the row, the seller's item shows beside it.
+                .when(l.item.is_some() && shown, |d| d.on_hover(cx.listener(move |p, on: &bool, window, cx| p.look_at(Look::Listing(i), *on, window, cx))))
+                .when(self.look == Some(Look::Listing(i)), |d| d.bg(rgba(SURFACE)))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2338,46 +2524,6 @@ impl Panel {
                         .flex()
                         .justify_end()
                         .gap_1()
-                        // The eye: while the mouse is on it, the card shows this seller's item.
-                        .when(l.item.is_some() && eyes, |d| {
-                            d.child(
-                                div()
-                                    .id(("eye", i))
-                                    .size(px(18.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(rgba(0xffffff14)))
-                                    .child(eye_icon(self.peek == Some(i)))
-                                    .on_hover(cx.listener(move |p, on: &bool, _, cx| {
-                                        let peek = if *on { Some(i) } else { p.peek.filter(|at| *at != i) };
-                                        if p.peek != peek {
-                                            p.peek = peek;
-                                            let from = sigil_overlay_win::cursor_pos();
-                                            p.peek_task = peek.zip(from).map(|(_, (x0, y0))| {
-                                                cx.spawn(async move |this, cx| {
-                                                    loop {
-                                                        cx.background_executor().timer(Duration::from_millis(150)).await;
-                                                        let away = sigil_overlay_win::cursor_pos().is_none_or(|(x, y)| (x - x0).abs().max((y - y0).abs()) > 40);
-                                                        if away {
-                                                            this.update(cx, |p, cx| {
-                                                                p.peek = None;
-                                                                p.peek_task = None;
-                                                                cx.notify();
-                                                            })
-                                                            .ok();
-                                                            break;
-                                                        }
-                                                    }
-                                                })
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
                         // One click → one chat message (the whisper), like the hideout key.
                         // Message icon: sends the listing's "Hi, I would like to buy your …"
                         // whisper to the seller. Instant Buyout listings come without a whisper
@@ -2499,6 +2645,63 @@ fn mod_tier_color(tier: u8) -> u32 {
         3 => Tier::Mid.color(),
         _ => Tier::Junk.color(),
     }
+}
+
+/// What the things in an item cost together (`≥` while one of them has no price).
+fn total_text(parts: &[Part]) -> Option<gpui::Div> {
+    let (ex, all) = worth::total(parts)?;
+    Some(div().ml_1().font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", if all { "≈" } else { "≥" }, format_exalted(ex))))
+}
+
+/// The things in an item by name, each with its price when there are several.
+fn parts_text(parts: &[Part]) -> Option<gpui::Div> {
+    let one = |p: &Part| {
+        let name = if p.count > 1 { format!("{} × {}", p.count, p.name) } else { p.name.clone() };
+        match p.ex.filter(|_| p.count > 1 || parts.len() > 1) {
+            Some(ex) => format!("{name} {}{}", format_exalted(ex), if p.count > 1 { " each" } else { "" }),
+            None => name,
+        }
+    };
+    (!parts.is_empty()).then(|| div().w_full().text_center().text_color(rgb(MUTED)).child(parts.iter().map(one).collect::<Vec<_>>().join(" · ")))
+}
+
+/// How many tiers above and below an item's own can be listed for each of its modifiers
+/// (`(tier, tiers there are)`) in a box no higher than `room`.
+fn bands_that_fit(ladders: &[(u8, usize)], room: f32) -> u8 {
+    const LINE: f32 = 19.;
+    let height = |near: u8| -> f32 {
+        let rows = |(at, len): &(u8, usize)| (at.saturating_add(near) as usize).min(*len) + 1 - at.saturating_sub(near).max(1) as usize;
+        26. + ladders.iter().map(|l| rows(l) as f32 * LINE + 3. * LINE + 17.).sum::<f32>()
+    };
+    let most = ladders.iter().map(|l| l.1).max().unwrap_or(0).min(usize::from(u8::MAX)) as u8;
+    (0..=most).rev().find(|near| height(*near) <= room).unwrap_or(0)
+}
+
+/// `+26(25-27) to Intelligence` as it is shown over the tiers: `+26 (25–27) to Intelligence`,
+/// the roll in green and its range dim.
+fn rolled(display: &str) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let color = |c: u32| HighlightStyle { color: Some(rgb(c).into()), ..HighlightStyle::default() };
+    let (mut out, mut marks, mut rest) = (String::new(), Vec::new(), display);
+    while let Some((before, (range, after))) = rest.split_once('(').and_then(|(b, a)| Some((b, a.split_once(')')?))) {
+        out.push_str(before);
+        let number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+');
+        if range.chars().all(number) && before.ends_with(|c: char| c.is_ascii_digit()) {
+            let start = out.trim_end_matches(number).len();
+            marks.push((start..out.len(), color(UP)));
+            out.push(' ');
+            let start = out.len();
+            // The dash between the two, not the sign of the first.
+            let dash = range.char_indices().skip(1).find(|(_, c)| *c == '-').map(|(i, _)| i);
+            let range = dash.map_or_else(|| range.to_owned(), |i| format!("{}–{}", &range[..i], &range[i + 1..]));
+            out.push_str(&format!("({range})"));
+            marks.push((start..out.len(), color(MUTED)));
+        } else {
+            out.push_str(&format!("({range})"));
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    (out, marks)
 }
 
 /// The same amount in full, thousands set apart by dots: `8.778 ex`. Under a thousand it is
@@ -2649,7 +2852,7 @@ impl Render for Panel {
             // Each column keeps its own height: the card ends where its text ends.
             .items_start()
             .child(measure)
-            .when(card, |d| d.child(div().w(px(CARD_W + self.card_extra)).flex_shrink_0().flex().flex_col().child(self.render_card()).children(unfolded)))
+            .when(card, |d| d.child(div().w(px(CARD_W + self.card_extra)).flex_shrink_0().flex().flex_col().child(self.render_card(&self.item, None)).children(unfolded)))
             .child(evaluate);
 
         div()
@@ -2668,6 +2871,7 @@ impl Render for Panel {
             .child(self.resize_zone("resize-bottom", false, true, cx))
             .child(self.resize_zone("resize-corner", true, true, cx))
             .when(card, |d| d.child(self.card_zone(cx)))
+            .children(self.render_look(window).filter(|_| card))
     }
 }
 
@@ -2829,18 +3033,42 @@ impl Panel {
             .py_0p5()
             .child(div().text_color(rgb(MUTED)).mr_1().child("Sockets:"))
             .children((0..self.item.sockets as usize).map(slot))
+            .children(total_text(&self.runes))
     }
 
-    /// A copy of the game's tooltip from the advanced copy: properties, implicits, and every
-    /// mod with its roll range, Prefix/Suffix in the margin and its tier at the end.
-    fn render_card(&self) -> impl IntoElement {
-        // The item of the listing being looked at, in place of the player's own.
-        let peeked = self.peek.and_then(|i| match &self.trade {
-            Load::Ready(view) => view.check.listings.get(i)?.item.as_ref(),
-            _ => None,
-        });
-        let own = peeked.is_none();
-        let item = peeked.unwrap_or(&self.item);
+    /// The emotions of an amulet's anoint, and what they cost together.
+    fn render_anoint(&self) -> impl IntoElement {
+        let icons = self.anoint.iter().flat_map(|p| std::iter::repeat_n(p.icon.clone(), p.count)).flatten();
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap_1()
+            .py_0p5()
+            .child(div().text_color(rgb(MUTED)).mr_1().child("Anoint:"))
+            .children(icons.map(|file| gpui::img(file).size(px(20.)).object_fit(gpui::ObjectFit::Contain)))
+            .children(total_text(&self.anoint))
+    }
+
+    /// Runes worth more than the cheapest item like this one, once they are out of it.
+    fn render_takeout(&self) -> Option<impl IntoElement> {
+        let Load::Ready(view) = &self.trade else { return None };
+        let left = worth::total(&self.runes)?.0 - self.extraction?;
+        let cheapest = view.exalted.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+        (f64::from(left) > cheapest && cheapest > 0.).then(|| {
+            div().w_full().text_center().text_color(rgb(UP)).child(format!(
+                "Taken apart: {} after an Orb of Extraction. The item and socket-bound runes are lost.",
+                format_exalted(left)
+            ))
+        })
+    }
+
+    /// A copy of the game's tooltip from the advanced copy: the player's own item (its mods are
+    /// the rows of the popup), or a seller's, with every mod, Prefix/Suffix in the margin and
+    /// its tier at the end.
+    fn render_card(&self, item: &Item, seller: Option<&Listing>) -> gpui::Div {
+        let own = seller.is_none();
         let color = rarity_color(item.rarity);
         let separator = || div().my_1p5().h(px(1.)).w_full().bg(color.opacity(0.35));
         let centered = |text: String| div().w_full().flex().justify_center().child(text);
@@ -2872,11 +3100,11 @@ impl Panel {
             .text_xs()
             .bg(rgba(0x0b0c10f5))
             .border(px(BORDER_W))
-            .border_r_0()
             .border_color(color.opacity(0.55))
-            .rounded_tl_xl()
             // Square below when the Upgrade box hangs from it.
-            .when(self.upgrade.is_none(), |d| d.rounded_bl_xl())
+            .when(own, |d| d.border_r_0().rounded_tl_xl().when(self.upgrade.is_none(), |d| d.rounded_bl_xl()))
+            // Beside the list, over whatever is there.
+            .when(!own, |d| d.bg(rgb(0x0b0c10)).rounded_xl().shadow_lg())
             // Drag the card to move the popup too.
             .on_mouse_down(MouseButton::Left, {
                 let user_placed = self.user_placed.clone();
@@ -2901,9 +3129,11 @@ impl Panel {
                     .when_some(item.name.clone(), |d, n| d.child(centered(n)))
                     .child(centered(item.base.clone())),
             )
-            .child(div().mt_1().w_full().flex().justify_center().text_color(rgb(MUTED)).child(item.class.clone()))
+            .when(own, |d| d.child(div().mt_1().w_full().flex().justify_center().text_color(rgb(MUTED)).child(item.class.clone())))
+            .when_some(seller, |d, l| {
+                d.child(div().mt_1().w_full().flex().justify_center().text_color(rgb(ACCENT)).child(format!("{} {} · {}", format_amount(l.amount), l.currency, l.seller)))
+            })
             // The item's picture at its inventory size (30 px a cell), whole, never cropped.
-            .when(!own, |d| d.child(div().mt_1().w_full().flex().justify_center().text_color(rgb(ACCENT)).child("Seller's item")))
             .when_some(self.picture.clone().filter(|_| own), |d, (file, w, h)| {
                 d.child(
                     div().w_full().flex().justify_center().pt_2().child(
@@ -2923,7 +3153,8 @@ impl Panel {
                 .child(separator())
                 .when_some(item.item_level, |d, l| d.child(property(&format!("Item Level: {l}"))))
                 .children(requirements.into_iter().map(property))
-                .when(item.sockets > 0 && own, |d| d.child(self.render_sockets()))
+                .when(item.sockets > 0 && own, |d| d.child(self.render_sockets()).children(parts_text(&self.runes)).children(self.render_takeout()))
+                .when(own && !self.anoint.is_empty(), |d| d.child(self.render_anoint()).children(parts_text(&self.anoint)))
                 .when(item.sockets > 0 && !own, |d| d.child(property(&format!("Sockets: {}", item.sockets))));
         }
 
@@ -2995,6 +3226,19 @@ impl Panel {
             Load::Failed(e) => div().text_color(rgb(DOWN)).child(format!("Price API: {e}")),
             // An item priced by its mods has nothing to say here: the mod list is the answer.
             Load::Skipped | Load::Ready(None) if !(self.item.rarity == Some(Rarity::Unique) || self.item.priced_by_name()) => div(),
+            Load::Skipped | Load::Ready(None) if !self.uniques.is_empty() => div()
+                .flex()
+                .flex_col()
+                .text_xs()
+                .child(div().pb_0p5().text_color(rgb(MUTED)).child(if self.uniques.len() == 1 { "The one unique with a price on this base" } else { "Unidentified: the uniques with a price on this base" }))
+                .children(self.uniques.iter().map(|(name, ex)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_color(rarity_color(Some(Rarity::Unique))).child(name.clone()))
+                        .child(format_exalted(*ex))
+                })),
             Load::Skipped | Load::Ready(None) => div().text_xs().text_color(rgb(MUTED)).child(if self.item.rarity == Some(Rarity::Unique) {
                 "No cached price for this unique: search live listings below."
             } else {
@@ -3010,6 +3254,7 @@ impl Panel {
                 };
                 let window = if p.source == sigil_proto::Source::Ninja { "7d" } else { "24h" };
                 let qty = self.item.stack_size.unwrap_or(1).max(1) as f32;
+                let full = worth::full_stack(&self.item).map(|n| n as f32).filter(|n| *n > qty);
                 div()
                     .flex()
                     .flex_col()
@@ -3046,6 +3291,7 @@ impl Panel {
                         }
                         (_, false) => format!("{} traded through the Currency Exchange in 24 h", p.volume),
                     }))
+                    .when_some(full, |d, n| d.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Full stack of {n}: {}", format_exalted(p.exalted * n)))))
             }
         };
         div().child(body)
@@ -3099,6 +3345,7 @@ impl Panel {
             list = list.child(
                 div()
                     .id(("mod", i))
+                    .on_hover(cx.listener(move |p, on: &bool, window, cx| p.look_at(Look::Mod(i), *on, window, cx)))
                     .flex()
                     .items_start()
                     .gap_2()
@@ -3753,38 +4000,6 @@ pub(crate) fn scrollbar(handle: ScrollHandle) -> impl IntoElement {
 }
 
 /// A small speech-bubble icon, painted (no icon font needed).
-/// An eye: look at a listing's item.
-fn eye_icon(on: bool) -> impl IntoElement {
-    let color = if on { rgb(ACCENT) } else { rgb(MUTED) };
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            let at = |x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
-            let mut lids = PathBuilder::stroke(px(1.2));
-            lids.move_to(at(0.04, 0.5));
-            lids.line_to(at(0.28, 0.24));
-            lids.line_to(at(0.72, 0.24));
-            lids.line_to(at(0.96, 0.5));
-            lids.line_to(at(0.72, 0.76));
-            lids.line_to(at(0.28, 0.76));
-            lids.close();
-            if let Ok(path) = lids.build() {
-                window.paint_path(path, color);
-            }
-            let mut pupil = PathBuilder::fill();
-            pupil.move_to(at(0.5, 0.34));
-            pupil.line_to(at(0.64, 0.5));
-            pupil.line_to(at(0.5, 0.66));
-            pupil.line_to(at(0.36, 0.5));
-            pupil.close();
-            if let Ok(path) = pupil.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(13.))
-}
-
 fn message_icon(enabled: bool) -> impl IntoElement {
     let color = if enabled { rgb(ACCENT) } else { rgba(0xffffff30) };
     canvas(
@@ -3871,6 +4086,28 @@ fn paint_chart(bounds: Bounds<Pixels>, points: &[Point], window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tiers_shown_fit_the_window() {
+        assert_eq!(bands_that_fit(&[(3, 8)], 700.), 8);
+        // Two above T3 and two below are 5 lines.
+        assert_eq!(bands_that_fit(&[(3, 8)], 26. + 8. * 19. + 17.), 2);
+        assert_eq!(bands_that_fit(&[(8, 8), (7, 8), (8, 8)], 306.), 0);
+        assert_eq!(bands_that_fit(&[(1, 1)], 10.), 0);
+    }
+
+    #[test]
+    fn a_roll_and_its_range_are_told_apart() {
+        let marked = |display: &str| {
+            let (text, marks) = rolled(display);
+            let parts: Vec<String> = marks.iter().map(|(r, _)| text[r.clone()].to_owned()).collect();
+            (text, parts)
+        };
+        assert_eq!(marked("+26(25-27) to Intelligence"), ("+26 (25–27) to Intelligence".into(), vec!["+26".into(), "(25–27)".into()]));
+        assert_eq!(marked("Adds 20(17-24) to 35(30-41) Fire Damage").0, "Adds 20 (17–24) to 35 (30–41) Fire Damage");
+        assert_eq!(marked("-10(-15--10)% to Cold Resistance").0, "-10 (-15–-10)% to Cold Resistance");
+        assert_eq!(marked("Gain a Charge (once)"), ("Gain a Charge (once)".into(), vec![]));
+    }
 
     #[test]
     fn formats_prices_by_magnitude() {

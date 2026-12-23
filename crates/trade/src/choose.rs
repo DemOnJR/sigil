@@ -370,6 +370,11 @@ fn shares(m: &Mod) -> Option<[f64; 4]> {
     })
 }
 
+/// Whether a modifier of the item is counted in one of its totals.
+pub fn part_of(m: &Mod, total: &Mod) -> bool {
+    total.kind == ModKind::Pseudo && TOTALS.iter().position(|t| total.text.ends_with(t)).is_some_and(|i| shares(m).is_some_and(|s| s[i] > 0.0))
+}
+
 /// The item as a search sees it: resistances, life and attributes from every source
 /// (explicit, implicit, runes) folded into the trade site's totals, the way a buyer
 /// compares items. A ring with +10% and +12% to all and +23% to cold becomes
@@ -910,6 +915,9 @@ mod tests {
 
     #[test]
     fn jewellery_of_another_base_is_as_good_when_only_totals_count() {
+        let sums = combined(&copy("Rings", "Rare", "X\nY", &["Item Level: 80", "{ Suffix Modifier \"a\" (Tier: 1) }\n+40% to Cold Resistance\n{ Prefix Modifier \"b\" (Tier: 1) }\n+90 to maximum Life"]));
+        let cold = &copy("Rings", "Rare", "X\nY", &["Item Level: 80", "{ Suffix Modifier \"a\" (Tier: 1) }\n+40% to Cold Resistance"]).mods[0];
+        assert_eq!(sums.mods.iter().map(|total| part_of(cold, total)).collect::<Vec<_>>(), [true, false]);
         let ring = |base: &str, implicit: &str| copy("Rings", "Rare", &format!("X\n{base}"), &[implicit, "Item Level: 80", "{ Suffix Modifier \"a\" (Tier: 1) }\n+40% to Fire Resistance"]);
         let sapphire = ring("Sapphire Ring", "{ Implicit Modifier }\n+25(20-30)% to Cold Resistance");
         let o = opening(&sapphire, Some(&stats()));

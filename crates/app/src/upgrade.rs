@@ -167,6 +167,86 @@ pub fn plan(item: &Item, possible: &Possible) -> Option<Plan> {
     })
 }
 
+/// Free prefixes and suffixes of an item that can still be added to.
+pub fn free(item: &Item) -> Option<(usize, usize)> {
+    let (max_p, max_s) = room(item)?;
+    if !readable(item) || !item.modifiable() {
+        return None;
+    }
+    let on_item = affixes(&item.raw);
+    let used = |side: Affix| on_item.iter().filter(|(a, _)| *a == side).count();
+    Some((max_p.saturating_sub(used(Affix::Prefix)), max_s.saturating_sub(used(Affix::Suffix))))
+}
+
+/// A modifier the item has, among all the bands it comes in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ladder {
+    /// The `{ ... }` line it stands under (`Mod::block`).
+    pub block: u16,
+    pub affix: Affix,
+    /// Best first.
+    pub bands: Vec<Band>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Band {
+    pub tier: u8,
+    /// `25–27`, or `3–5 / 7–9` for a modifier of several numbers.
+    pub rolls: String,
+    /// The item level it needs.
+    pub level: u16,
+    /// The one on the item.
+    pub here: bool,
+}
+
+/// The bands of each of the item's own prefixes and suffixes. Numbered from the item's: the
+/// game's list and ours can differ at the top.
+pub fn ladders(item: &Item, possible: &Possible) -> Vec<Ladder> {
+    let heads = item.raw.lines().filter(|l| l.starts_with('{'));
+    heads
+        .zip(1u16..)
+        .filter_map(|(head, block)| {
+            let (affix, name) = affixes(head).pop()?;
+            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| m.block == block).collect();
+            let side = if affix == Affix::Prefix { &possible.prefix } else { &possible.suffix };
+            let named = || side.iter().filter(|f| f.tiers.iter().any(|t| t.name == name));
+            // Two modifiers can share a name: then the one that says what the item says.
+            let says = |f: &&Family| f.tiers.iter().any(|t| t.text.lines().any(|l| mods.iter().any(|m| m.template() == stat_template(l))));
+            let family = named().find(says).or_else(|| named().next())?;
+            let at = family.tiers.iter().position(|t| t.name == name)?;
+            let own = mods.iter().find_map(|m| m.tier).map_or(family.tiers.len() - at, usize::from);
+            let bands = family
+                .tiers
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(i, t)| {
+                    let tier = u8::try_from((own + at).checked_sub(i)?).ok().filter(|t| *t > 0)?;
+                    Some(Band { tier, rolls: rolls(&t.text), level: t.level, here: i == at })
+                })
+                .collect();
+            Some(Ladder { block, affix, bands })
+        })
+        .collect()
+}
+
+/// The ranges in a band's text, or its fixed numbers when it has none: `+(25-27) to
+/// Intelligence` → `25–27`.
+fn rolls(text: &str) -> String {
+    let range = |s: &str| {
+        // The dash between the two, not the sign of the first.
+        let dash = s.char_indices().skip(1).find(|(_, c)| *c == '-')?.0;
+        let (low, high) = (&s[..dash], &s[dash + 1..]);
+        (low.parse::<f64>().is_ok() && high.parse::<f64>().is_ok()).then(|| format!("{low}–{high}"))
+    };
+    let ranges: Vec<String> = text.split('(').skip(1).filter_map(|s| range(s.split_once(')')?.0)).collect();
+    if !ranges.is_empty() {
+        return ranges.join(" / ");
+    }
+    let digits = |c: char| !(c.is_ascii_digit() || c == '.');
+    text.split(digits).filter(|n| n.parse::<f64>().is_ok()).collect::<Vec<_>>().join(" / ")
+}
+
 /// A currency item or omen that changes an item's modifiers, from the API
 /// (`GET /v1/{league}/craft`): its description is the game's own.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -563,6 +643,36 @@ mod tests {
         // Life is on the item already; Thorns needs level 74; Spirit only in its lower band.
         assert_eq!(plan.prefix.open, [Open { text: "+(30-33) to Spirit".into(), reach: 1, of: 2 }]);
         assert_eq!(plan.suffix.open, [Open { text: "+(6-10)% to Fire Resistance".into(), reach: 1, of: 2 }]);
+    }
+
+    #[test]
+    fn a_modifier_stands_among_its_bands() {
+        let item = item("Rare", "");
+        let found = ladders(&item, &possible());
+        assert_eq!(found.iter().map(|l| (l.block, l.affix, l.bands.len())).collect::<Vec<_>>(), [(1, Affix::Prefix, 3), (2, Affix::Suffix, 1)]);
+        // Numbered by the item's own tier (4), best first.
+        let bands: Vec<_> = found[0].bands.iter().map(|b| (b.tier, b.rolls.as_str(), b.level, b.here)).collect();
+        assert_eq!(bands, [(3, "225–250", 80, false), (4, "150–174", 60, true), (5, "10–19", 1, false)]);
+        assert_eq!(free(&item), Some((2, 2)));
+        assert_eq!(free(&self::item("Rare", "--------\nCorrupted\n")), None);
+    }
+
+    #[test]
+    fn two_modifiers_of_one_name_are_told_apart_by_what_they_say() {
+        let mut possible = possible();
+        let tier = |text: &str| vec![Tier { name: "of the Brute".into(), level: 1, text: text.into() }];
+        possible.suffix.insert(0, Family { id: "Glory".into(), groups: vec![], tiers: tier("(1-3)% chance to gain Glory") });
+        assert_eq!(ladders(&item("Rare", ""), &possible)[1].bands[0].rolls, "5–8");
+    }
+
+    #[test]
+    fn a_bands_numbers() {
+        assert_eq!(rolls("Adds (3-5) to (7-9) Fire Damage"), "3–5 / 7–9");
+        assert_eq!(rolls("+(72-85) to Armour\n+(22-25) to maximum Energy Shield"), "72–85 / 22–25");
+        assert_eq!(rolls("(-15--10)% to Cold Resistance"), "-15–-10");
+        assert_eq!(rolls("(1.5-2.5)% of Damage Leeched"), "1.5–2.5");
+        assert_eq!(rolls("+1 to Level of all Skills"), "1");
+        assert_eq!(rolls("Cannot be Frozen"), "");
     }
 
     #[test]

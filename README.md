@@ -76,6 +76,7 @@ PoE Overlay II.
 
 Which modifiers and properties a price check asks for (`crates/trade/src/choose.rs`) follows rules worked
 out by [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2) (MIT, © 2020 Alexander Drozdov).
+Its list of anoint recipes, checked against [poe2db](https://poe2db.tw), is in `crates/app/data/anoints.txt`.
 
 ## Contributors
 

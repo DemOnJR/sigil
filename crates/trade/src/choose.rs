@@ -9,6 +9,7 @@
 //! its damage and an armour piece by its defences at full quality, any base of the kind where
 //! the base does not matter, and how many sockets are usual.
 
+use serde_json::{Value, json};
 use sigil_item::{Item, Mod, ModKind, Rarity};
 
 use crate::{BROAD, ModFilter, StatIndex, normalize};
@@ -25,6 +26,10 @@ pub struct Opening {
     /// One for each of its modifiers.
     pub rows: Vec<Row>,
     pub properties: Vec<Property>,
+    /// What else a rare rolled, as indices into its modifiers: what does not open ticked, and
+    /// the single ones behind its totals. An item with most of these too is the closest there
+    /// is ([`most_of`]).
+    pub rest: Vec<usize>,
     /// The trade site's category to ask for instead of the base type, where another base
     /// would do as well: any ring, any helmet with these defences.
     pub any_base: Option<&'static str>,
@@ -146,7 +151,57 @@ pub fn opening(item: &Item, stats: Option<&StatIndex>) -> Opening {
                 _ => false,
             }
     });
-    Opening { item: search, own, rows, properties, any_base }
+    let rest = if item.rarity == Some(Rarity::Rare) && !item.unidentified && !item.priced_by_name() && item.class != "Waystones" {
+        rest(&search, stats, &properties, &rows)
+    } else {
+        Vec::new()
+    };
+    Opening { item: search, own, rows, rest, properties, any_base }
+}
+
+/// The rolls of an item its search does not ask for one by one ([`Opening::rest`]).
+fn rest(item: &Item, stats: Option<&StatIndex>, properties: &[Property], rows: &[Row]) -> Vec<usize> {
+    let asked = |keys: &[&str]| properties.iter().any(|p| p.wanted && keys.contains(&p.key));
+    let (damage, defences) = (asked(&DAMAGE), asked(&DEFENCES));
+    let all = item.mods.iter().zip(rows).enumerate().filter(|(_, (m, row))| {
+        let text = normalize(&m.template());
+        // What the item's damage and defences count is asked for with those.
+        let counted = damage && (adds_damage(&text) || text.ends_with("accuracy rating")) || defences && adds_defences(&text);
+        m.kind.is_explicit() && row.searchable && !row.ticked && !counted && stats.is_some_and(|s| s.find(item, m).is_some_and(|f| !f.turned))
+    });
+    all.map(|(i, _)| i).collect()
+}
+
+/// How many of `n` modifiers an item needs to be called close: more than half, one of two. One
+/// alone says nothing of the rest.
+pub fn most(n: usize) -> Option<usize> {
+    match n {
+        0 | 1 => None,
+        2 => Some(1),
+        n => Some(n / 2 + 1),
+    }
+}
+
+/// Of these modifiers, ask for most, whichever they are.
+pub fn most_of(query: &mut Value, item: &Item, stats: &StatIndex, of: &[ModFilter]) {
+    let filters: Vec<Value> = of
+        .iter()
+        .filter_map(|f| {
+            let mut filter = json!({ "id": stats.find(item, item.mods.get(f.index)?)?.ids.first()? });
+            for (key, bound) in [("min", f.min), ("max", f.max)] {
+                if let Some(bound) = bound {
+                    filter["value"][key] = json!(bound);
+                }
+            }
+            Some(filter)
+        })
+        .collect();
+    let Some(least) = most(filters.len()) else { return };
+    let group = json!({ "type": "count", "value": { "min": least }, "filters": filters });
+    match query["query"]["stats"].as_array_mut() {
+        Some(groups) => groups.push(group),
+        None => query["query"]["stats"] = json!([group]),
+    }
 }
 
 /// The trade site's category of an item, told by its base's name where its class is not known
@@ -917,6 +972,23 @@ mod tests {
         // Two modifiers of one line each stay two.
         let two = joined(&copy("Rings", "Rare", "X\nY", &["Item Level: 80", "{ Prefix Modifier \"a\" (Tier: 1) }\n+10 to Strength\n+20 to maximum Life"]), &stats());
         assert_eq!(two.mods.len(), 2);
+    }
+
+    #[test]
+    fn a_close_item_has_most_of_the_other_rolls_too() {
+        let lines = ["Item Level: 80", "{ Prefix Modifier \"a\" (Tier: 3) }\n+100 to maximum Life", "{ Suffix Modifier \"b\" (Tier: 3) }\n+30% to Fire Resistance", "{ Suffix Modifier \"c\" (Tier: 3) }\n+30% to Cold Resistance", "{ Suffix Modifier \"d\" (Tier: 3) }\n+20 to Intelligence"];
+        let o = opening(&copy("Rings", "Rare", "X\nGold Ring", &lines), Some(&stats()));
+        let rest: Vec<&str> = o.rest.iter().map(|i| o.item.mods[*i].text.as_str()).collect();
+        assert_eq!(rest, ["+100 to maximum Life", "+30% to Fire Resistance", "+30% to Cold Resistance", "+20 to Intelligence"]);
+        let of: Vec<ModFilter> = o.rest.iter().map(|&index| { let (min, max) = o.rows[index].bounds(0.1); ModFilter { index, min, max } }).collect();
+        let mut query = build_query(&o.item, &stats(), &[], TradeStatus::default());
+        most_of(&mut query, &o.item, &stats(), &of);
+        let group = query["query"]["stats"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!((group["type"].as_str(), group["value"]["min"].as_u64(), group["filters"].as_array().unwrap().len()), (Some("count"), Some(3), 4));
+        assert_eq!(group["filters"][0], json!({ "id": "explicit.stat_3299347043", "value": { "min": 90.0 } }));
+        // One other roll says nothing of an item, and a magic one is told by all it has.
+        assert_eq!((most(1), most(2), most(3), most(5)), (None, Some(1), Some(2), Some(3)));
+        assert!(opening(&copy("Rings", "Magic", "Gold Ring", &lines), Some(&stats())).rest.is_empty());
     }
 
     #[test]

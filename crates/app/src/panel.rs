@@ -81,6 +81,9 @@ struct TradeView {
     /// Value of each listing in exalted, when its currency has a known price.
     exalted: Vec<Option<f64>>,
     estimate: Option<Estimate>,
+    /// What was rolled on the player's item, and how alike each listed one is to it.
+    own: Vec<(String, f64)>,
+    alike: Vec<Option<u8>>,
     /// Exalted per Divine, to show large values in divines and pick the border tier.
     divine: Option<f64>,
     /// Exalted value of each currency seen so far (for listings fetched later).
@@ -88,8 +91,8 @@ struct TradeView {
 }
 
 impl TradeView {
-    fn new(check: PriceCheck, rates: HashMap<String, Option<f64>>) -> Self {
-        let mut view = TradeView { check, exalted: Vec::new(), estimate: None, divine: None, rates };
+    fn new(check: PriceCheck, rates: HashMap<String, Option<f64>>, item: &Item) -> Self {
+        let mut view = TradeView { check, exalted: Vec::new(), estimate: None, own: crate::compare::rolled(item), alike: Vec::new(), divine: None, rates };
         view.reprice();
         view
     }
@@ -101,6 +104,7 @@ impl TradeView {
             .iter()
             .map(|l| self.rates.get(&l.currency).copied().flatten().map(|r| r * l.amount))
             .collect();
+        self.alike = self.check.listings.iter().map(|l| crate::compare::alike(&self.own, &crate::compare::rolled(l.item.as_ref()?))).collect();
         let known: Vec<f64> = self.exalted.iter().flatten().copied().collect();
         self.estimate = estimate(&known, self.check.total);
         self.divine = self.rates.get("divine").copied().flatten();
@@ -125,6 +129,7 @@ enum SortKey {
     Price,
     Seller,
     Level,
+    Match,
     Age,
 }
 
@@ -357,6 +362,9 @@ pub struct Panel {
     /// The trade site's category to ask for in place of the base type, where another base
     /// would do as well, and whether to.
     any_base: Option<(&'static str, bool)>,
+    /// The item's other rolls ([`Opening::rest`]), and whether an item must have most of them.
+    rest: Vec<usize>,
+    close: bool,
     /// The item's own properties a search can ask for, and which are asked.
     props: Vec<(Property, bool)>,
     /// Listings made within this time only: an index of `sigil_trade::LISTED`.
@@ -553,7 +561,7 @@ impl Panel {
         let stats = services.stats.get();
         let stats = stats.as_deref();
 
-        let Opening { item: search, own, rows, properties, any_base } = sigil_trade::opening(&item, stats);
+        let Opening { item: search, own, rows, rest, properties, any_base } = sigil_trade::opening(&item, stats);
         let mut folded = search.clone();
         folded.mods.truncate(own);
         let mode = cx.global::<crate::settings::Settings>().0.popup_mode;
@@ -665,6 +673,8 @@ impl Panel {
             found: SharedString::default(),
             match_corrupted: true,
             any_base: any_base.map(|kind| (kind, true)),
+            rest,
+            close: true,
             props,
             listed: {
                 let id = &cx.global::<crate::settings::Settings>().0.popup_listed;
@@ -890,6 +900,19 @@ impl Panel {
             .collect()
     }
 
+    /// The item's rolls that are not asked for one by one. What the player unticked is left out,
+    /// and so is what a total they unticked is made of.
+    fn other_rolls(&self) -> Vec<ModFilter> {
+        let ticked = |i: usize| self.chosen.get(i) == Some(&true);
+        let let_go = |m: &sigil_item::Mod| self.search.mods.iter().enumerate().any(|(i, total)| self.rows.get(i).is_some_and(|r| r.ticked) && !ticked(i) && sigil_trade::part_of(m, total).is_some());
+        let rest = self.rest.iter().copied().filter(|&i| !ticked(i) && !let_go(&self.search.mods[i]));
+        rest.map(|index| {
+            let (min, max) = self.mode.tolerance().map_or((None, None), |t| self.rows[index].bounds(t));
+            ModFilter { index, min, max }
+        })
+        .collect()
+    }
+
     /// The shared-check key of the search the popup would run now.
     fn check_key(&self) -> Option<String> {
         let stats = self.services.stats.get()?;
@@ -918,6 +941,9 @@ impl Panel {
         }
         if self.search.corrupted && !self.match_corrupted {
             sigil_trade::any_corruption(&mut query);
+        }
+        if self.close && !self.loose {
+            sigil_trade::most_of(&mut query, &self.search, stats, &self.other_rolls());
         }
         if let Some((kind, true)) = self.any_base {
             sigil_trade::any_base(&mut query, kind);
@@ -1177,6 +1203,8 @@ impl Panel {
         let tight = matches!(self.mode, Mode::Exact | Mode::Minus10)
             && self.match_corrupted
             && !self.loose
+            // Closer items than the band is of.
+            && !(self.close && sigil_trade::most(self.other_rolls().len()).is_some())
             && self.listed == 0
             && self.priced == 0
             && self.props.iter().all(|(_, on)| !on)
@@ -1206,7 +1234,7 @@ impl Panel {
             return;
         };
         if let Some((check, rates)) = recent(&key) {
-            let view = TradeView::new(check, rates);
+            let view = TradeView::new(check, rates, &self.item);
             if let (Some(at), Some(e)) = (self.at, view.estimate) {
                 crate::overlay::pin_checked(at, e.value);
             }
@@ -1314,7 +1342,7 @@ impl Panel {
         // The same search from the last few minutes is still here; Search on the one
         // already on screen is a request for fresh listings.
         if self.shown_key.as_deref() != Some(key.as_str()) && let Some((check, rates)) = recent(&key) {
-            let view = TradeView::new(check, rates);
+            let view = TradeView::new(check, rates, &self.item);
             if let (Some(at), Some(e)) = (self.at, view.estimate) {
                 crate::overlay::pin_checked(at, e.value);
             }
@@ -1327,6 +1355,7 @@ impl Panel {
         let share = cx.global::<crate::settings::Settings>().0.share_checks;
         let (league, s) = (self.league.clone(), self.services.clone());
         let api = s.api.clone();
+        let item = self.item.clone();
         self.shared = None;
         self.trade = Load::Loading;
         self.dirty = false;
@@ -1346,7 +1375,7 @@ impl Panel {
                     if complete {
                         remember(&key, &check, &rates);
                     }
-                    let view = TradeView::new(check, rates);
+                    let view = TradeView::new(check, rates, &item);
                     // Share the summary (prices and a count, nothing about sellers) so the
                     // next player with this search doesn't need the trade site.
                     let converted = view.estimate.is_some() || view.check.total == 0;
@@ -3119,6 +3148,8 @@ impl Panel {
             SortKey::Seller => order.sort_by_key(|&i| l[i].seller.to_lowercase()),
             // Highest item level first.
             SortKey::Level => order.sort_by_key(|&i| std::cmp::Reverse(l[i].item.as_ref().and_then(|it| it.item_level).unwrap_or(0))),
+            // Most alike first.
+            SortKey::Match => order.sort_by_key(|&i| std::cmp::Reverse(view.alike.get(i).copied().flatten())),
             // Newest first.
             SortKey::Age => order.sort_by_key(|&i| std::cmp::Reverse(l[i].indexed_at().unwrap_or(0))),
         }
@@ -3146,6 +3177,9 @@ impl Panel {
         // Gear has an item level worth a column, and the room beside the list to show the item in.
         let shown = has_card(&self.item);
         let levels = shown && view.check.listings.iter().any(|l| l.item.as_ref().is_some_and(|it| it.item_level.is_some()));
+        // An item with rolls is told by them: its level is a look at the seller's item away.
+        let matches = shown && view.alike.iter().any(Option::is_some);
+        let levels = levels && !matches;
         let actions = 56.;
         let head = div()
             .flex()
@@ -3159,6 +3193,7 @@ impl Panel {
             .child(div().w(px(118.)).flex_shrink_0().child(header("sort-price", "Price", SortKey::Price)))
             .child(div().flex_1().min_w(px(0.)).child(header("sort-seller", "Seller", SortKey::Seller)))
             .when(levels, |d| d.child(div().w(px(28.)).flex_shrink_0().child(header("sort-level", "iLvl", SortKey::Level))))
+            .when(matches, |d| d.child(div().w(px(48.)).flex_shrink_0().whitespace_nowrap().child(header("sort-match", "Match", SortKey::Match))))
             .child(div().w(px(34.)).flex_shrink_0().child(header("sort-age", "Listed", SortKey::Age)))
             .child(div().w(px(actions)).flex_shrink_0());
 
@@ -3220,6 +3255,12 @@ impl Panel {
                 .when(levels, |d| {
                     let level = l.item.as_ref().and_then(|it| it.item_level).map(|v| v.to_string()).unwrap_or_default();
                     d.child(div().w(px(28.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(level))
+                })
+                .when(matches, |d| {
+                    let alike = view.alike.get(i).copied().flatten();
+                    // Close enough for its price to say something of this one's.
+                    let color = if alike >= Some(70) { UP } else { MUTED };
+                    d.child(div().w(px(48.)).flex_shrink_0().text_xs().text_color(rgb(color)).child(alike.map(|a| format!("{a}%")).unwrap_or_default()))
                 })
                 .child(div().w(px(34.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(format_age(l.indexed_at())))
                 .child(
@@ -4253,13 +4294,24 @@ impl Panel {
                 .child(div().flex_1().min_w(px(0.)).text_color(rgb(if on { color } else { MUTED })).child(text))
         };
         let corrupted = self.search.corrupted && sigil_trade::asks_corruption(&self.search);
-        if last_block.is_some() && (corrupted || self.any_base.is_some()) {
+        let others = self.other_rolls().len();
+        let most = sigil_trade::most(others);
+        if last_block.is_some() && (corrupted || self.any_base.is_some() || most.is_some()) {
             list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
         }
         // Any ring with these totals is as good as this one.
         if let Some((_, on)) = self.any_base {
             let text = if on { format!("Any {}", one_of(&self.item.class)) } else { format!("{} only", self.search.base) };
             list = list.child(choice("any-base", on, TEXT, text, |p| p.any_base = p.any_base.map(|(kind, on)| (kind, !on))));
+        }
+        // The closest items have most of its other rolls too.
+        if let Some(most) = most {
+            let text = format!("At least {most} of its {others} other bonuses");
+            list = list.child(choice("closest", self.close, TEXT, text, |p| p.close = !p.close));
+            if self.close {
+                let names: Vec<String> = self.other_rolls().iter().map(|f| named(&self.search.mods[f.index].template())).collect();
+                list = list.child(div().pl(px(44.)).pr_1p5().text_xs().text_color(rgb(MUTED)).child(names.join(", ")));
+            }
         }
         // A corrupted item is compared with corrupted ones; unticked, with either kind.
         if corrupted {
@@ -4270,7 +4322,7 @@ impl Panel {
         // The item's own properties: those its price does not hang on, on request.
         hidden += self.props.iter().filter(|(_, on)| !on && !self.show_hidden).count();
         if self.props.iter().any(|(_, on)| *on || self.show_hidden) {
-            if last_block.is_some() || corrupted || self.any_base.is_some() {
+            if last_block.is_some() || corrupted || self.any_base.is_some() || most.is_some() {
                 list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
             }
             for (i, (p, on)) in self.props.iter().enumerate() {
@@ -4620,12 +4672,21 @@ impl Panel {
             && self.services.stats.get().is_some_and(|stats| {
                 sigil_trade::all_but_one(&sigil_trade::build_query(&self.search, &stats, &self.chosen_filters(), self.status), 2).is_some()
             });
-        if !one_less && !rolls {
+        let others = self.close && !self.loose && sigil_trade::most(self.other_rolls().len()).is_some();
+        if !one_less && !rolls && !others {
             return None;
         }
         let row = div()
             .flex()
             .gap_1p5()
+            .when(others, |d| {
+                d.child(button("no-others", "Without its other bonuses").on_click(cx.listener(|p, _, _, cx| {
+                    p.close = false;
+                    p.changed();
+                    p.search(cx);
+                    cx.notify();
+                })))
+            })
             .when(one_less, |d| {
                 d.child(button("one-less", "One modifier may be missing").on_click(cx.listener(|p, _, _, cx| {
                     p.loose = true;
@@ -4819,10 +4880,15 @@ impl Extra {
     /// `+70 to maximum Life`; without a number, only what it is.
     fn says(&self) -> String {
         match self.min.is_empty() || self.text.matches('#').count() != 1 {
-            true => self.text.replace("+#%", "").replace("+#", "").replace("#%", "").trim().trim_start_matches("to ").to_owned(),
+            true => named(&self.text),
             false => self.text.replace('#', &self.min),
         }
     }
+}
+
+/// What a modifier is, without its number: `+#% to Fire Resistance` is Fire Resistance.
+fn named(template: &str) -> String {
+    template.replace("+#%", "").replace("+#", "").replace("#%", "").trim().trim_start_matches("to ").to_owned()
 }
 
 /// The parts of what "Upgrade or change" unfolds.

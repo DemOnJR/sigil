@@ -89,6 +89,44 @@ pub fn property(own: &Item, line: &str) -> Option<Ours> {
     Some(Ours { value: ours, better })
 }
 
+/// What was rolled on an item, added up by kind: what [`alike`] goes by. The three elemental
+/// resistances are one, for a buyer takes any of them.
+pub fn rolled(item: &Item) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = Vec::new();
+    for m in item.mods.iter().filter(|m| m.kind.is_explicit()) {
+        let mut text = key(m).1;
+        if ["fire", "cold", "lightning"].iter().any(|e| text == format!("#% to {e} resistance")) {
+            text = "#% to elemental resistance".to_owned();
+        }
+        let value = average(&numbers(&m.text)).unwrap_or(1.0);
+        match out.iter_mut().find(|(t, _)| *t == text) {
+            Some((_, v)) => *v += value,
+            None => out.push((text, value)),
+        }
+    }
+    out
+}
+
+/// How alike two items are by their rolls, in percent: 100 for the very same ones. A modifier
+/// only one of them has counts against it, and so does a much higher or lower roll. `None`
+/// when there is nothing to go by.
+pub fn alike(own: &[(String, f64)], other: &[(String, f64)]) -> Option<u8> {
+    if own.is_empty() || other.is_empty() {
+        return None;
+    }
+    let of = |all: &[(String, f64)], text: &str| all.iter().find(|(t, _)| t == text).map_or(0.0, |(_, v)| *v);
+    let (mut same, mut all) = (0.0, 0.0);
+    for text in own.iter().map(|(t, _)| t).chain(other.iter().map(|(t, _)| t).filter(|t| own.iter().all(|(o, _)| o != *t))) {
+        // Light radius and the like say little about an item.
+        let weight = if sigil_trade::minor_kind(&Mod { text: text.clone(), ..Mod::default() }) { 0.3 } else { 1.0 };
+        let (a, b) = (of(own, text), of(other, text));
+        let most = a.max(b);
+        same += weight * if most > 0.0 { a.min(b) / most } else { 1.0 };
+        all += weight;
+    }
+    Some((100.0 * same / all).round() as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +145,23 @@ mod tests {
         let ours = |value: &str, better| Some(Ours { value: Some(value.to_owned()), better: Some(better) });
         assert_eq!(c.beside, [ours("42", Ordering::Greater), ours("3–5", Ordering::Less), ours("5%", Ordering::Greater), Some(Ours { value: None, better: None }), ours("39%", Ordering::Greater)]);
         assert_eq!(c.only_ours.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["+90 to maximum Life", "+27 to Strength"]);
+    }
+
+    #[test]
+    fn the_same_rolls_are_the_most_alike() {
+        use ModKind::{Explicit, Rune};
+        let of = |lines: &[&str]| rolled(&item(&lines.iter().map(|l| (Explicit, *l)).collect::<Vec<_>>()));
+        let own = of(&["+80 to maximum Life", "+30% to Fire Resistance"]);
+        assert_eq!(alike(&own, &own), Some(100));
+        // Cold is as good as fire; half the life is half as alike.
+        assert_eq!(alike(&own, &of(&["+80 to maximum Life", "+30% to Cold Resistance"])), Some(100));
+        assert_eq!(alike(&own, &of(&["+40 to maximum Life", "+30% to Fire Resistance"])), Some(75));
+        // Far better is another item too, and a modifier too many counts.
+        assert_eq!(alike(&own, &of(&["+160 to maximum Life", "+30% to Fire Resistance"])), Some(75));
+        assert_eq!(alike(&own, &of(&["+80 to maximum Life", "+30% to Fire Resistance", "+50 to Spirit"])), Some(67));
+        assert_eq!(alike(&own, &of(&["+50 to Spirit"])), Some(0));
+        // Nothing rolled, nothing to say; a rune is no roll.
+        assert_eq!(alike(&rolled(&item(&[(Rune, "+90 to maximum Life")])), &own), None);
     }
 
     #[test]

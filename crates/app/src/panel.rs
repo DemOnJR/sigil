@@ -392,6 +392,11 @@ pub struct Panel {
     look: Option<Look>,
     look_y: Pixels,
     opened: Option<Opened>,
+    /// The keyword under the mouse, and the line it is in.
+    word: Option<(String, (&'static str, usize))>,
+    word_y: Pixels,
+    keywords: Option<crate::keywords::Keywords>,
+    _keywords_task: Option<Task<()>>,
     /// The tiers of the listed items looked into, by listing.
     seller_ladders: HashMap<usize, Vec<crate::upgrade::Ladder>>,
     /// Ends a look when the mouse leaves the window (no hover event comes then).
@@ -677,6 +682,10 @@ impl Panel {
             look: None,
             look_y: px(0.),
             opened: None,
+            word: None,
+            word_y: px(0.),
+            keywords: None,
+            _keywords_task: None,
             seller_ladders: HashMap::new(),
             look_task: None,
             whisper_task: None,
@@ -715,6 +724,7 @@ impl Panel {
             _report_task: None,
         };
         panel.load_parts(cx);
+        panel.load_keywords(cx);
         panel.load_picture(cx);
         panel.load_upgrade(cx);
         // The key press that opened the popup buys exactly one search, and first asks the API
@@ -1860,6 +1870,63 @@ impl Panel {
         }));
     }
 
+    /// What the words in the item's lines mean, for the box a word shows.
+    fn load_keywords(&mut self, cx: &mut Context<Self>) {
+        if self.item.mods.is_empty() {
+            return;
+        }
+        let s = self.services.clone();
+        self._keywords_task = Some(cx.spawn(async move |this, cx| {
+            let api = s.api.clone();
+            let known = s.run(async move { api.keywords(&crate::config::dir()).await }).await.flatten();
+            if known.is_some() {
+                this.update(cx, |p, cx| {
+                    p.keywords = known;
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    /// A line of an item, the words the game explains underlined: the mouse on one shows what
+    /// it means.
+    fn explained(&self, id: (&'static str, usize), text: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let found: Vec<_> = self.keywords.iter().flat_map(|k| k.find(text)).map(|(range, word)| (range, word.to_owned())).collect();
+        if found.is_empty() {
+            return div().child(text.to_owned()).into_any_element();
+        }
+        let line = gpui::UnderlineStyle { thickness: px(1.), color: Some(rgba(0xffffff40).into()), wavy: false };
+        let marks: Vec<_> = found.iter().map(|(range, _)| (range.clone(), HighlightStyle { underline: Some(line), ..HighlightStyle::default() })).collect();
+        let panel = cx.entity().downgrade();
+        let styled = gpui::InteractiveText::new(id, StyledText::new(text.to_owned()).with_highlights(marks)).on_hover(move |at, event, _, cx| {
+            let word = at.and_then(|at| found.iter().find(|(range, _)| range.contains(&at))).map(|(_, word)| word.clone());
+            let y = event.position.y;
+            panel.update(cx, |p, cx| p.on_word(id, word, y, cx)).ok();
+        });
+        // The text itself does not tell when the mouse leaves it.
+        div()
+            .id((id.0, id.1 + 10_000))
+            .on_hover(cx.listener(move |p, on: &bool, _, cx| {
+                if !on {
+                    p.on_word(id, None, px(0.), cx);
+                }
+            }))
+            .child(styled)
+            .into_any_element()
+    }
+
+    /// The mouse is on this word of a line, or on none of its words. The line it left may tell
+    /// after the one it came to: that one's word stays.
+    fn on_word(&mut self, line: (&'static str, usize), word: Option<String>, y: Pixels, cx: &mut Context<Self>) {
+        let word = word.map(|word| (word, line));
+        if self.word != word && (word.is_some() || self.word.as_ref().is_some_and(|(_, on)| *on == line)) {
+            self.word = word;
+            self.word_y = y;
+            cx.notify();
+        }
+    }
+
     /// The mouse came onto a row there is more to see of, or left it.
     fn look_at(&mut self, what: Look, on: bool, window: &Window, cx: &mut Context<Self>) {
         let look = if on { Some(what) } else { self.look.filter(|at| *at != what) };
@@ -1928,6 +1995,7 @@ impl Panel {
         });
         if !inside {
             self.look = None;
+            self.word = None;
         }
         let (before, row) = (self.opened.map(|o| o.listing), self.look);
         if let Some(open) = &mut self.opened {
@@ -1949,6 +2017,7 @@ impl Panel {
     /// Another search has other sellers.
     fn close_seller(&mut self) {
         self.opened = None;
+        self.word = None;
         self.seller_ladders.clear();
         self.look = self.look.filter(|l| matches!(l, Look::Mod(_)));
     }
@@ -2028,6 +2097,37 @@ impl Panel {
             }
             _ => {}
         }
+        // What a word means, under it: beside the tiers, not on them.
+        if let Some((word, (line, _))) = &self.word
+            && (*line != SELLER_LINE || self.opened.is_some())
+            && let Some((term, meaning)) = self.keywords.as_ref().and_then(|k| k.meaning(word))
+        {
+            let shown = div()
+                .w(px(300.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_lg()
+                .text_xs()
+                .bg(rgb(0x15171e))
+                .border_1()
+                .border_color(rgba(0xffffff33))
+                .shadow_lg()
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(term.clone()))
+                .children(meaning.lines().filter(|l| !l.trim().is_empty()).map(|l| div().text_color(rgb(0xc4c8d4)).child(l.to_owned())));
+            // Over the line where there is no room under it. Some 46 letters to a line of 19 px.
+            let height = 45. + meaning.lines().map(|l| l.chars().count().div_ceil(46) as f32 * 19. + 4.).sum::<f32>();
+            let over = self.word_y + px(16. + height) > window.viewport_size().height;
+            let y = self.word_y + px(if over { -14. } else { 16. });
+            let (anchor, x) = match (*line == SELLER_LINE, over) {
+                (true, false) => (gpui::Anchor::TopRight, edge - px(6.)),
+                (true, true) => (gpui::Anchor::BottomRight, edge - px(6.)),
+                (false, false) => (gpui::Anchor::TopLeft, edge + px(8.)),
+                (false, true) => (gpui::Anchor::BottomLeft, edge + px(8.)),
+            };
+            boxes.push(float(anchor, x, y, shown.into_any_element()).with_priority(2));
+        }
         boxes
     }
 
@@ -2036,12 +2136,44 @@ impl Panel {
         let m = self.search.mods.get(index)?;
         // A line made of several of the item's modifiers stands for all of them.
         let own = self.item.mods.iter().filter(|o| {
-            o.affix.is_some() && o.block > 0 && (o.block == m.block || o.kind == m.kind && o.template() == m.template() || sigil_trade::part_of(o, m))
+            o.affix.is_some() && o.block > 0 && (o.block == m.block || o.kind == m.kind && o.template() == m.template() || sigil_trade::part_of(o, m).is_some())
         });
         let mut blocks: Vec<u16> = own.map(|o| o.block).collect();
         blocks.dedup();
         let ladders: Vec<_> = self.ladders.iter().filter(|l| blocks.contains(&l.block)).collect();
-        bands_box(&self.item, &ladders, room)
+        // What a total is made of, the parts without tiers (runes, the base's own) too.
+        let parts: Vec<(&sigil_item::Mod, f64)> = self.item.mods.iter().filter_map(|o| Some((o, sigil_trade::part_of(o, m)?))).collect();
+        if parts.len() < 2 && !parts.iter().any(|(o, _)| o.affix.is_none()) {
+            return bands_box(&self.item, &ladders, room);
+        }
+        let source = |o: &sigil_item::Mod| match (o.kind, o.affix) {
+            (ModKind::Rune, _) => "Rune",
+            (ModKind::Implicit, _) => "Implicit",
+            (ModKind::Enchant, _) => "Enchant",
+            (_, Some(Affix::Prefix)) => "Prefix",
+            (_, Some(Affix::Suffix)) => "Suffix",
+            _ => "",
+        };
+        let made = div()
+            .px_1()
+            .flex()
+            .flex_col()
+            .child(div().text_color(rgb(TEXT)).child(m.text.clone()))
+            .children(parts.iter().map(|(o, n)| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().w(px(42.)).flex_shrink_0().text_color(rgb(MUTED)).child(source(o)))
+                    .child(div().flex_1().min_w(px(0.)).text_color(rgb(IMPLICIT)).child(o.text.clone()))
+                    .child(div().flex_shrink_0().text_color(rgb(UP)).child(plus(*n, m)))
+            }));
+        // A line of text is 19 px; a long one takes two.
+        let taken = 30. + 19. * parts.iter().map(|(o, _)| if o.text.len() > 24 { 2. } else { 1. }).sum::<f32>();
+        let rule = || div().my_1p5().h(px(1.)).w_full().bg(rgba(BORDER));
+        Some(match bands_box(&self.item, &ladders, room - taken) {
+            Some(bands) => floating_box().child(made).child(rule()).child(bands.p_0().w_full().border_0().bg(gpui::transparent_black()).shadow_none()),
+            None => floating_box().child(made),
+        })
     }
 
     /// Start typing in a Min/Max field: the popup takes the keyboard (otherwise the keys
@@ -2766,6 +2898,29 @@ fn parts_text(parts: &[Part]) -> Option<gpui::Div> {
     (!parts.is_empty()).then(|| div().w_full().text_center().text_color(rgb(MUTED)).child(parts.iter().map(one).collect::<Vec<_>>().join(" · ")))
 }
 
+/// The lines of a seller's item, by their element id.
+const SELLER_LINE: &str = "seller-text";
+
+/// A part of a total, in the total's own unit: `+90`, `+12%`.
+fn plus(part: f64, total: &sigil_item::Mod) -> String {
+    format!("+{}{}", format_amount(part), if total.text.contains('%') { "%" } else { "" })
+}
+
+/// The box the tiers of a modifier show in.
+fn floating_box() -> gpui::Div {
+    div()
+        .w(px(250.))
+        .flex()
+        .flex_col()
+        .p_2()
+        .rounded_lg()
+        .text_xs()
+        .bg(rgb(0x15171e))
+        .border_1()
+        .border_color(rgba(0xffffff33))
+        .shadow_lg()
+}
+
 /// Every band the modifiers come in, best first: its tier, what it rolls and the item level it
 /// needs, the item's own lit. When all of them do not fit the window's height (`room`), those
 /// around the item's own.
@@ -2776,17 +2931,7 @@ fn bands_box(item: &Item, ladders: &[&crate::upgrade::Ladder], room: f32) -> Opt
     // A line of text is 19 px; a modifier takes one for its side, one or two for its words.
     let near = bands_that_fit(&ladders.iter().map(|l| (l.bands.iter().find(|b| b.here).map_or(0, |b| b.tier), l.bands.len())).collect::<Vec<_>>(), room);
     let level = item.item_level.unwrap_or(u32::MAX);
-    let mut list = div()
-        .w(px(250.))
-        .flex()
-        .flex_col()
-        .p_2()
-        .rounded_lg()
-        .text_xs()
-        .bg(rgb(0x15171e))
-        .border_1()
-        .border_color(rgba(0xffffff33))
-        .shadow_lg();
+    let mut list = floating_box();
     for (n, ladder) in ladders.iter().enumerate() {
         let side = if ladder.affix == Affix::Prefix { "Prefix" } else { "Suffix" };
         let lines = item.mods.iter().filter(|o| o.of_block(ladder.block)).map(|o| {
@@ -3311,7 +3456,7 @@ impl Panel {
                 .when(item.sockets > 0 && !own, |d| d.child(property(&format!("Sockets: {}", item.sockets))));
         }
 
-        let mod_line = |i: usize, m: &sigil_item::Mod, text_color: u32| {
+        let mut mod_line = |i: usize, m: &sigil_item::Mod, text_color: u32| {
             let margin = match m.affix {
                 Some(Affix::Prefix) => "Prefix",
                 Some(Affix::Suffix) => "Suffix",
@@ -3330,7 +3475,7 @@ impl Panel {
                 .gap_1p5()
                 .py_0p5()
                 .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(MUTED)).opacity(0.8).child(margin))
-                .child(div().flex_1().min_w(px(0.)).text_color(rgb(text_color)).child(m.display.clone()))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(text_color)).child(self.explained((SELLER_LINE, i), &m.display, cx)))
                 .child(div().w(px(22.)).flex_shrink_0().flex().justify_end().when_some(m.tier, |d, t| {
                     d.child(
                         div()
@@ -3487,7 +3632,16 @@ impl Panel {
                 ModKind::Desecrated => rgb(0xb4524b),
                 ModKind::Crafted => rgb(0xb4b4ff),
             };
-            let badge = match (m.tier, m.kind) {
+            // A total has the tier of the biggest roll in it, and says what is only socketed.
+            let mut tier = m.tier;
+            let mut socketed = None;
+            if m.kind == ModKind::Pseudo {
+                let parts = || self.item.mods.iter().filter_map(|o| Some((o, sigil_trade::part_of(o, m)?)));
+                tier = parts().filter(|(o, _)| o.tier.is_some()).max_by(|a, b| a.1.total_cmp(&b.1)).and_then(|(o, _)| o.tier).or(tier);
+                let runes: f64 = parts().filter(|(o, _)| o.kind == ModKind::Rune).map(|(_, n)| n).sum();
+                socketed = (runes > 0.0).then(|| format!("{} from runes", plus(runes, m).trim_start_matches('+')));
+            }
+            let badge = match (tier, m.kind) {
                 (Some(t), _) => Some((format!("T{t}"), mod_tier_color(t))),
                 (None, ModKind::Implicit) => Some(("imp".to_owned(), MUTED)),
                 (None, ModKind::Rune) => Some(("rune".to_owned(), MUTED)),
@@ -3542,7 +3696,16 @@ impl Panel {
                                 )
                             }),
                     )
-                    .child(div().flex_1().min_w(px(0.)).text_color(text_color).child(m.text.clone()))
+                    .child(div().flex_1().min_w(px(0.)).text_color(text_color).child(
+                        // On the line of the total where there is room, else under it.
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap_x_2()
+                            .child(div().min_w(px(0.)).max_w_full().child(self.explained(("mod-text", i), &m.text, cx)))
+                            .when_some(socketed, |d, text| d.child(div().text_xs().text_color(rgb(IMPLICIT)).child(text))),
+                    ))
                     .child(div().w(px(10.)).flex_shrink_0().text_xs().text_color(rgb(MUTED)).child(affix))
                     .when(searchable, |d| d.child(self.bound_field(i, false, cx)).child(self.bound_field(i, true, cx)))
                     .when(!searchable, |d| d.child(div().w(px(92.)).flex_shrink_0())),

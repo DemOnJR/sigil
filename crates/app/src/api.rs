@@ -673,6 +673,29 @@ impl PriceApi {
         }
     }
 
+    /// What the game's words mean (see `keywords`). Kept on disk and refreshed at most once a day.
+    pub async fn keywords(&self, cache_dir: &std::path::Path) -> Option<crate::keywords::Keywords> {
+        let file = cache_dir.join("keywords.json");
+        let fresh = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(86_400));
+        let cached = || serde_json::from_slice(&std::fs::read(&file).ok()?).ok();
+        if fresh && let Some(known) = cached() {
+            return Some(known);
+        }
+        let fetched = async {
+            let resp = self.http.get(format!("{}/v1/keywords", self.base)).timeout(Duration::from_secs(10)).send().await.ok()?;
+            let body = resp.error_for_status().ok()?.bytes().await.ok()?;
+            let known = serde_json::from_slice(&body).ok()?;
+            write_whole(&file, &body).ok();
+            Some(known)
+        };
+        match fetched.await {
+            Some(known) => Some(known),
+            None => cached(),
+        }
+    }
+
     /// Icon URLs of socketable items (runes, soul cores, idols) and of the emotions that anoint
     /// an amulet by name, from the league's
     /// catalog. Kept on disk next to icons.bin and refreshed at most once a day.

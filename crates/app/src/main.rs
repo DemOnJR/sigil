@@ -17,6 +17,7 @@ mod settings;
 mod startmenu;
 mod tooltip;
 mod upgrade;
+mod keywords;
 mod worth;
 mod updater;
 

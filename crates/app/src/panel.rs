@@ -425,6 +425,11 @@ pub struct Panel {
     upgrade: Option<crate::upgrade::Plan>,
     /// The lists under "Upgrade" are unfolded.
     upgrade_open: bool,
+    craft_tab: CraftTab,
+    /// The item's own prefixes and suffixes, the one picked, and how each comes off.
+    own: Vec<crate::upgrade::Own>,
+    picked: Option<u16>,
+    removals: HashMap<u16, Vec<crate::upgrade::Removal>>,
     mods_open: bool,
     reveal_open: bool,
     /// What can be used on the item as it is, and the pictures of those things by name.
@@ -441,10 +446,19 @@ pub struct Panel {
     filtering: bool,
     /// All of it is selected: typing replaces it, Backspace or Delete empties it.
     filter_selected: bool,
-    /// A modifier from "Best to add" the search also asks for (its trade stat and text): the
-    /// listings are then of items like this one that have it too.
-    with_target: Option<(String, String)>,
-    /// Where the item is on screen, kept while `with_target` is set: a search for another
+    /// Which box `filter` was typed in.
+    filter_for: FilterBox,
+    /// What the item's base can hold.
+    possible: Option<crate::upgrade::Possible>,
+    /// The list under "Add a bonus" is open; what it lists, made when it first opens.
+    adding: bool,
+    bonuses: Option<Vec<crate::upgrade::Bonus>>,
+    /// Bonuses the item does not have and the search also asks for: the listings are then of
+    /// items like this one that have them too.
+    extras: Vec<Extra>,
+    /// What the search on screen asked for on top (`extras` may have changed since).
+    found_with: String,
+    /// Where the item is on screen, kept while there are `extras`: a search for another
     /// item's worth must not be pinned on this one.
     at_kept: Option<(i32, i32)>,
     _upgrade_task: Option<Task<()>>,
@@ -452,6 +466,7 @@ pub struct Panel {
     list_scroll: ScrollHandle,
     /// Scroll position of the unfolded Upgrade list.
     upgrade_scroll: ScrollHandle,
+    bonus_scroll: ScrollHandle,
     /// Pinned: stay on screen even when the game is in the background or minimised.
     /// Kept across Alt+E presses.
     pinned: bool,
@@ -691,6 +706,7 @@ impl Panel {
             whisper_task: None,
             list_scroll: ScrollHandle::new(),
             upgrade_scroll: ScrollHandle::new(),
+            bonus_scroll: ScrollHandle::new(),
             socketed: item_socketed,
             picture: None,
             _picture_task: None,
@@ -703,6 +719,10 @@ impl Panel {
             _icons_task: None,
             upgrade: None,
             upgrade_open: UPGRADE_OPEN.load(std::sync::atomic::Ordering::Relaxed),
+            craft_tab: CraftTab::Own,
+            own: Vec::new(),
+            picked: None,
+            removals: HashMap::new(),
             mods_open: MODS_OPEN.load(std::sync::atomic::Ordering::Relaxed),
             reveal_open: REVEAL_OPEN.load(std::sync::atomic::Ordering::Relaxed),
             ways: Vec::new(),
@@ -713,7 +733,12 @@ impl Panel {
             filter: String::new(),
             filtering: false,
             filter_selected: false,
-            with_target: None,
+            filter_for: FilterBox::Targets,
+            possible: None,
+            adding: false,
+            bonuses: None,
+            extras: Vec::new(),
+            found_with: String::new(),
             at_kept: None,
             _upgrade_task: None,
             _ticker: ticker,
@@ -902,8 +927,14 @@ impl Panel {
         }
         sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
         sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
-        if let Some((id, _)) = &self.with_target {
-            sigil_trade::and_filters(&mut query).push(serde_json::json!({ "id": id }));
+        for e in &self.extras {
+            let mut filter = serde_json::json!({ "id": e.stat });
+            for (key, bound) in [("min", &e.min), ("max", &e.max)] {
+                if let Some(bound) = parse_bound(bound) {
+                    filter["value"][key] = bound.into();
+                }
+            }
+            sigil_trade::and_filters(&mut query).push(filter);
         }
         query
     }
@@ -940,29 +971,198 @@ impl Panel {
         self.show_hidden || self.chosen.get(index) == Some(&true) || self.rows.get(index).is_some_and(|row| row.ticked || row.shown)
     }
 
-    /// Search for items like this one that also have a modifier from "Best to add"; the same
+    /// Search for items like this one that also have a modifier it can still get; the same
     /// modifier again goes back to the item as it is.
     fn toggle_target(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(t) = self.targets.get(index) else { return };
         let Some(stat) = t.stat.clone() else { return };
-        if self.with_target.as_ref().is_some_and(|(id, _)| *id == stat) {
-            self.with_target = None;
-            self.at = self.at_kept.take().or(self.at);
-        } else {
-            if self.with_target.is_none() {
-                self.at_kept = self.at.take();
+        match self.extras.iter().position(|e| e.stat == stat) {
+            Some(at) => self.drop_extra(at),
+            None => {
+                let text = crate::upgrade::stat_template(&t.text);
+                self.add_extra(Extra { stat, text, min: String::new(), max: String::new() });
             }
-            self.with_target = Some((stat, t.text.clone()));
         }
         self.search_shared_first(cx);
         cx.notify();
+    }
+
+    /// Ask for one more bonus. What is found is no longer this item's own worth.
+    fn add_extra(&mut self, extra: Extra) {
+        if self.extras.is_empty() {
+            self.at_kept = self.at.take();
+        }
+        if !self.extras.iter().any(|e| e.stat == extra.stat) {
+            self.extras.push(extra);
+        }
+        self.changed();
+    }
+
+    fn drop_extra(&mut self, index: usize) {
+        // A field's row is its place in the list.
+        self.stop_editing();
+        if index < self.extras.len() {
+            self.extras.remove(index);
+        }
+        if self.extras.is_empty() {
+            self.at = self.at_kept.take().or(self.at);
+        }
+        self.changed();
+    }
+
+    /// A bonus of the list under "Add a bonus" becomes a row, with its Min ready to type in.
+    /// Nothing is searched until Search or Enter.
+    fn pick_bonus(&mut self, stat: &str) {
+        let Some(b) = self.bonuses.iter().flatten().find(|b| b.stat == stat) else { return };
+        let extra = Extra { stat: b.stat.clone(), text: b.text.clone(), min: String::new(), max: String::new() };
+        self.add_extra(extra);
+        (self.adding, self.filtering, self.filter_selected) = (false, false, false);
+        self.filter.clear();
+        if let Some(at) = self.extras.iter().position(|e| e.stat == stat) {
+            self.editing = Some((EXTRA + at, false));
+            self.selected = false;
+        }
+    }
+
+    /// The bonuses that go with what is typed, those that say little else first: "cold res"
+    /// is Cold Resistance before Cold and Chaos Resistances.
+    fn bonuses_found(&self) -> Vec<&crate::upgrade::Bonus> {
+        let typed = self.typed_in(FilterBox::Bonus).trim().to_lowercase();
+        let goes = |b: &&crate::upgrade::Bonus| {
+            let text = b.text.to_lowercase();
+            typed.split_whitespace().all(|w| text.contains(w)) && !self.extras.iter().any(|e| e.stat == b.stat)
+        };
+        let mut found: Vec<_> = self.bonuses.iter().flatten().filter(goes).collect();
+        if !typed.is_empty() {
+            found.sort_by_key(|b| b.text.len());
+        }
+        found
+    }
+
+    /// What is typed in a box; the two share one text.
+    fn typed_in(&self, which: FilterBox) -> &str {
+        if self.filter_for == which { &self.filter } else { "" }
+    }
+
+    fn list_bonuses(&mut self) {
+        if self.bonuses.is_some() {
+            return;
+        }
+        let (Some(possible), Some(stats)) = (&self.possible, self.services.stats.get()) else { return };
+        let on_item: Vec<String> = self.search.mods.iter().filter_map(|m| stats.find(&self.search, m)).flat_map(|f| f.ids.into_iter().map(str::to_owned)).collect();
+        let stat_of = |line: &str| stats.likeliest(&self.item, &crate::upgrade::stat_template(line)).map(str::to_owned);
+        self.bonuses = Some(crate::upgrade::bonuses(possible, sigil_trade::totals(&stats), &on_item, &stat_of));
+    }
+
+    /// The bonuses asked for on top of the item's own, and the way to add one.
+    fn render_extras(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const SHOWN: usize = 40;
+        let rows = self.extras.iter().enumerate().map(|(i, e)| {
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgba(0xffffff0d))
+                .child(div().w(px(30.)).flex_shrink_0().flex().justify_center().child(div().px_1().rounded_sm().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(UP)).bg(rgb(UP).opacity(0.14)).child("+")))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(TEXT)).child(e.text.clone()))
+                .child(
+                    div()
+                        .id(("extra-off", i))
+                        .w(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)).text_color(rgb(TEXT)))
+                        .child("×")
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.drop_extra(i);
+                            cx.notify();
+                        })),
+                )
+                .child(self.bound_field(EXTRA + i, false, cx))
+                .child(self.bound_field(EXTRA + i, true, cx))
+        });
+        let listed = if self.adding { self.bonuses_found() } else { Vec::new() };
+        let found = listed.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(rows)
+            .child(
+                div()
+                    .id("add-bonus")
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)).text_color(rgb(TEXT)))
+                    .child(if self.adding { "Close the list" } else { "+ Add a bonus" })
+                    .on_click(cx.listener(|p, _, window, cx| {
+                        p.adding = !p.adding;
+                        if p.adding {
+                            p.list_bonuses();
+                            p.start_filter(FilterBox::Bonus, window, cx);
+                        } else {
+                            p.stop_filter();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(self.adding, |d| {
+                d.child(self.render_filter(FilterBox::Bonus, "Type a bonus: life, fire res, spirit…", found, cx)).child(
+                    div()
+                        .relative()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("bonuses")
+                                .max_h(px(152.))
+                                .pr_2()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.bonus_scroll)
+                                .text_xs()
+                                .children(listed.into_iter().take(SHOWN).enumerate().map(|(i, b)| {
+                                    let stat = b.stat.clone();
+                                    div()
+                                        .id(("bonus", i))
+                                        .flex()
+                                        .gap_2()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(SURFACE)))
+                                        .child(div().flex_1().min_w(px(0.)).child(b.text.clone()))
+                                        .when_some(b.range, |d, (low, high)| d.child(div().flex_shrink_0().text_color(rgb(MUTED)).child(if low == high { format_amount(low) } else { format!("{}–{}", format_amount(low), format_amount(high)) })))
+                                        .on_click(cx.listener(move |p, _, _, cx| {
+                                            p.pick_bonus(&stat);
+                                            cx.notify();
+                                        }))
+                                }))
+                                .when(self.bonuses.is_none(), |d| d.child(div().px_1p5().text_color(rgb(MUTED)).child("The list is still loading: try again in a moment.")))
+                                .when(self.bonuses.is_some() && found == 0, |d| d.child(div().px_1p5().text_color(rgb(MUTED)).child("This kind of item has no such bonus.")))
+                                .when(found > SHOWN, |d| d.child(div().px_1p5().text_color(rgb(MUTED)).child(format!("{} more: type to find one", found - SHOWN)))),
+                        )
+                        .child(scrollbar(self.bonus_scroll.clone())),
+                )
+            })
     }
 
     /// The band of similar items this popup may read or add to: the mods it opened with,
     /// still ticked, on an item priced by its mods.
     fn band_key(&self) -> Option<String> {
         let as_opened = self.chosen.iter().zip(&self.rows).all(|(on, row)| *on == row.ticked);
-        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || !as_opened || self.with_target.is_some() {
+        if self.item.priced_by_name() || self.item.rarity == Some(Rarity::Unique) || !as_opened || !self.extras.is_empty() {
             return None;
         }
         let stats = self.services.stats.get()?;
@@ -1000,6 +1200,7 @@ impl Panel {
         self._countdown = None;
         self.loose = false;
         self.found = self.asked_for();
+        self.found_with = self.extras.iter().map(Extra::says).collect::<Vec<_>>().join(", ");
         let Some(key) = self.check_key() else {
             self.search(cx);
             return;
@@ -1108,6 +1309,7 @@ impl Panel {
         self.held = None;
         self.similar = None;
         self.found = self.asked_for();
+        self.found_with = self.extras.iter().map(Extra::says).collect::<Vec<_>>().join(", ");
         let band = self.band_to_report();
         // The same search from the last few minutes is still here; Search on the one
         // already on screen is a request for fresh listings.
@@ -1405,9 +1607,21 @@ impl Panel {
             let base = item.base.clone();
             let api2 = api.clone();
             let Some(possible) = s.run(async move { api2.possible_mods(&base).await }).await.flatten() else { return };
-            let Some(plan) = crate::upgrade::plan(&item, &possible) else { return };
+            let Some(plan) = crate::upgrade::plan(&item, &possible) else {
+                // Nothing to craft; bonuses can still be added to the search.
+                this.update(cx, |p, cx| {
+                    p.possible = Some(possible);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            let own = crate::upgrade::own(&item, &possible);
+            let mine = own.clone();
             this.update(cx, |p, cx| {
+                p.own = mine;
                 p.ladders = crate::upgrade::ladders(&item, &possible);
+                p.possible = Some(possible);
                 p.upgrade = Some(plan.clone());
                 cx.notify();
             })
@@ -1417,11 +1631,13 @@ impl Panel {
                 .run(async move {
                     let craft = api.craft(&league).await?;
                     let ways = crate::upgrade::ways(&item, &plan, &craft);
+                    let removals: HashMap<_, _> = own.iter().map(|o| (o.block, crate::upgrade::removals(&item, &plan, &own, &craft, o.block))).collect();
                     let dir = crate::config::dir();
                     let mut icons = HashMap::new();
-                    let wanted: Vec<(String, String)> = ways
+                    let wanted: HashMap<String, String> = ways
                         .iter()
                         .flat_map(|w| w.with.iter().map(|pair| pair.0.clone()).chain(w.omens.iter().cloned()))
+                        .chain(removals.values().flatten().flat_map(|r| r.with.iter().cloned()))
                         .filter_map(|c| Some((c.name, c.icon?)))
                         .collect();
                     for (name, url) in wanted {
@@ -1434,11 +1650,11 @@ impl Panel {
                         Some(category) => api.modstats(&league, category).await,
                         None => None,
                     };
-                    Some((ways, icons, sample))
+                    Some((ways, removals, icons, sample))
                 })
                 .await
                 .flatten();
-            if let Some((ways, icons, sample)) = found {
+            if let Some((ways, removals, icons, sample)) = found {
                 this.update(cx, |p, cx| {
                     let stats = p.services.stats.get();
                     let stats = stats.as_deref();
@@ -1448,7 +1664,7 @@ impl Panel {
                         stats?.likeliest(item, &template).map(str::to_owned)
                     };
                     p.targets = p.upgrade.as_ref().map(|plan| crate::upgrade::targets(plan, &ways, sample.as_ref(), &stat_of)).unwrap_or_default();
-                    (p.ways, p.way_icons, p.sample) = (ways, icons, sample);
+                    (p.ways, p.removals, p.way_icons, p.sample) = (ways, removals, icons, sample);
                     cx.notify();
                 })
                 .ok();
@@ -1456,14 +1672,243 @@ impl Panel {
         }));
     }
 
-    /// "Upgrade": how many prefixes and suffixes are free; unfolded, what each could take.
-    /// The Upgrade row (`head`) and what it unfolds (`body`): the row sits in the price column,
-    /// the list under the item card when there is one.
+    /// The row under the item (`head`): whether there is room for more. What it unfolds
+    /// (`body`), under the item card when there is one: the item's own modifiers and how each
+    /// comes off, what can be added, and everything that can be used on it.
     fn render_upgrade(&self, plan: &crate::upgrade::Plan, head: bool, body: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (free_p, free_s) = plan.free();
-        let count = |side: &crate::upgrade::Side, name: &str| format!("{name} {}/{}", side.used, side.max);
-        // A full item still has things that can be used on it, so only a closed one stays shut.
         let can_open = plan.closed.is_none();
+        let open = body && self.upgrade_open && can_open;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(head, |d| {
+                d.child(
+                    div()
+                        .id("upgrade")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .when(can_open, |d| d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))))
+                        .child(match plan.closed {
+                            Some(why) => div().text_color(rgb(MUTED)).child(why),
+                            None => div().text_color(rgb(TEXT)).child(format!("Upgrade or change {}", if self.upgrade_open { "▾" } else { "▸" })),
+                        })
+                        // A closed item shows its reason alone: both do not fit the card.
+                        .when(can_open, |d| {
+                            d.child(match free_p + free_s {
+                                0 => div().flex_shrink_0().text_color(rgb(MUTED)).child("No free slot"),
+                                n => div().flex_shrink_0().text_color(rgb(UP)).child(format!("{n} free slot{}", if n == 1 { "" } else { "s" })),
+                            })
+                        })
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            cx.stop_propagation();
+                            if can_open {
+                                p.upgrade_open = !p.upgrade_open;
+                                if !p.upgrade_open {
+                                    p.stop_filter();
+                                }
+                                UPGRADE_OPEN.store(p.upgrade_open, std::sync::atomic::Ordering::Relaxed);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .when(open, |d| {
+                let tab = |tab: CraftTab, label: &'static str| {
+                    let on = self.craft_tab == tab;
+                    div()
+                        .id(label)
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(rgba(0xffffff1f)).text_color(rgb(TEXT)))
+                        .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
+                        .child(label)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            cx.stop_propagation();
+                            p.show_craft(tab, cx);
+                        }))
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .gap_0p5()
+                        .p_0p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgba(BORDER))
+                        .text_xs()
+                        .child(tab(CraftTab::Own, "Your modifiers"))
+                        .child(tab(CraftTab::Add, "Add one"))
+                        .child(tab(CraftTab::Orbs, "All orbs")),
+                )
+                .child(match self.craft_tab {
+                    CraftTab::Own => self.render_own(plan, cx).into_any_element(),
+                    CraftTab::Add => self.render_add(plan, cx).into_any_element(),
+                    CraftTab::Orbs => self.render_orbs(plan, cx).into_any_element(),
+                })
+            })
+    }
+
+    fn show_craft(&mut self, tab: CraftTab, cx: &mut Context<Self>) {
+        if self.craft_tab != tab {
+            self.stop_filter();
+            self.craft_tab = tab;
+            self.upgrade_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    /// The item's own modifiers, side by side with its free slots. A click on one tells how it
+    /// comes off, what that costs and what may go in its place.
+    fn render_own(&self, plan: &crate::upgrade::Plan, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut list = div().flex().flex_col().gap_0p5().text_xs();
+        for (affix, name, side) in [(Affix::Prefix, "Prefixes", &plan.prefix), (Affix::Suffix, "Suffixes", &plan.suffix)] {
+            let free = side.max.saturating_sub(side.used);
+            list = list.child(div().px_1().pt_1().text_color(rgb(MUTED)).child(format!("{name} {} of {}", side.used, side.max)));
+            for o in self.own.iter().filter(|o| o.affix == affix) {
+                let (block, on) = (o.block, self.picked == Some(o.block));
+                list = list.child(
+                    div()
+                        .id(("own", usize::from(block)))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)))
+                        .when(on, |d| d.bg(rgba(0xffffff1f)))
+                        .child(match o.tier {
+                            Some(t) => div().w(px(24.)).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(mod_tier_color(t))).child(format!("T{t}")),
+                            None => div().w(px(24.)).flex_shrink_0(),
+                        })
+                        .child(div().flex_1().min_w(px(0.)).text_color(rgb(IMPLICIT)).child(o.text.clone()))
+                        .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(match (o.locked, on) {
+                            (true, _) => "Fractured",
+                            (_, true) => "▾",
+                            _ => "Remove ▸",
+                        }))
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            cx.stop_propagation();
+                            p.picked = (p.picked != Some(block)).then_some(block);
+                            cx.notify();
+                        })),
+                );
+                if on {
+                    list = list.child(self.render_removals(o));
+                }
+            }
+            if free > 0 {
+                list = list.child(
+                    div()
+                        .id(name)
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(rgba(BORDER))
+                        .text_color(rgb(UP))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)))
+                        .child(format!("+ {free} free: see what can be added"))
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            cx.stop_propagation();
+                            p.show_craft(CraftTab::Add, cx);
+                        })),
+                );
+            }
+        }
+        list.when(self.picked.is_none(), |d| d.child(div().px_1().pt_1().text_color(rgba(0xffffff70)).child("Click a modifier to see how it can be removed.")))
+    }
+
+    /// How one modifier comes off: by how likely it is that it goes and not another.
+    fn render_removals(&self, own: &crate::upgrade::Own) -> impl IntoElement + use<> {
+        use crate::upgrade::Puts;
+        let muted = |text: String| div().text_color(rgba(0xffffff70)).child(text);
+        let mut body = div().ml(px(8.)).pl_2().pb_1().border_l_1().border_color(rgba(0xffffff33)).flex().flex_col().gap_0p5();
+        if own.locked {
+            return body.child(muted("Fractured: it is locked on the item. Nothing takes it off, and nothing else can take its place.".to_owned()));
+        }
+        let Some(ways) = self.removals.get(&own.block).filter(|w| !w.is_empty()) else {
+            return body.child(muted(if self.ways.is_empty() { "Loading what can remove it…" } else { "Nothing on the market takes it off." }.to_owned()));
+        };
+        let side = if own.affix == Affix::Prefix { "prefix" } else { "suffix" };
+        let sure = ways.iter().find(|w| w.risk.is_empty());
+        body = body.child(div().text_color(rgb(TEXT)).child(match sure {
+            Some(_) => "It can be removed without touching the rest.".to_owned(),
+            None => format!("Nothing removes only this one. At best it is 1 in {}: another one may go instead.", ways[0].risk.len() + 1),
+        }));
+        let mut last: Option<&[u16]> = None;
+        for w in ways {
+            // One heading for all that can take the same ones.
+            if last != Some(w.risk.as_slice()) {
+                last = Some(&w.risk);
+                let (odds, color) = match w.risk.len() {
+                    0 => ("For sure".to_owned(), UP),
+                    n @ 1..=2 => (format!("1 in {}", n + 1), 0xe0a84a),
+                    n => (format!("1 in {}", n + 1), 0xe5686c),
+                };
+                let others: Vec<&crate::upgrade::Own> = w.risk.iter().filter_map(|b| self.own.iter().find(|o| o.block == *b)).collect();
+                let may = match others.len() {
+                    0 => "only this one goes".to_owned(),
+                    1..=2 => format!("or it takes {}", others.iter().map(|o| o.text.as_str()).collect::<Vec<_>>().join(" or ")),
+                    n => format!("or it takes any of your other {n}"),
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .pt_1()
+                        .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(odds))
+                        .child(div().flex_1().min_w(px(0.)).text_color(rgb(MUTED)).child(may)),
+                );
+            }
+            let mut names: Vec<String> = w.with.iter().map(|c| c.name.clone()).collect();
+            if w.essence {
+                names.insert(0, "Perfect Essence or Alloy".to_owned());
+            }
+            let price = match (w.essence, w.with.is_empty()) {
+                (true, true) => "price varies".to_owned(),
+                (true, false) => format!("{} + it", format_exalted(w.cost_ex)),
+                _ => format_exalted(w.cost_ex),
+            };
+            let then = match w.puts {
+                Puts::Nothing => "Leaves the slot free.".to_owned(),
+                Puts::Random => "Puts a random modifier on instead.".to_owned(),
+                Puts::Set => format!("Puts its own modifier on instead. Take one that works on this item and adds a {side}."),
+                Puts::Hidden => "Puts a hidden modifier on instead: you choose 1 of 3 at the Well of Souls.".to_owned(),
+            };
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children(w.with.iter().filter_map(|c| self.way_icons.get(&c.name)).map(|file| gpui::img(file.clone()).size(px(16.)).flex_shrink_0()))
+                        .child(div().flex_1().min_w(px(0.)).child(names.join(" + ")))
+                        .child(div().flex_shrink_0().text_color(rgb(TEXT)).child(price)),
+                )
+                .child(muted(then).pl_2());
+        }
+        body.child(div().pt_1().text_color(rgba(0xffffff50)).child("One try each. The game does not publish the odds: they take each modifier as equally likely to go."))
+    }
+
+    /// What the item can still get.
+    fn render_add(&self, plan: &crate::upgrade::Plan, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (free_p, free_s) = plan.free();
         let has_free = free_p + free_s > 0;
         let list = |title: String, side: &crate::upgrade::Side| {
             div()
@@ -1492,88 +1937,15 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_1()
-            .when(head, |d| {
-                d.child(
-                div()
-                    .id("upgrade")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_1()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_xs()
-                    .when(can_open, |d| d.cursor_pointer().hover(|s| s.bg(rgba(SURFACE))))
-                    .child(div().text_color(rgb(MUTED)).child(match plan.closed {
-                        Some(why) => why.to_owned(),
-                        None if can_open => format!("Upgrade {}", if self.upgrade_open { "▾" } else { "▸" }),
-                        None => unreachable!("an item that is not closed can be opened"),
-                    }))
-                    // A closed item shows its reason alone: nothing can be added, and both do not fit the card.
-                    .when(can_open, |d| d.child(div().flex_shrink_0().text_color(rgb(TEXT)).child(format!("{} · {}", count(&plan.prefix, "Prefixes"), count(&plan.suffix, "Suffixes")))))
-                    .on_click(cx.listener(move |p, _, _, cx| {
-                        cx.stop_propagation();
-                        if can_open {
-                            p.upgrade_open = !p.upgrade_open;
-                            if !p.upgrade_open {
-                                p.stop_filter();
-                            }
-                            UPGRADE_OPEN.store(p.upgrade_open, std::sync::atomic::Ordering::Relaxed);
-                            cx.notify();
-                        }
-                    })),
-            )
-            })
-            .when(body && self.upgrade_open && plan.closed.is_none() && !self.ways.is_empty(), |d| {
-                let thing = |c: &crate::upgrade::CraftItem, omen: bool| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_1()
-                        .when(omen, |d| d.pl_4())
-                        .text_xs()
-                        .when(omen, |d| d.text_color(rgb(0xc9b8e8)))
-                        // Red for what takes modifiers away or closes the item.
-                        .when(crate::upgrade::destructive(&c.d), |d| d.text_color(rgba(DANGER)))
-                        .child(match self.way_icons.get(&c.name) {
-                            Some(file) => gpui::img(file.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
-                            None => div().size(px(16.)).flex_shrink_0().into_any_element(),
-                        })
-                        .child(div().flex_1().child(c.name.clone()))
-                        .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format_exalted(c.ex)))
-                };
-                let small = |text: String, omen: bool| div().px_1().when(omen, |d| d.pl(px(38.))).text_xs().text_color(rgba(0xffffff70)).child(text);
-                d.child(self.render_targets(cx)).child(div().px_1().text_xs().text_color(rgb(MUTED)).child("What can be used on it now"))
-                    .children(self.ways.iter().map(|way| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .py_1()
-                            .border_t_1()
-                            .border_color(rgba(BORDER))
-                            .child(small(way.does.clone(), false).when(crate::upgrade::destructive(&way.does), |d| d.text_color(rgba(DANGER))))
-                            .when_some(way.warn, |d, warn| d.child(small(warn.to_owned(), false).text_color(rgba(DANGER))))
-                            .children(way.with.iter().map(|(c, apart)| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(thing(c, false))
-                                    // Its own wording, where it is not the group's ("…with a chance for otherworldly modifiers").
-                                    .when(c.d != way.does, |d| d.child(small(c.d.clone(), true)))
-                                    .when_some(*apart, |d, a| d.child(small(a.to_owned(), true)))
-                            }))
-                            .children(way.omens.iter().map(|o| {
-                                // The game's sentence, without the part every omen shares.
-                                let does = o.d.trim_start_matches("While this item is active in your inventory").trim().to_owned();
-                                div().flex().flex_col().child(thing(o, true)).child(small(does, true))
-                            }))
-                            .when(way.does.starts_with("Desecrates"), |d| d.child(self.render_reveal(plan, cx)))
-                    }))
-                    .child(div().text_xs().text_color(rgba(0xffffff50)).child("Descriptions are the game's own. Essences and alloys are not listed."))
-            })
-            .when(body && self.upgrade_open && can_open && has_free, |d| {
+            .child(div().px_1().text_xs().text_color(rgb(if has_free { TEXT } else { 0xe0a84a })).child(match (free_p, free_s) {
+                (0, 0) if self.targets.is_empty() => "No free slot. Remove a modifier first: see \"Your modifiers\".".to_owned(),
+                (0, 0) => "No free slot: what is below also removes a random modifier. To choose which one goes, see \"Your modifiers\".".to_owned(),
+                (p, 0) => format!("Room for {p} more prefix{}.", if p == 1 { "" } else { "es" }),
+                (0, s) => format!("Room for {s} more suffix{}.", if s == 1 { "" } else { "es" }),
+                (p, s) => format!("Room for {p} more prefix{} and {s} more suffix{}.", if p == 1 { "" } else { "es" }, if s == 1 { "" } else { "es" }),
+            }))
+            .child(self.render_targets(cx))
+            .when(has_free, |d| {
                 d.child(
                     div()
                         .id("upgrade-mods")
@@ -1584,7 +1956,7 @@ impl Panel {
                         .text_color(rgb(MUTED))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(SURFACE)))
-                        .child(format!("Modifiers a free slot can take {}", if self.mods_open { "▾" } else { "▸" }))
+                        .child(format!("Every modifier with its best values {}", if self.mods_open { "▾" } else { "▸" }))
                         .on_click(cx.listener(|p, _, _, cx| {
                             cx.stop_propagation();
                             p.mods_open = !p.mods_open;
@@ -1593,25 +1965,150 @@ impl Panel {
                         })),
                 )
             })
-            .when(body && self.upgrade_open && can_open && has_free && self.mods_open, |d| {
-                d.when(free_p > 0, |d| d.child(list(format!("A free prefix can take ({} free)", free_p), &plan.prefix)))
-                    .when(free_s > 0, |d| d.child(list(format!("A free suffix can take ({} free)", free_s), &plan.suffix)))
+            .when(has_free && self.mods_open, |d| {
+                d.when(free_p > 0, |d| d.child(list("Prefixes".to_owned(), &plan.prefix)))
+                    .when(free_s > 0, |d| d.child(list("Suffixes".to_owned(), &plan.suffix)))
                     .child(div().text_xs().text_color(rgba(0xffffff50)).child("The best values this item's level allows. What can appear, not how likely it is."))
             })
     }
 
-    /// "Best to add": the modifiers the item can still get, those most common on dear listings
+    /// Everything that can be used on the item, in the game's own words.
+    fn render_orbs(&self, plan: &crate::upgrade::Plan, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let thing = |c: &crate::upgrade::CraftItem, omen: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_1()
+                .when(omen, |d| d.pl_4())
+                .text_xs()
+                .when(omen, |d| d.text_color(rgb(0xc9b8e8)))
+                // Red for what takes modifiers away or closes the item.
+                .when(crate::upgrade::destructive(&c.d), |d| d.text_color(rgba(DANGER)))
+                .child(match self.way_icons.get(&c.name) {
+                    Some(file) => gpui::img(file.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
+                    None => div().size(px(16.)).flex_shrink_0().into_any_element(),
+                })
+                .child(div().flex_1().child(c.name.clone()))
+                .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format_exalted(c.ex)))
+        };
+        let small = |text: String, omen: bool| div().px_1().when(omen, |d| d.pl(px(38.))).text_xs().text_color(rgba(0xffffff70)).child(text);
+        div()
+            .flex()
+            .flex_col()
+            .child(div().px_1().pb_1().text_xs().text_color(rgb(MUTED)).child("What can be used on it now. Red removes something."))
+            .children(self.ways.iter().map(|way| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgba(BORDER))
+                    .child(small(way.does.clone(), false).when(crate::upgrade::destructive(&way.does), |d| d.text_color(rgba(DANGER))))
+                    .when_some(way.warn, |d, warn| d.child(small(warn.to_owned(), false).text_color(rgba(DANGER))))
+                    .children(way.with.iter().map(|(c, apart)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(thing(c, false))
+                            // Its own wording, where it is not the group's ("…with a chance for otherworldly modifiers").
+                            .when(c.d != way.does, |d| d.child(small(c.d.clone(), true)))
+                            .when_some(*apart, |d, a| d.child(small(a.to_owned(), true)))
+                    }))
+                    .children(way.omens.iter().map(|o| {
+                        // The game's sentence, without the part every omen shares.
+                        let does = o.d.trim_start_matches("While this item is active in your inventory").trim().to_owned();
+                        div().flex().flex_col().child(thing(o, true)).child(small(does, true))
+                    }))
+                    .when(way.does.starts_with("Desecrates"), |d| d.child(self.render_reveal(plan, cx)))
+            }))
+            .child(div().text_xs().text_color(rgba(0xffffff50)).child("Descriptions are the game's own. Essences and alloys are not listed."))
+    }
+
+    /// A box to type in, over a list it narrows.
+    fn render_filter(&self, which: FilterBox, hint: &'static str, found: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let typed = self.typed_in(which);
+        let searching = !typed.trim().is_empty();
+        let typing = self.filtering && self.filter_for == which;
+        let selected = self.filter_selected && typing;
+        div()
+            .id(("filter", which as usize))
+            .flex()
+            .items_center()
+            .gap_1()
+            .mx_1()
+            .my_0p5()
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if typing { rgba(0xffffff60) } else { rgba(BORDER) })
+            .text_xs()
+            .cursor_text()
+            .child(
+                div().flex_1().flex().when(!searching && !typing, |d| d.text_color(rgba(0xffffff50))).child(
+                    // Selected text is shown on a lighter ground, without the caret.
+                    div().when(selected, |d| d.px_0p5().rounded_sm().bg(rgba(0x4c8dff80))).child(match (typed.is_empty(), typing, selected) {
+                        (true, false, _) => hint.to_owned(),
+                        (_, true, false) => format!("{typed}|"),
+                        _ => typed.to_owned(),
+                    }),
+                ),
+            )
+            .when(searching, |d| d.child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format!("{found} found"))))
+            .when(!typed.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id(("filter-clear", which as usize))
+                        .flex_shrink_0()
+                        .px_1()
+                        .rounded_sm()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(SURFACE)))
+                        .child("×")
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            cx.stop_propagation();
+                            p.filter.clear();
+                            p.stop_filter();
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_click(cx.listener(move |p, _, window, cx| {
+                cx.stop_propagation();
+                p.start_filter(which, window, cx);
+            }))
+    }
+
+    /// How wanted a modifier is, going by how much more often the expensive listings have it.
+    fn demand(&self, t: &crate::upgrade::Target) -> Option<(&'static str, u32)> {
+        let ((dear, cheap), s) = t.seen.zip(self.sample.as_ref())?;
+        let share = |n: u32, of: u32| f64::from(n) / f64::from(of.max(1));
+        let (dear, cheap) = (share(dear, s.dear_n), share(cheap, s.cheap_n));
+        match () {
+            _ if dear >= 0.15 && dear >= 1.5 * cheap => Some(("in demand", UP)),
+            _ if dear >= 0.05 && dear > cheap => Some(("useful", ACCENT)),
+            _ => None,
+        }
+    }
+
+    /// The modifiers the item can still get, those most common on dear listings
     /// first, each with the cheapest way found to try for it.
     fn render_targets(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         const FIRST: usize = 6;
         let kind = self.item.class.to_lowercase();
         // With something typed, every modifier that has it is listed.
-        let searching = !self.filter.trim().is_empty();
+        let typed = self.typed_in(FilterBox::Targets);
+        let searching = !typed.trim().is_empty();
         let shown = if self.targets_all || searching { self.targets.len() } else { FIRST.min(self.targets.len()) };
-        let matches = self.targets.iter().filter(|t| target_matches(t, &self.filter)).count();
+        let matches = self.targets.iter().filter(|t| target_matches(t, typed)).count();
+        let room = self.upgrade.as_ref().is_some_and(|plan| plan.free() != (0, 0));
+        let filter = self.render_filter(FilterBox::Targets, "Search a modifier…", matches, cx);
         let muted = |text: String| div().px_1().text_xs().text_color(rgba(0xffffff70)).child(text);
-        let rows = self.targets.iter().enumerate().filter(|(_, t)| target_matches(t, &self.filter)).take(shown).map(|(index, t)| {
-            let picked = t.stat.is_some() && self.with_target.as_ref().map(|(id, _)| id) == t.stat.as_ref();
+        let rows = self.targets.iter().enumerate().filter(|(_, t)| target_matches(t, typed)).take(shown).map(|(index, t)| {
+            let picked = t.stat.as_ref().is_some_and(|stat| self.extras.iter().any(|e| e.stat == *stat));
             let way = t.steps.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" + ");
             let among = match (&t.lord, t.offered, t.steps.len() > 1) {
                 (Some(lord), true, true) if t.steps[1].d.to_lowercase().contains(&lord.to_lowercase()) => format!("one of {} {lord} modifiers; you choose from 3 offered", t.among),
@@ -1641,13 +2138,17 @@ impl Panel {
                         .text_xs()
                         .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(if t.prefix { "P" } else { "S" }))
                         .child(div().flex_1().child(t.text.clone()))
-                        .child(div().flex_shrink_0().text_color(rgb(TEXT)).child(match (t.seen, &self.sample) {
-                            (Some((dear, cheap)), Some(_)) => format!("{dear} · {cheap}"),
-                            _ => "–".to_owned(),
-                        })),
+                        .child(match self.demand(t) {
+                            Some((label, color)) => div().flex_shrink_0().text_color(rgb(color)).child(label),
+                            None => div(),
+                        }),
                 )
-                .child(muted(format!("{way} · {} · {among}", format_exalted(t.cost_ex))).pl_4())
-                .when_some(t.warn, |d, warn| d.child(muted(warn.to_owned()).pl_4().text_color(rgba(DANGER))))
+                .child(muted(format!("{way}, {}: {among}", format_exalted(t.cost_ex))).pl_4())
+                .when_some(t.seen.zip(self.sample.as_ref()), |d, ((dear, cheap), s)| {
+                    d.child(muted(format!("On {dear} of {} expensive and {cheap} of {} cheap ones", s.dear_n, s.cheap_n)).pl_4())
+                })
+                // With no free slot at all the line above the list says it once.
+                .when_some(t.warn.filter(|_| room), |d, warn| d.child(muted(warn.to_owned()).pl_4().text_color(rgba(DANGER))))
         });
         let more = self.targets.len().saturating_sub(FIRST);
         div()
@@ -1655,57 +2156,7 @@ impl Panel {
             .flex_col()
             .pb_1()
             .when(!self.targets.is_empty(), |d| {
-                d.child(div().px_1().text_xs().text_color(rgb(MUTED)).child("Best to add"))
-                    .child(
-                        div()
-                            .id("targets-filter")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .mx_1()
-                            .my_0p5()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if self.filtering { rgba(0xffffff60) } else { rgba(BORDER) })
-                            .text_xs()
-                            .cursor_text()
-                            .child(
-                                div().flex_1().flex().when(!searching && !self.filtering, |d| d.text_color(rgba(0xffffff50))).child(
-                                    // Selected text is shown on a lighter ground, without the caret.
-                                    div().when(self.filter_selected, |d| d.px_0p5().rounded_sm().bg(rgba(0x4c8dff80))).child(match (self.filter.is_empty(), self.filtering, self.filter_selected) {
-                                        (true, false, _) => "Search a modifier…".to_owned(),
-                                        (_, true, false) => format!("{}|", self.filter),
-                                        _ => self.filter.clone(),
-                                    }),
-                                ),
-                            )
-                            .when(searching, |d| d.child(div().flex_shrink_0().text_color(rgb(MUTED)).child(format!("{matches} found"))))
-                            .when(!self.filter.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .id("targets-filter-clear")
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_color(rgb(MUTED))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(SURFACE)))
-                                        .child("×")
-                                        .on_click(cx.listener(|p, _, _, cx| {
-                                            cx.stop_propagation();
-                                            p.filter.clear();
-                                            p.stop_filter();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .on_click(cx.listener(|p, _, window, cx| {
-                                cx.stop_propagation();
-                                p.start_filter(window, cx);
-                            })),
-                    )
+                d.child(filter)
                     .children(rows)
                     .when(searching && matches == 0, |d| d.child(div().px_1().text_xs().text_color(rgba(0xffffff70)).child("No modifier this item can still get has that.")))
                     .when(more > 0 && !searching, |d| {
@@ -1729,12 +2180,10 @@ impl Panel {
                     })
                     .child(div().px_1().text_xs().text_color(rgba(0xffffff50)).child(match &self.sample {
                         Some(s) => format!(
-                            "The two numbers: how many of {} {kind} listed at 1 Divine Orb or more carry it, and how many of {} listed at 1 Exalted Orb (read {}). Those the dear ones carry more often come first. Asked prices, not sales, and not a chance to roll. – = can't be counted. Click one to search the market for items like this with it.",
-                            s.dear_n,
-                            s.cheap_n,
+                            "Compared: {kind} listed at 1 Divine Orb or more, and at 1 Exalted Orb (read {}). Asking prices, not sales, and not the chance to get it. Click one to search for items like yours that have it.",
                             sample_age(s.at)
                         ),
-                        None => format!("No sample of listed {kind} yet, so these are in no order of worth."),
+                        None => format!("No listed {kind} read yet, so these are in no order of worth."),
                     }))
             })
     }
@@ -1892,14 +2341,23 @@ impl Panel {
     /// A line of an item, the words the game explains underlined: the mouse on one shows what
     /// it means.
     fn explained(&self, id: (&'static str, usize), text: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.explained_with(id, text, None, cx)
+    }
+
+    /// The same, with a few words of another colour at the end.
+    fn explained_with(&self, id: (&'static str, usize), text: &str, end: Option<(String, u32)>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let found: Vec<_> = self.keywords.iter().flat_map(|k| k.find(text)).map(|(range, word)| (range, word.to_owned())).collect();
+        let (text, end) = match end {
+            Some((words, color)) => (format!("{text} {words}"), Some((text.len() + 1..text.len() + 1 + words.len(), HighlightStyle { color: Some(rgb(color).into()), ..HighlightStyle::default() }))),
+            None => (text.to_owned(), None),
+        };
         if found.is_empty() {
-            return div().child(text.to_owned()).into_any_element();
+            return div().child(StyledText::new(text).with_highlights(end)).into_any_element();
         }
         let line = gpui::UnderlineStyle { thickness: px(1.), color: Some(rgba(0xffffff40).into()), wavy: false };
-        let marks: Vec<_> = found.iter().map(|(range, _)| (range.clone(), HighlightStyle { underline: Some(line), ..HighlightStyle::default() })).collect();
+        let marks: Vec<_> = found.iter().map(|(range, _)| (range.clone(), HighlightStyle { underline: Some(line), ..HighlightStyle::default() })).chain(end).collect();
         let panel = cx.entity().downgrade();
-        let styled = gpui::InteractiveText::new(id, StyledText::new(text.to_owned()).with_highlights(marks)).on_hover(move |at, event, _, cx| {
+        let styled = gpui::InteractiveText::new(id, StyledText::new(text).with_highlights(marks)).on_hover(move |at, event, _, cx| {
             let word = at.and_then(|at| found.iter().find(|(range, _)| range.contains(&at))).map(|(_, word)| word.clone());
             let y = event.position.y;
             panel.update(cx, |p, cx| p.on_word(id, word, y, cx)).ok();
@@ -2206,9 +2664,13 @@ impl Panel {
         editing
     }
 
-    /// Start typing in the box above "Best to add"; the popup takes the keyboard.
-    fn start_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Start typing in one of the two boxes; the popup takes the keyboard.
+    fn start_filter(&mut self, which: FilterBox, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_editing();
+        if self.filter_for != which {
+            self.filter_for = which;
+            self.filter.clear();
+        }
         // A click selects what is there, so typing replaces it; a second click lets go of
         // the selection, to add to it instead (as in the Min and Max fields).
         self.filter_selected = !self.filter.is_empty() && (!self.filtering || !self.filter_selected);
@@ -2501,6 +2963,13 @@ impl Panel {
                     }
                 }
                 _ if ctrl => self.filter_selected = selected,
+                // The first one found, with its Min to type in next.
+                "enter" if self.filter_for == FilterBox::Bonus && !self.filter.trim().is_empty() => {
+                    let first = self.bonuses_found().first().map(|b| b.stat.clone());
+                    if let Some(stat) = first {
+                        self.pick_bonus(&stat);
+                    }
+                }
                 "enter" | "escape" | "tab" => self.stop_filter(),
                 "backspace" | "delete" => {
                     if selected || event.keystroke.key == "delete" {
@@ -2574,6 +3043,9 @@ impl Panel {
     }
 
     fn field_mut(&mut self, row: usize, is_max: bool) -> Option<&mut String> {
+        if let Some(e) = row.checked_sub(EXTRA) {
+            return self.extras.get_mut(e).map(|e| if is_max { &mut e.max } else { &mut e.min });
+        }
         if is_max { self.maxs.get_mut(row) } else { self.mins.get_mut(row) }
     }
 
@@ -2591,6 +3063,7 @@ impl Panel {
             .filter(|i| self.rows.get(*i).is_some_and(|r| r.searchable))
             // The rows `render_mods` draws, and the one being typed in.
             .filter(|i| *i == row || self.in_sight(*i))
+            .chain((0..self.extras.len()).map(|i| EXTRA + i))
             .flat_map(|i| [(i, false), (i, true)])
             .collect();
         let Some(at) = fields.iter().position(|f| *f == (row, is_max)) else { return (row, is_max) };
@@ -2600,7 +3073,10 @@ impl Panel {
 
     /// A small number field (Min or Max) for one mod.
     fn bound_field(&self, row: usize, is_max: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = if is_max { &self.maxs[row] } else { &self.mins[row] };
+        let text = match row.checked_sub(EXTRA).map(|i| &self.extras[i]) {
+            Some(e) => if is_max { &e.max } else { &e.min },
+            None => if is_max { &self.maxs[row] } else { &self.mins[row] },
+        };
         let active = self.editing == Some((row, is_max));
         div()
             .id(("bound", row * 2 + usize::from(is_max)))
@@ -2906,6 +3382,17 @@ fn plus(part: f64, total: &sigil_item::Mod) -> String {
     format!("+{}{}", format_amount(part), if total.text.contains('%') { "%" } else { "" })
 }
 
+/// What the player's item has of a line of the seller's, in brackets: green where the own one
+/// is better, red where it is worse.
+fn beside(ours: &crate::compare::Ours) -> (String, u32) {
+    let color = match ours.better {
+        Some(std::cmp::Ordering::Greater) => UP,
+        Some(std::cmp::Ordering::Less) => DOWN,
+        _ => MUTED,
+    };
+    (format!("({})", ours.value.as_deref().unwrap_or("none")), color)
+}
+
 /// The box the tiers of a modifier show in.
 fn floating_box() -> gpui::Div {
     div()
@@ -3044,6 +3531,10 @@ impl Render for Panel {
         if self.hwnd.is_none() {
             self.hwnd = crate::hwnd(window);
             self.sync_visibility(cx);
+        }
+        // Opened before the trade site's list was here.
+        if self.adding {
+            self.list_bonuses();
         }
         // Measure the content's natural height and fit the window to it (up to 80% of the
         // game's height; past that the content scrolls), then place it beside the tooltip.
@@ -3371,7 +3862,11 @@ impl Panel {
         let separator = || div().my_1p5().h(px(1.)).w_full().bg(color.opacity(0.35));
         let centered = |text: String| div().w_full().flex().justify_center().child(text);
 
+        // A seller's item is told by what the player's own has of the same.
+        let known = !own && !item.unidentified && !self.item.unidentified;
+        let compared = known.then(|| crate::compare::compare(&self.item, item));
         let property = |line: &String| {
+            let ours = Some(line).filter(|l| known && !["Item Level", "Requires", "Sockets"].iter().any(|k| l.starts_with(k))).and_then(|l| crate::compare::property(&self.item, l));
             let (key, value) = line.split_once(": ").unwrap_or((line.as_str(), ""));
             let augmented = value.contains("(augmented)");
             let value = value.replace(" (augmented)", "");
@@ -3382,6 +3877,7 @@ impl Panel {
                 .gap_1()
                 .child(div().text_color(rgb(MUTED)).child(format!("{key}:")))
                 .child(div().text_color(if augmented { rgb(IMPLICIT) } else { rgb(TEXT) }).child(value))
+                .when_some(ours.map(|o| beside(&o)), |d, (words, color)| d.child(div().text_color(rgb(color)).child(words)))
         };
         let (requirements, properties): (Vec<&String>, Vec<&String>) = item
             .properties
@@ -3431,6 +3927,7 @@ impl Panel {
             .when_some(seller, |d, l| {
                 d.child(div().mt_1().w_full().flex().justify_center().text_color(rgb(ACCENT)).child(format!("{} {} · {}", format_amount(l.amount), l.currency, l.seller)))
             })
+            .when(known, |d| d.child(div().w_full().flex().justify_center().text_color(rgb(MUTED)).child("In brackets: your item")))
             // The item's picture at its inventory size (30 px a cell), whole, never cropped.
             .when_some(self.picture.clone().filter(|_| own), |d, (file, w, h)| {
                 d.child(
@@ -3475,7 +3972,7 @@ impl Panel {
                 .gap_1p5()
                 .py_0p5()
                 .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(MUTED)).opacity(0.8).child(margin))
-                .child(div().flex_1().min_w(px(0.)).text_color(rgb(text_color)).child(self.explained((SELLER_LINE, i), &m.display, cx)))
+                .child(div().flex_1().min_w(px(0.)).text_color(rgb(text_color)).child(self.explained_with((SELLER_LINE, i), &m.display, compared.as_ref().and_then(|c| c.beside.get(i)?.as_ref()).map(beside), cx)))
                 .child(div().w(px(22.)).flex_shrink_0().flex().justify_end().when_some(m.tier, |d, t| {
                     d.child(
                         div()
@@ -3506,6 +4003,19 @@ impl Panel {
                     mod_line(i, m, c)
                 }));
             }
+        }
+        if let Some(c) = compared.as_ref().filter(|c| !c.only_ours.is_empty()) {
+            card = card.child(separator()).child(div().text_color(rgb(MUTED)).child("Only on yours")).children(c.only_ours.iter().map(|m| {
+                div()
+                    .w_full()
+                    .flex()
+                    .gap_1p5()
+                    .child(div().flex_1().min_w(px(0.)).text_color(rgb(UP)).child(match m.kind {
+                        ModKind::Rune => format!("{} (rune)", m.text),
+                        _ => m.text.clone(),
+                    }))
+                    .when_some(m.tier, |d, t| d.child(div().flex_shrink_0().px_0p5().font_weight(FontWeight::SEMIBOLD).text_color(rgb(mod_tier_color(t))).child(format!("T{t}"))))
+            }));
         }
         // As the game has them at the end of its tooltip.
         let states = [
@@ -3826,7 +4336,13 @@ impl Panel {
             );
         }
         // Over the fields of the mods in sight; a map may have none.
-        div().flex().flex_col().gap_0p5().when(last_block.is_some(), |d| d.child(head)).child(list)
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .when(last_block.is_some(), |d| d.child(head))
+            .child(list)
+            .when(self.possible.is_some() && self.services.trade.is_some() && self.wants_trade(), |d| d.child(self.render_extras(cx)))
     }
 
     /// A dropdown button of the filter row: its choice, lit when it narrows the search.
@@ -4198,10 +4714,10 @@ impl Panel {
             .py_2()
             .rounded_lg()
             .bg(rgba(SURFACE))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(match &self.with_target {
-                Some((_, text)) => format!("Estimated value of one like it with: {text}"),
-                None if loose => "Estimated value of one like it".to_owned(),
-                None => "Estimated value".to_owned(),
+            .child(div().text_xs().text_color(rgb(MUTED)).child(match self.found_with.as_str() {
+                with if !with.is_empty() => format!("Estimated value of one like it with {with}"),
+                _ if loose => "Estimated value of one like it".to_owned(),
+                _ => "Estimated value".to_owned(),
             }))
             .child(
                 div()
@@ -4280,12 +4796,49 @@ fn short_status(status: TradeStatus) -> &'static str {
     }
 }
 
+/// The boxes to type in: over what the item can still get, and under "Add a bonus".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterBox {
+    Targets,
+    Bonus,
+}
+
+/// The rows of `extras` in the numbering of the Min and Max fields: after any item's own.
+const EXTRA: usize = 1000;
+
+/// A bonus asked for on top of the item's own.
+struct Extra {
+    stat: String,
+    /// `+# to maximum Life`
+    text: String,
+    min: String,
+    max: String,
+}
+
+impl Extra {
+    /// `+70 to maximum Life`; without a number, only what it is.
+    fn says(&self) -> String {
+        match self.min.is_empty() || self.text.matches('#').count() != 1 {
+            true => self.text.replace("+#%", "").replace("+#", "").replace("#%", "").trim().trim_start_matches("to ").to_owned(),
+            false => self.text.replace('#', &self.min),
+        }
+    }
+}
+
+/// The parts of what "Upgrade or change" unfolds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CraftTab {
+    Own,
+    Add,
+    Orbs,
+}
+
 /// How long an unpinned popup stays hidden before it closes itself.
 const HIDDEN_FOR: Duration = Duration::from_secs(600);
 /// Height of the seller list's own scroll area: about 7 rows.
 const LIST_MAX_H: f32 = 168.;
 /// Colour of what takes something away from the item: red at half strength.
-const DANGER: u32 = 0xe5484d80;
+const DANGER: u32 = 0xe5686cd0;
 /// Whether the Upgrade section and its modifier list were left open: the next item opens the same way.
 static UPGRADE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MODS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

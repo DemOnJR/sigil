@@ -428,6 +428,195 @@ pub fn ways(item: &Item, plan: &Plan, craft: &[CraftItem]) -> Vec<Way> {
     ways.into_iter().map(|(_, way)| way).collect()
 }
 
+/// A bonus a search can ask for on top of what the item has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bonus {
+    /// `+# to maximum Life`
+    pub text: String,
+    pub stat: String,
+    /// The lowest and highest it comes in on the base, where that is known.
+    pub range: Option<(f64, f64)>,
+}
+
+/// Every bonus the base can have, the totals first; `on_item` are the stats that have a row
+/// already. `stat_of` gives a text's trade stat id.
+pub fn bonuses(possible: &Possible, totals: Vec<(String, String)>, on_item: &[String], stat_of: &dyn Fn(&str) -> Option<String>) -> Vec<Bonus> {
+    let mut out: Vec<Bonus> = totals.into_iter().map(|(text, stat)| Bonus { text, stat, range: None }).collect();
+    let first = out.len();
+    let lines = |text: &str| text.split('\n').flat_map(|l| l.split(" · ")).map(str::to_owned).collect::<Vec<_>>();
+    let rolled = possible.prefix.iter().chain(&possible.suffix).flat_map(|f| &f.tiers).flat_map(|t| lines(&t.text));
+    let revealed = possible.desecrated_prefix.iter().chain(&possible.desecrated_suffix).flat_map(|d| lines(&d.text));
+    let mut known: std::collections::HashMap<String, Option<usize>> = std::collections::HashMap::new();
+    for line in rolled.chain(revealed) {
+        let text = stat_template(&line);
+        let at = *known.entry(text.clone()).or_insert_with(|| {
+            let stat = stat_of(&line)?;
+            // Two wordings of one stat are one bonus.
+            Some(out.iter().position(|b| b.stat == stat).unwrap_or_else(|| {
+                out.push(Bonus { text: text.clone(), stat, range: None });
+                out.len() - 1
+            }))
+        });
+        // The range of a single number: a search compares the average of several.
+        let bands = rolls(&line);
+        if let Some(b) = at.and_then(|at| out.get_mut(at)).filter(|b| b.text == text && !bands.contains('/')) {
+            let ends: Vec<f64> = bands.split('–').filter_map(|n| n.parse().ok()).collect();
+            if let (Some(low), Some(high)) = (ends.first(), ends.last()) {
+                // "(35-25)% reduced" has its best roll first.
+                let (low, high) = (low.min(*high), low.max(*high));
+                b.range = Some(b.range.map_or((low, high), |(l, h)| (l.min(low), h.max(high))));
+            }
+        }
+    }
+    let words = |b: &Bonus| b.text.chars().filter(|c| c.is_alphabetic() || *c == ' ').collect::<String>().trim().trim_start_matches("to ").to_lowercase();
+    out[first..].sort_by_key(words);
+    out.retain(|b| !on_item.contains(&b.stat));
+    out
+}
+
+/// One of the item's own prefixes and suffixes, as the list to pick from shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Own {
+    /// The `{ ... }` line it stands under (`Mod::block`).
+    pub block: u16,
+    pub affix: Affix,
+    pub tier: Option<u8>,
+    pub text: String,
+    /// The item level it needs, where our list knows the modifier.
+    pub level: Option<u16>,
+    /// Fractured: nothing takes it off.
+    pub locked: bool,
+    pub desecrated: bool,
+}
+
+/// The item's prefixes, then its suffixes.
+pub fn own(item: &Item, possible: &Possible) -> Vec<Own> {
+    let ladders = ladders(item, possible);
+    let mut out: Vec<Own> = item
+        .raw
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .zip(1u16..)
+        .filter_map(|(head, block)| {
+            let (affix, _) = affixes(head).pop()?;
+            let mods: Vec<&sigil_item::Mod> = item.mods.iter().filter(|m| m.of_block(block)).collect();
+            let has = |kind: sigil_item::ModKind| mods.iter().any(|m| m.kind == kind);
+            let desecrated = has(sigil_item::ModKind::Desecrated) || head.contains("Desecrated");
+            let level = ladders.iter().find(|l| l.block == block).and_then(|l| l.bands.iter().find(|b| b.here)).map(|b| b.level).or_else(|| {
+                let list = if affix == Affix::Prefix { &possible.desecrated_prefix } else { &possible.desecrated_suffix };
+                list.iter().find(|d| desecrated && d.text.split(" · ").any(|l| mods.iter().any(|m| m.template() == stat_template(l)))).map(|d| d.level)
+            });
+            let text = mods.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join(" · ");
+            Some(Own {
+                block,
+                affix,
+                tier: mods.iter().find_map(|m| m.tier),
+                text: if text.is_empty() { "Not revealed yet".to_owned() } else { text },
+                level,
+                locked: has(sigil_item::ModKind::Fractured) || head.contains("Fractured"),
+                desecrated,
+            })
+        })
+        .collect();
+    out.sort_by_key(|o| o.affix != Affix::Prefix);
+    out
+}
+
+/// What comes where the modifier was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Puts {
+    Nothing,
+    Random,
+    /// The set modifier of an essence or alloy.
+    Set,
+    /// A desecrated one, still to be revealed.
+    Hidden,
+}
+
+/// One way to take a modifier off, which may take another instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removal {
+    /// The currency, then the omen that narrows what it takes.
+    pub with: Vec<CraftItem>,
+    /// An essence or alloy goes with it, to be chosen by the player: ours is not a list of
+    /// which one works on which item.
+    pub essence: bool,
+    pub cost_ex: f32,
+    /// The others it can take instead (`Own::block`), each as likely as this one as far as
+    /// is known. None: it takes this one for sure.
+    pub risk: Vec<u16>,
+    pub puts: Puts,
+}
+
+/// The ways to take the modifier of `block` off the item: the surest first, then the
+/// cheapest. Of two that leave the same, one that is no surer and no cheaper is left out.
+pub fn removals(item: &Item, plan: &Plan, own: &[Own], craft: &[CraftItem], block: u16) -> Vec<Removal> {
+    let Some(target) = own.iter().find(|o| o.block == block).filter(|o| !o.locked && plan.closed.is_none()) else { return Vec::new() };
+    let rare = item.rarity == Some(Rarity::Rare);
+    let prefix = target.affix == Affix::Prefix;
+    let (side, side_plan) = if prefix { ("only prefix", &plan.prefix) } else { ("only suffix", &plan.suffix) };
+    let cheapest = |start: &str| craft.iter().filter(|c| !c.name.contains("Essence") && !c.d.contains("guaranteed") && c.d.starts_with(start)).min_by(|a, b| a.ex.total_cmp(&b.ex)).cloned();
+    let omen = |words: [&str; 2]| craft.iter().find(|o| o.name.starts_with("Omen") && !o.d.contains("Waystone") && words.iter().all(|w| o.d.to_lowercase().contains(w))).cloned();
+    let others = |keep: &dyn Fn(&Own) -> bool| own.iter().filter(|o| o.block != block && !o.locked && keep(o)).map(|o| o.block).collect::<Vec<_>>();
+    let (any, same_side) = (others(&|_| true), others(&|o| o.affix == target.affix));
+    let mut out: Vec<Removal> = Vec::new();
+    let mut add = |with: Vec<Option<CraftItem>>, essence: bool, risk: &[u16], puts: Puts| {
+        // One that is not on the market has no price to compare.
+        let Some(with) = with.into_iter().collect::<Option<Vec<_>>>() else { return };
+        out.push(Removal { cost_ex: with.iter().map(|c| c.ex).sum(), with, essence, risk: risk.to_vec(), puts });
+    };
+
+    let annul = cheapest("Removes a random modifier from");
+    add(vec![annul.clone()], false, &any, Puts::Nothing);
+    add(vec![annul.clone(), omen(["your next orb of annulment", side])], false, &same_side, Puts::Nothing);
+    if target.desecrated {
+        add(vec![annul, omen(["your next orb of annulment", "only desecrated"])], false, &others(&|o| o.desecrated), Puts::Nothing);
+    }
+    if rare {
+        let chaos = cheapest("Removes a random modifier and augments a Rare item");
+        add(vec![chaos.clone()], false, &any, Puts::Random);
+        add(vec![chaos.clone(), omen(["your next chaos orb", side])], false, &same_side, Puts::Random);
+        // The lowest level of all goes: only told when every level is known.
+        let levels: Option<Vec<(u16, u16)>> = own.iter().filter(|o| !o.locked).map(|o| Some((o.block, o.level?))).collect();
+        if let Some(levels) = levels
+            && let Some(lowest) = levels.iter().map(|l| l.1).min()
+            && levels.contains(&(block, lowest))
+        {
+            let ties: Vec<u16> = levels.iter().filter(|l| l.1 == lowest && l.0 != block).map(|l| l.0).collect();
+            add(vec![chaos, omen(["your next chaos orb", "lowest level"])], false, &ties, Puts::Random);
+        }
+        // An essence or alloy that adds to this side. On a full side it can only make room there.
+        let full = side_plan.used >= side_plan.max;
+        if full {
+            add(Vec::new(), true, &same_side, Puts::Set);
+        } else {
+            add(Vec::new(), true, &any, Puts::Set);
+            add(vec![omen(["alloy", side])], true, &same_side, Puts::Set);
+        }
+        // A bone makes room on a full item; told to add to this side, only here.
+        let what = kind(&item.class);
+        let bone = craft
+            .iter()
+            .filter(|c| c.d.starts_with("Desecrates a Rare") && what.is_some_and(|w| c.d.contains(w)))
+            .filter(|c| !(c.name.starts_with("Gnawed") && item.item_level.is_some_and(|l| l > 64)))
+            .min_by(|a, b| a.ex.total_cmp(&b.ex))
+            .cloned();
+        let reveals = if prefix { &plan.reveal.0 } else { &plan.reveal.1 };
+        if !own.iter().any(|o| o.desecrated) {
+            if plan.free() == (0, 0) && plan.reveal_sides() != (false, false) {
+                add(vec![bone.clone()], false, &any, Puts::Hidden);
+            }
+            if full && !reveals.is_empty() {
+                add(vec![bone, omen(["your next desecration", side])], false, &same_side, Puts::Hidden);
+            }
+        }
+    }
+    let beaten = |r: &Removal| out.iter().any(|o| o != r && o.puts == r.puts && o.risk.len() <= r.risk.len() && o.cost_ex <= r.cost_ex);
+    let mut best: Vec<Removal> = out.iter().filter(|r| !beaten(r)).cloned().collect();
+    best.sort_by(|a, b| a.risk.len().cmp(&b.risk.len()).then(a.cost_ex.total_cmp(&b.cost_ex)));
+    best
+}
+
 /// How many listed items of a kind carry each modifier (`GET /v1/{league}/modstats/{category}`):
 /// `dear` of the `dear_n` cheapest at one Divine Orb or more, `cheap` of the `cheap_n`
 /// cheapest at one Exalted Orb. Asked prices, not sales, and not a chance to roll.
@@ -866,5 +1055,88 @@ mod tests {
         assert!(found.iter().any(|t| !t.offered && t.steps.first().is_some_and(|c| c.name == "Exalted Orb")));
         // Without a sample nothing is counted.
         assert!(targets(&plan, &ways, None, &stat_of).iter().all(|t| t.seen.is_none()));
+    }
+
+    #[test]
+    fn a_bonus_is_listed_once_with_all_it_comes_in() {
+        let tier = |text: &str| Tier { name: String::new(), level: 1, text: text.into() };
+        let family = |tiers: Vec<Tier>| Family { id: String::new(), groups: vec![], tiers };
+        let possible = Possible {
+            prefix: vec![family(vec![tier("+(10-19) to maximum Life"), tier("+(20-29) to maximum Life")]), family(vec![tier("+(3-5) to Armour\n+(30-34) to maximum Life")])],
+            suffix: vec![family(vec![tier("+(6-10)% to Fire Resistance")]), family(vec![tier("(35-25)% reduced effect of Curses on you")]), family(vec![tier("Adds (1-2) to (3-4) Fire Damage")])],
+            desecrated_prefix: Vec::new(),
+            desecrated_suffix: vec![Desecrated { lord: String::new(), level: 1, text: "Glory · +(1-2) to Unknown".into(), groups: vec![] }],
+        };
+        let stat_of = |line: &str| (!line.contains("Unknown")).then(|| stat_template(line));
+        let found = bonuses(&possible, vec![("+# total maximum Life".into(), "total".into())], &[stat_template("+(6-10)% to Fire Resistance")], &stat_of);
+        let found: Vec<_> = found.iter().map(|b| (b.text.as_str(), b.range)).collect();
+        assert_eq!(found, [("+# total maximum Life", None), ("Adds # to # Fire Damage", None), ("+# to Armour", Some((3., 5.))), ("Glory", None), ("+# to maximum Life", Some((10., 34.))), ("#% reduced effect of Curses on you", Some((25., 35.)))]);
+    }
+
+    #[test]
+    fn what_takes_one_modifier_off_and_what_it_can_take_instead() {
+        let c = |name: &str, ex: f32, d: &str| CraftItem { name: name.into(), d: d.into(), icon: None, ex };
+        let craft = [
+            c("Orb of Annulment", 128., "Removes a random modifier from an item"),
+            c("Omen of Sinistral Annulment", 1568., "your next Orb of Annulment will remove only prefix modifiers"),
+            c("Omen of Dextral Annulment", 1254., "your next Orb of Annulment will remove only suffix modifiers"),
+            c("Omen of Light", 4079., "your next Orb of Annulment will remove only Desecrated modifiers"),
+            c("Chaos Orb", 12., "Removes a random modifier and augments a Rare item with a new random modifier"),
+            c("Perfect Chaos Orb", 841., "Removes a random modifier and augments a Rare item with a new random modifier"),
+            c("Omen of Whittling", 1139., "your next Chaos Orb will remove the lowest level modifier"),
+            c("Omen of Dextral Erasure", 1245., "your next Chaos Orb will remove only suffix modifiers"),
+            c("Omen of Dextral Crystallisation", 76., "your next Alloy, Perfect or Corrupted Essence will remove only Suffix modifiers"),
+            c("Swift Alloy", 5., "Removes a random modifier and augments a Rare item with a new guaranteed modifier"),
+            c("Preserved Rib", 6., "Desecrates a Rare Armour"),
+            c("Gnawed Rib", 1., "Desecrates a Rare Armour"),
+            c("Omen of Dextral Necromancy", 45., "your next Desecration attempt will add only suffix modifiers"),
+        ];
+        let tier = |name: &str, level: u16, text: &str| Tier { name: name.into(), level, text: text.into() };
+        let family = |id: &str, tiers: Vec<Tier>| Family { id: id.into(), groups: vec![id.into()], tiers };
+        let possible = Possible {
+            prefix: vec![family("Life", vec![tier("Hale", 1, "+(10-19) to maximum Life")]), family("Spirit", vec![tier("Lady's", 16, "+(30-33) to Spirit")]), family("Armour", vec![tier("Hard", 30, "+(80-100) to Armour")])],
+            suffix: vec![
+                family("Fire", vec![tier("of Fire", 12, "+(6-10)% to Fire Resistance")]),
+                family("Cold", vec![tier("of Cold", 12, "+(6-10)% to Cold Resistance")]),
+                family("Strength", vec![tier("of the Brute", 8, "+(5-8) to Strength")]),
+            ],
+            desecrated_prefix: Vec::new(),
+            desecrated_suffix: vec![Desecrated { lord: "Kurgal".into(), level: 65, text: "+(9-12) to Glory".into(), groups: vec![] }],
+        };
+        let armour = |mods: &str| {
+            sigil_item::parse(&format!("Item Class: Body Armours\nRarity: Rare\nX\nY\n--------\nItem Level: 80\n--------\n{mods}")).unwrap()
+        };
+        let full = "{ Prefix Modifier \"Hale\" (Tier: 3) }\n+15 to maximum Life\n{ Prefix Modifier \"Lady's\" (Tier: 2) }\n+31 to Spirit\n{ Prefix Modifier \"Hard\" (Tier: 1) }\n+90 to Armour\n{ Suffix Modifier \"of Fire\" (Tier: 1) }\n+8% to Fire Resistance\n{ Suffix Modifier \"of Cold\" (Tier: 1) }\n+8% to Cold Resistance\n{ Suffix Modifier \"of the Brute\" (Tier: 1) }\n+7 to Strength\n";
+        let ways = |item: &Item, block: u16| {
+            let own = own(item, &possible);
+            let plan = plan(item, &possible).unwrap();
+            removals(item, &plan, &own, &craft, block).into_iter().map(|r| (r.with.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(" + "), r.essence, r.risk.len(), r.puts)).collect::<Vec<_>>()
+        };
+        let item = armour(full);
+        // The lowest of all: whittled off for sure. A full side makes an essence and a bone take from it.
+        assert_eq!(ways(&item, 1), [
+            ("Chaos Orb + Omen of Whittling".to_owned(), false, 0, Puts::Random),
+            (String::new(), true, 2, Puts::Set),
+            ("Orb of Annulment + Omen of Sinistral Annulment".into(), false, 2, Puts::Nothing),
+            ("Preserved Rib".into(), false, 5, Puts::Hidden),
+            ("Chaos Orb".into(), false, 5, Puts::Random),
+            ("Orb of Annulment".into(), false, 5, Puts::Nothing),
+        ]);
+        // Not the lowest: no Whittling; the bone can be told its side.
+        let fire = ways(&item, 4);
+        assert!(!fire.iter().any(|w| w.0.contains("Whittling")));
+        assert!(fire.contains(&("Preserved Rib + Omen of Dextral Necromancy".to_owned(), false, 2, Puts::Hidden)));
+        // A locked one stays, and takes no part in the draw. With room on the side, an essence can take from either.
+        let some = armour("{ Fractured Prefix Modifier \"Hale\" (Tier: 3) }\n+15 to maximum Life (fractured)\n{ Prefix Modifier \"Lady's\" (Tier: 2) }\n+31 to Spirit\n{ Suffix Modifier \"of Fire\" (Tier: 1) }\n+8% to Fire Resistance\n");
+        assert!(ways(&some, 1).is_empty());
+        let fire = ways(&some, 3);
+        assert!(fire.contains(&("Orb of Annulment".to_owned(), false, 1, Puts::Nothing)));
+        assert!(fire.contains(&("Omen of Dextral Crystallisation".to_owned(), true, 0, Puts::Set)));
+        assert!(!fire.iter().any(|w| w.3 == Puts::Hidden), "an item with room loses nothing to a bone");
+        // A desecrated one can be singled out, and there is no second desecration.
+        let dark = armour(&full.replace("{ Suffix Modifier \"of the Brute\" (Tier: 1) }\n+7 to Strength", "{ Desecrated Suffix Modifier \"of Kurgal\" (Tier: 1) }\n+10 to Glory (desecrated)"));
+        let glory = ways(&dark, 6);
+        assert_eq!(glory[0], ("Orb of Annulment + Omen of Light".to_owned(), false, 0, Puts::Nothing));
+        assert!(!glory.iter().any(|w| w.3 == Puts::Hidden));
     }
 }

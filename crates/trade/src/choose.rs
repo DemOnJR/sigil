@@ -349,6 +349,11 @@ fn joined(item: &Item, stats: &StatIndex) -> Item {
 /// The totals of [`combined`], as written after their number.
 const TOTALS: [&str; 4] = ["% total Elemental Resistance", " total maximum Life", " total to Attributes", "% total to Chaos Resistance"];
 
+/// The totals a search can ask for whatever the item has: each with its stat.
+pub fn totals(stats: &StatIndex) -> Vec<(String, String)> {
+    TOTALS.iter().filter_map(|t| Some((format!("+#{t}"), stats.lookup(ModKind::Pseudo, &format!("+#{t}"))?.to_owned()))).collect()
+}
+
 /// What one point of a modifier's number adds to each of [`TOTALS`].
 fn shares(m: &Mod) -> Option<[f64; 4]> {
     if m.kind == ModKind::Pseudo || m.values.len() != 1 {

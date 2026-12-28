@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centers show of Sigil. build-deb.sh fills in @VERSION@ and @TIME@, and makes the
+     catalog file that Ubuntu's App Center reads from this one. -->
+<component type="desktop-application">
+  <id>dev.pbcv.poe2.sigil</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Sigil POE2 Overlay</name>
+  <summary>Price check overlay for Path of Exile 2</summary>
+  <developer id="dev.pbcv">
+    <name>DemOnJR</name>
+  </developer>
+  <description>
+    <p>Sigil shows prices over Path of Exile 2 while you play it with Steam's Proton. Hover an item and press Alt+E for its price, its price over the last week and what similar items are listed for.</p>
+    <ul>
+      <li>Prices on the items in your inventory and stash</li>
+      <li>Rare items priced by their modifiers, with a live search on the official trade site</li>
+      <li>Starts when you sign in, sits in the tray and updates itself</li>
+      <li>Never reads or changes the game's memory</li>
+    </ul>
+    <p>Free and open source. Not affiliated with or endorsed by Grinding Gear Games.</p>
+  </description>
+  <icon type="stock">sigil-poe2</icon>
+  <icon type="remote" width="256" height="256">https://poe2.pbcv.dev/img/sigil.png</icon>
+  <launchable type="desktop-id">sigil-poe2.desktop</launchable>
+  <pkgname>sigil-poe2</pkgname>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <keywords>
+    <keyword>poe2</keyword>
+    <keyword>path of exile</keyword>
+    <keyword>price check</keyword>
+    <keyword>trade</keyword>
+    <keyword>overlay</keyword>
+  </keywords>
+  <url type="homepage">https://poe2.pbcv.dev</url>
+  <url type="bugtracker">https://github.com/DemOnJR/sigil/issues</url>
+  <url type="contact">https://github.com/DemOnJR/sigil/issues</url>
+  <url type="vcs-browser">https://github.com/DemOnJR/sigil</url>
+  <url type="donation">https://github.com/sponsors/DemOnJR</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The price popup with a seller's item beside yours</caption>
+      <image type="source" width="776" height="866">https://poe2.pbcv.dev/img/check-compare.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>What it costs to improve an item</caption>
+      <image type="source" width="776" height="770">https://poe2.pbcv.dev/img/check-upgrade.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>The tiers of a modifier</caption>
+      <image type="source" width="776" height="352">https://poe2.pbcv.dev/img/check-tiers.webp</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" timestamp="@TIME@"/>
+  </releases>
+</component>

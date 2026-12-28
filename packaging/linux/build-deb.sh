@@ -15,12 +15,22 @@ install -Dm644 "$here/sigil-poe2.png" "$root/usr/share/icons/hicolor/256x256/app
 install -Dm644 "$here/sigil-poe2.desktop" "$root/usr/share/applications/sigil-poe2.desktop"
 install -Dm644 "$here/sigil-poe2-autostart.desktop" "$root/etc/xdg/autostart/sigil-poe2.desktop"
 install -Dm644 "$here/../../LICENSE" "$root/usr/share/doc/sigil-poe2/copyright"
-mkdir -p "$root/DEBIAN"
+
+# What software centers show. The same as a catalog file too: App Center reads only those.
+id=dev.pbcv.poe2.sigil
+stamp=${build##*-}
+time=$(date -ud "$(echo "$stamp" | sed 's/\(....\)\(..\)\(..\)\(..\)\(..\)/\1-\2-\3 \4:\5/')" +%s)
+mkdir -p "$root/usr/share/metainfo" "$root/var/lib/swcatalog/yaml" "$root/DEBIAN"
+sed "s/@VERSION@/$version+$stamp/; s/@TIME@/$time/" "$here/$id.metainfo.xml" > "$root/usr/share/metainfo/$id.metainfo.xml"
+if command -v appstreamcli >/dev/null; then appstreamcli validate --no-net "$root/usr/share/metainfo/$id.metainfo.xml"; fi
+python3 "$here/catalog.py" "$root/usr/share/metainfo/$id.metainfo.xml" > "$root/var/lib/swcatalog/yaml/sigil-poe2.yml"
+chmod 644 "$root/usr/share/metainfo/$id.metainfo.xml" "$root/var/lib/swcatalog/yaml/sigil-poe2.yml"
+
 echo /etc/xdg/autostart/sigil-poe2.desktop > "$root/DEBIAN/conffiles"
 install -m755 "$here/prerm" "$root/DEBIAN/prerm"
 cat > "$root/DEBIAN/control" <<EOF
 Package: sigil-poe2
-Version: $version+${build##*-}.${build%-*}
+Version: $version+$stamp
 Architecture: amd64
 Maintainer: DemOnJR <DemOnJR@users.noreply.github.com>
 Installed-Size: $(du -sk --exclude=DEBIAN "$root" | cut -f1)
@@ -30,10 +40,15 @@ Suggests: gnome-shell-extension-appindicator
 Section: games
 Priority: optional
 Homepage: https://poe2.pbcv.dev
-Description: price check overlay for Path of Exile 2
- Sigil shows prices over Path of Exile 2 running under Steam's Proton: a price
- check on Alt+E, and prices on the items in the inventory and stash. It starts
- with the system, sits in the tray and updates itself.
+Description: Sigil POE2 Overlay: price check for Path of Exile 2
+ Hover an item in Path of Exile 2 and press Alt+E for its price, and see prices
+ on the items in your inventory and stash. For the game under Steam's Proton.
+ .
+ After installing, start Sigil once from the app menu. From then on it starts
+ when you sign in, sits in the tray and updates itself. To remove it, use
+ Uninstall in Settings, About.
+ .
+ Free and open source (MIT), by DemOnJR.
  .
  Not affiliated with or endorsed by Grinding Gear Games.
 EOF

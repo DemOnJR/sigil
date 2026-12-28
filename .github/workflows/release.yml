@@ -62,7 +62,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
-            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev python3
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v5

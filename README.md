@@ -127,7 +127,14 @@ cargo test --workspace
 
 ## Credits
 
-Stash tab layouts in `crates/app/data/stash-tabs.json` come from
+Also in the app, in Settings, Credits.
+
+Prices come from Grinding Gear Games' Currency Exchange and official trade site, and from
+[poe.ninja](https://poe.ninja/poe2). The windows are drawn with [GPUI](https://gpui.rs) by Zed Industries
+(Apache 2.0). On Linux, [Tesseract](https://github.com/tesseract-ocr/tesseract) (Apache 2.0) reads item names on
+the screen.
+
+Stash tab layouts in `crates/app/data/stash-tabs.json` and map modifiers in `crates/app/data/map-mods.json` come from
 [poe2pricer](https://github.com/saxe78/poe2pricer) by saxe78 (MIT). Feature ideas from poe2pricer and
 PoE Overlay II.
 

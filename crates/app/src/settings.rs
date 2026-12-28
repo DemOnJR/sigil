@@ -63,11 +63,13 @@ enum Section {
     Trade,
     Overlay,
     Shortcuts,
+    Credits,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [Section::General, Section::Trade, Section::Overlay, Section::Shortcuts, Section::About];
+    const ALL: [Section; 6] =
+        [Section::General, Section::Trade, Section::Overlay, Section::Shortcuts, Section::Credits, Section::About];
 
     fn label(self) -> &'static str {
         match self {
@@ -75,6 +77,7 @@ impl Section {
             Section::Trade => "Trade",
             Section::Overlay => "Overlay",
             Section::Shortcuts => "Shortcuts",
+            Section::Credits => "Credits",
             Section::About => "About",
         }
     }
@@ -85,6 +88,7 @@ impl Section {
             Section::Trade => "The live trade search behind the price popup.",
             Section::Overlay => "Prices drawn on top of the game.",
             Section::Shortcuts => "Click a shortcut, then press the new keys.",
+            Section::Credits => "The people and projects Sigil is built on.",
             Section::About => "Sigil is free and open source (MIT).",
         }
     }
@@ -781,17 +785,30 @@ impl SettingsView {
         }
     }
 
+    /// Who and what Sigil owes something to: the same list as "Credits" in the README.
+    fn credits() -> Vec<AnyElement> {
+        let mut rows: Vec<(&str, &str, &str, &str)> = vec![
+            ("Sigil", "Made by DemOnJR and everyone who contributes on GitHub.", "Contributors", "https://github.com/DemOnJR/sigil/graphs/contributors"),
+            ("Grinding Gear Games", "Path of Exile 2, its Currency Exchange prices and the official trade site.", "pathofexile2.com", "https://pathofexile2.com"),
+            ("poe.ninja", "Prices of items the Currency Exchange trades little or not at all.", "poe.ninja", "https://poe.ninja/poe2"),
+            ("poe2pricer", "Stash tab layouts, map modifiers and feature ideas. By saxe78, MIT.", "GitHub", "https://github.com/saxe78/poe2pricer"),
+            ("Exiled Exchange 2", "Rules for what a price check asks for, and the anoint recipes. MIT, © 2020 Alexander Drozdov.", "GitHub", "https://github.com/Kvan7/Exiled-Exchange-2"),
+            ("poe2db", "Facts about modifiers, crafting and anoints.", "poe2db.tw", "https://poe2db.tw"),
+            ("PoE Overlay II", "Feature ideas.", "", ""),
+            ("GPUI", "Draws Sigil's windows. By Zed Industries, Apache 2.0.", "gpui.rs", "https://gpui.rs"),
+        ];
+        if cfg!(target_os = "linux") {
+            rows.push(("Tesseract", "Reads item names on the screen on Linux. Apache 2.0.", "GitHub", "https://github.com/tesseract-ocr/tesseract"));
+        }
+        rows.push(("Supporters", "Sponsors pay for the server that fetches the prices every hour.", "Sponsor", "https://github.com/sponsors/DemOnJR"));
+        rows.into_iter()
+            .map(|(name, what, text, url)| {
+                Self::row(name, what, div().flex_none().when(!url.is_empty(), |d| d.child(link(name, text, url)))).into_any_element()
+            })
+            .collect()
+    }
+
     fn about(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let link = |id: &'static str, text: &'static str, url: &'static str| {
-            div()
-                .id(id)
-                .text_sm()
-                .text_color(rgb(ACCENT))
-                .cursor_pointer()
-                .hover(|s| s.underline())
-                .child(text)
-                .on_click(move |_, _, cx: &mut App| cx.open_url(url))
-        };
         let config_path = crate::config::dir().join("config.toml");
         vec![
             Self::row("Version", format!("Sigil {} · build {}", env!("CARGO_PKG_VERSION"), pretty_build(crate::updater::BUILD)), div())
@@ -804,12 +821,6 @@ impl SettingsView {
                     .gap_4()
                     .child(link("site", "poe2.pbcv.dev", "https://poe2.pbcv.dev"))
                     .child(link("source", "GitHub", "https://github.com/DemOnJR/sigil")),
-            )
-            .into_any_element(),
-            Self::row(
-                "Credits",
-                "Prices from GGG's Currency Exchange and poe.ninja; feature ideas from poe2pricer and PoE Overlay II.",
-                div().flex().gap_4().child(link("ninja", "poe.ninja", "https://poe.ninja/poe2")),
             )
             .into_any_element(),
             Self::row("Settings file", config_path.display().to_string(), div()).into_any_element(),
@@ -925,6 +936,18 @@ fn chevron(open: bool) -> impl IntoElement {
     .size(px(10.))
 }
 
+/// A word that opens a page in the browser.
+fn link(id: &'static str, text: &'static str, url: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .text_sm()
+        .text_color(rgb(ACCENT))
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .child(text)
+        .on_click(move |_, _, cx: &mut App| cx.open_url(url))
+}
+
 /// Small line icons for the sidebar, painted (no icon font).
 fn section_icon(section: Section, on: bool) -> impl IntoElement {
     let color = rgb(if on { ACCENT } else { MUTED });
@@ -961,6 +984,13 @@ fn section_icon(section: Section, on: bool) -> impl IntoElement {
                 Section::Shortcuts => {
                     line(&[(0.1, 0.2), (0.9, 0.2), (0.9, 0.8), (0.1, 0.8), (0.1, 0.2)]);
                     line(&[(0.32, 0.62), (0.68, 0.62)]);
+                }
+                // A heart.
+                Section::Credits => {
+                    line(&[
+                        (0.5, 0.9), (0.1, 0.48), (0.08, 0.28), (0.2, 0.14), (0.36, 0.14), (0.5, 0.3),
+                        (0.64, 0.14), (0.8, 0.14), (0.92, 0.28), (0.9, 0.48), (0.5, 0.9),
+                    ]);
                 }
                 // The Sigil diamond.
                 Section::About => {
@@ -1062,6 +1092,7 @@ impl Render for SettingsView {
             Section::Trade => self.trade(cx),
             Section::Overlay => self.overlay(cx),
             Section::Shortcuts => self.shortcuts(cx),
+            Section::Credits => Self::credits(),
             Section::About => self.about(cx),
         };
         let sidebar = div()

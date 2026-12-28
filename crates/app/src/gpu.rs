@@ -54,7 +54,7 @@ enum Spare {
 #[cfg(windows)]
 type Device = windows::Win32::Graphics::Direct3D11::ID3D11Device;
 #[cfg(not(windows))]
-type Device = ();
+struct Device;
 
 /// Make a device the way GPUI does: on the first graphics card.
 #[cfg(windows)]

@@ -77,7 +77,57 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// A path as the `Exec` line of a desktop entry wants it.
+#[cfg(target_os = "linux")]
+pub fn quoted(exe: &std::path::Path) -> String {
+    let mut out = String::from("\"");
+    for c in exe.to_string_lossy().chars() {
+        match c {
+            // Escaped once for the quotes and once more for the file.
+            '"' | '`' | '$' => out.extend(['\\', '\\', c]),
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// On Linux: a desktop entry and Sigil's icon, in the user's own folders.
+#[cfg(target_os = "linux")]
+mod imp {
+    pub fn sync(_: &str) -> anyhow::Result<bool> {
+        let dirs = directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("no home folder"))?;
+        let exe = std::env::current_exe()?;
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=Sigil POE2 Overlay\nComment=Price overlay for Path of Exile 2\nExec={} --settings\nIcon=sigil\nCategories=Game;Utility;\nTerminal=false\n",
+            super::quoted(&exe)
+        );
+        let entry = dirs.data_dir().join("applications/sigil.desktop");
+        if std::fs::read_to_string(&entry).is_ok_and(|old| old == text) {
+            return Ok(false);
+        }
+        let icons = dirs.data_dir().join("icons/hicolor/256x256/apps");
+        std::fs::create_dir_all(&icons)?;
+        let mut picture = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(icons.join("sigil.png"))?), 256, 256);
+        picture.set_color(png::ColorType::Rgba);
+        picture.set_depth(png::BitDepth::Eight);
+        picture.write_header()?.write_image_data(&crate::icon::rgba(256))?;
+        std::fs::create_dir_all(entry.parent().unwrap_or(dirs.data_dir()))?;
+        std::fs::write(&entry, text)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn paths_are_quoted_for_a_desktop_entry() {
+        let quoted = |path: &str| super::quoted(std::path::Path::new(path));
+        assert_eq!(quoted("/home/a b/sigil"), "\"/home/a b/sigil\"");
+        assert_eq!(quoted("/x/100%$/s"), "\"/x/100%%\\\\$/s\"");
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn sync(_: &str) -> anyhow::Result<bool> {
         Ok(false)

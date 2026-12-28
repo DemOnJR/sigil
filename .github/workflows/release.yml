@@ -1,11 +1,14 @@
-# Every push to main builds sigil.exe and publishes it as the release `build-<version>`, where
-# <version> = <git short sha>-<UTC yyyymmddHHMM> (embedded in the exe as SIGIL_BUILD). The app's updater
-# reads releases/latest/download/latest.json and downloads sigil.exe from the release it names.
+# Every push to main builds sigil.exe and sigil-linux-x86_64 and publishes both as the release
+# `build-<version>`, where <version> = <git short sha>-<UTC yyyymmddHHMM> (embedded in the program as
+# SIGIL_BUILD). The app's updater reads releases/latest/download/latest.json (latest-linux.json on Linux)
+# and downloads its file from the release that names. A pull request only builds and tests.
 name: Release
 
 on:
   push:
     branches: [main]
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
+  pull_request:
     paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
   workflow_dispatch:
 
@@ -13,20 +16,24 @@ permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-latest
-    permissions:
-      contents: write
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v5
-        with: { fetch-depth: 0 }
       - id: v
-        shell: bash
         run: echo "version=$(git rev-parse --short=7 HEAD)-$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       - name: Test
         shell: bash
@@ -34,16 +41,68 @@ jobs:
       - name: Build sigil.exe
         shell: bash
         env:
-          SIGIL_BUILD: ${{ steps.v.outputs.version }}
+          SIGIL_BUILD: ${{ needs.version.outputs.version }}
         run: cargo build --release -p sigil --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/release/sigil.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Built on Ubuntu 22.04: a program runs with the C library it was built with or a newer one, so this
+  # one starts on every distribution since 2022.
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Tools and libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build sigil-linux-x86_64
+        env:
+          SIGIL_BUILD: ${{ needs.version.outputs.version }}
+        run: |
+          cargo build --release -p sigil --locked
+          cp target/release/sigil sigil-linux-x86_64
+          ldd sigil-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: sigil-linux-x86_64
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [version, windows, linux]
+    # A Linux build that fails does not hold back the Windows one: the last good Linux file goes along again.
+    if: ${{ !cancelled() && needs.windows.result == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v5
+        with: { name: windows }
+      - uses: actions/download-artifact@v5
+        if: needs.linux.result == 'success'
+        with: { name: linux }
       - name: Publish the release
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           BEFORE: ${{ github.event.before }}
         run: |
-          exe=target/release/sigil.exe
           # The commit subjects since the previous push (or the last five).
           if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$BEFORE..HEAD"
@@ -52,18 +111,29 @@ jobs:
           fi
           git log --format=%s $range | head -15 > notes.txt
           jq -R . notes.txt | jq -s . > notes.json
-          jq -n \
-            --arg version "$VERSION" \
-            --arg sha256 "$(sha256sum "$exe" | cut -d' ' -f1)" \
-            --argjson size "$(stat -c%s "$exe")" \
-            --arg published_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg commit "$GITHUB_SHA" \
-            --slurpfile notes notes.json \
-            '{version:$version, sha256:$sha256, size:$size, published_at:$published_at, commit:$commit, notes:$notes[0]}' \
-            > latest.json
-          cat latest.json
+          # What the updater reads about a file.
+          about() {
+            jq -n \
+              --arg version "$VERSION" \
+              --arg sha256 "$(sha256sum "$1" | cut -d' ' -f1)" \
+              --argjson size "$(stat -c%s "$1")" \
+              --arg published_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --arg commit "$GITHUB_SHA" \
+              --slurpfile notes notes.json \
+              '{version:$version, sha256:$sha256, size:$size, published_at:$published_at, commit:$commit, notes:$notes[0]}'
+          }
+          about sigil.exe > latest.json
+          files="sigil.exe latest.json"
+          if [ -f sigil-linux-x86_64 ]; then
+            about sigil-linux-x86_64 > latest-linux.json
+            files="$files sigil-linux-x86_64 latest-linux.json"
+          elif gh release download --repo "$GITHUB_REPOSITORY" --pattern sigil-linux-x86_64 --pattern latest-linux.json; then
+            # It keeps the version it was built as: with a newer one the app would update to itself for ever.
+            files="$files sigil-linux-x86_64 latest-linux.json"
+          fi
+          cat latest*.json
           sed 's/^/- /' notes.txt > body.md
-          gh release create "build-$VERSION" "$exe" latest.json \
+          gh release create "build-$VERSION" $files \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Sigil $VERSION" --notes-file body.md --latest
           # Keep the newest ten builds.
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \

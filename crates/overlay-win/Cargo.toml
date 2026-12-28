@@ -31,5 +31,14 @@ features = [
   "Security_Cryptography", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi",
 ]
 
+# The game runs through Proton as an X11 window. GPUI uses the same x11rb.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "composite", "cursor", "randr", "resource_manager", "shape", "shm", "xfixes", "xtest"] }
+rustix = { version = "1", features = ["event"] }
+memmap2 = "0.9"
+libloading = "0.8"
+fontdb = "0.24"
+ab_glyph = "0.2"
+
 [dev-dependencies]
 png = "0.18"

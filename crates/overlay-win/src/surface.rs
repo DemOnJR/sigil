@@ -2,7 +2,9 @@
 //! shows a [`Canvas`] with how solid each pixel is. It costs no graphics memory and nothing
 //! at all until its picture changes.
 
+#[cfg(not(target_os = "linux"))]
 use crate::RawHwnd;
+#[cfg(not(target_os = "linux"))]
 use crate::dib::Canvas;
 
 /// What the mouse did on a surface, in the surface's own pixels.
@@ -38,7 +40,7 @@ mod imp {
 
     /// What the window procedure needs; the window holds a pointer to it.
     struct State {
-        on_mouse: Option<Box<dyn Fn(Mouse)>>,
+        on_mouse: Option<Box<dyn Fn(Mouse) + Send + Sync>>,
         /// Where the mouse was last seen on the window; `None` while it is elsewhere.
         at: Cell<Option<(i32, i32)>>,
         hand: Cell<bool>,
@@ -173,7 +175,7 @@ mod imp {
     impl Surface {
         /// A hidden window. Without `on_mouse` every click goes through to the game; with it
         /// the window takes the mouse where its picture is not fully see-through.
-        pub fn new(on_mouse: Option<Box<dyn Fn(Mouse)>>) -> Option<Self> {
+        pub fn new(on_mouse: Option<Box<dyn Fn(Mouse) + Send + Sync>>) -> Option<Self> {
             if !registered() {
                 return None;
             }
@@ -286,7 +288,7 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::{Canvas, Mouse, RawHwnd};
 
@@ -294,7 +296,7 @@ mod imp {
     pub struct Surface(std::marker::PhantomData<*const ()>);
 
     impl Surface {
-        pub fn new(_: Option<Box<dyn Fn(Mouse)>>) -> Option<Self> {
+        pub fn new(_: Option<Box<dyn Fn(Mouse) + Send + Sync>>) -> Option<Self> {
             None
         }
 
@@ -318,6 +320,9 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::x11::surface::Surface;
+#[cfg(not(target_os = "linux"))]
 pub use imp::Surface;
 
 #[cfg(all(test, windows))]

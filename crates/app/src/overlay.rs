@@ -1238,6 +1238,9 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: UnboundedSender<M
     let mut big: Vec<((f32, f32, f32, f32), Instant)> = Vec::new();
     let ocr = sigil_overlay_win::ocr::Ocr::new();
     if ocr.is_none() {
+        #[cfg(target_os = "linux")]
+        tracing::warn!("Tesseract with its English data is not installed (tesseract-ocr): no tablet or waystone prices");
+        #[cfg(not(target_os = "linux"))]
         tracing::warn!("Windows has no OCR language installed: no tablet or waystone prices");
     }
     let layouts = stash_layouts();
@@ -1299,6 +1302,10 @@ fn scan_loop(catalog_rx: mpsc::Receiver<(Catalog, usize)>, tx: UnboundedSender<M
                 std::thread::park_timeout(left);
             } else {
                 memory = Memory::default();
+                #[cfg(target_os = "linux")]
+                if let Some(ocr) = &ocr {
+                    ocr.rest();
+                }
                 sigil_overlay_win::trim_memory();
                 trimmed = true;
             }

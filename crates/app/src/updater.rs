@@ -1,7 +1,8 @@
 //! Self-update and start-with-Windows.
 //!
 //! Every push to main is built by GitHub Actions (`.github/workflows/release.yml`) and published
-//! as a GitHub release `build-<version>` holding `sigil.exe` and `latest.json`
+//! as a GitHub release `build-<version>` holding `sigil.exe` and `latest.json`, and for Linux
+//! `sigil-linux-x86_64` and `latest-linux.json`
 //! (`{version, sha256, size, published_at, commit, notes}`). Release files are public, so no token
 //! is ever shipped.
 //! The app asks for `latest.json` at startup and every 30 minutes (one conditional request, ETag),
@@ -26,6 +27,11 @@ pub const BUILD: &str = match option_env!("SIGIL_BUILD") {
 
 /// The releases of the public repository; `SIGIL_UPDATE_URL` overrides it (for testing).
 const DEFAULT_BASE: &str = "https://github.com/DemOnJR/sigil/releases";
+/// What this system's build is called in a release, and the file that describes it.
+const ASSET: &str = if cfg!(target_os = "linux") { "sigil-linux-x86_64" } else { "sigil.exe" };
+const LATEST: &str = if cfg!(target_os = "linux") { "latest-linux.json" } else { "latest.json" };
+/// How a program of this system begins.
+const MAGIC: &[u8] = if cfg!(target_os = "linux") { b"\x7fELF" } else { b"MZ" };
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 /// The new exe may take this long on a slow or busy link, as long as it keeps coming.
@@ -196,7 +202,7 @@ async fn cycle(
     latest: &mut Option<Latest>,
     manual: bool,
 ) -> anyhow::Result<Outcome> {
-    let url = format!("{base}/latest/download/latest.json");
+    let url = format!("{base}/latest/download/{LATEST}");
     let mut req = client.get(&url);
     if let (Some(tag), true) = (etag.as_deref(), latest.is_some()) {
         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -204,6 +210,10 @@ async fn cycle(
     let resp = req.send().await?;
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         tracing::info!("updater: latest.json not modified");
+    } else if cfg!(target_os = "linux") && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // No Linux build has succeeded yet: a later check finds it.
+        tracing::info!("updater: the newest release has no Linux build yet");
+        return Ok(Outcome::Nothing);
     } else {
         let resp = resp.error_for_status()?;
         let tag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -232,7 +242,7 @@ async fn cycle(
     set_status(Status::Downloading);
     // The exe gets the name it is installed from only after it has been verified.
     let part = sibling(&std::env::current_exe()?, ".part");
-    let url = format!("{base}/download/build-{}/sigil.exe", remote.version);
+    let url = format!("{base}/download/build-{}/{ASSET}", remote.version);
     let fetched = async {
         download(client, &url, &part, &remote).await?;
         std::fs::rename(&part, &target)?;
@@ -279,9 +289,11 @@ async fn download(client: &reqwest::Client, url: &str, target: &Path, expect: &L
     anyhow::ensure!(written == expect.size, "size mismatch: got {written}, expected {}", expect.size);
     let digest = hex(&hasher.finalize());
     anyhow::ensure!(digest.eq_ignore_ascii_case(&expect.sha256), "sha256 mismatch: got {digest}");
-    let mut magic = [0u8; 2];
+    let mut magic = [0u8; MAGIC.len()];
     std::io::Read::read_exact(&mut std::fs::File::open(target)?, &mut magic)?;
-    anyhow::ensure!(&magic == b"MZ", "not a Windows executable");
+    anyhow::ensure!(magic == MAGIC, "not a program for this system");
+    #[cfg(unix)]
+    std::fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     tracing::info!(%digest, "updater: download verified");
     Ok(())
 }
@@ -339,10 +351,11 @@ pub fn clean_leftovers() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// One instance at a time, and Start with Windows (HKCU\...\Run).
+// One instance at a time, and Start with Windows (HKCU\...\Run; on Linux
+// an entry in ~/.config/autostart).
 
 #[cfg(windows)]
-mod win {
+mod system {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
@@ -461,8 +474,80 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
-mod win {
+#[cfg(target_os = "linux")]
+mod system {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// Whoever listens here is the one Sigil of this user. The name lives in the kernel, not on
+    /// the disk: it is gone with the process, however that ends.
+    static LISTENER: Mutex<Option<UnixListener>> = Mutex::new(None);
+
+    fn address() -> std::io::Result<SocketAddr> {
+        use std::os::unix::fs::MetadataExt;
+        let user = std::fs::metadata("/proc/self")?.uid();
+        SocketAddr::from_abstract_name(format!("sigil-overlay-{user}"))
+    }
+
+    pub fn single_instance(wait: bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if wait { 20 } else { 0 });
+        loop {
+            match address().and_then(|a| UnixListener::bind_addr(&a)) {
+                Ok(listener) => {
+                    *LISTENER.lock().unwrap() = Some(listener);
+                    return true;
+                }
+                // Whatever else went wrong is no other Sigil.
+                Err(err) if err.kind() != std::io::ErrorKind::AddrInUse => return true,
+                Err(_) if std::time::Instant::now() >= deadline => return false,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        }
+    }
+
+    pub fn ask_open_settings() {
+        address().and_then(|a| UnixStream::connect_addr(&a)).ok();
+    }
+
+    /// Being called is the whole message.
+    pub fn on_open_settings(open: impl Fn() + Send + 'static) {
+        let Some(listener) = LISTENER.lock().unwrap().take() else { return };
+        std::thread::Builder::new()
+            .name("sigil-open-settings".into())
+            .stack_size(128 << 10)
+            .spawn(move || {
+                while listener.accept().is_ok() {
+                    open();
+                }
+            })
+            .ok();
+    }
+
+    fn entry() -> Option<PathBuf> {
+        Some(directories::BaseDirs::new()?.config_dir().join("autostart/sigil.desktop"))
+    }
+
+    pub fn autostart_get() -> Option<String> {
+        let text = std::fs::read_to_string(entry()?).ok()?;
+        text.lines().find_map(|line| line.strip_prefix("Exec=")).map(str::to_owned)
+    }
+
+    pub fn autostart_set(command: Option<&str>) -> bool {
+        let Some(entry) = entry() else { return false };
+        match command {
+            Some(command) => {
+                let text = format!("[Desktop Entry]\nType=Application\nName=Sigil POE2 Overlay\nExec={command}\nIcon=sigil\nX-GNOME-Autostart-enabled=true\n");
+                entry.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && std::fs::write(&entry, text).is_ok()
+            }
+            None => std::fs::remove_file(&entry).map_or_else(|err| err.kind() == std::io::ErrorKind::NotFound, |()| true),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod system {
     pub fn single_instance(_: bool) -> bool {
         true
     }
@@ -478,28 +563,31 @@ mod win {
 
 /// Ask the Sigil that is already running to show its settings (a second start does this).
 pub fn ask_open_settings() {
-    win::ask_open_settings();
+    system::ask_open_settings();
 }
 
 /// Call `open` each time another start of Sigil asks for the settings.
 pub fn on_open_settings(open: impl Fn() + Send + 'static) {
-    win::on_open_settings(open);
+    system::on_open_settings(open);
 }
 
 /// Take the single-instance lock; false = another Sigil is running, so this one should exit.
 /// A process started by the updater waits for the old one to go.
 pub fn single_instance() -> bool {
-    win::single_instance(std::env::var_os("SIGIL_RESTARTED").is_some())
+    system::single_instance(std::env::var_os("SIGIL_RESTARTED").is_some())
 }
 
 fn run_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "linux")]
+    return Some(crate::startmenu::quoted(&exe));
+    #[cfg(not(target_os = "linux"))]
     Some(format!("\"{}\"", exe.display()))
 }
 
 /// Add or remove the Run entry.
 pub fn set_autostart(on: bool) {
-    let ok = if on { run_command().is_some_and(|cmd| win::autostart_set(Some(&cmd))) } else { win::autostart_set(None) };
+    let ok = if on { run_command().is_some_and(|cmd| system::autostart_set(Some(&cmd))) } else { system::autostart_set(None) };
     tracing::info!(on, ok, "start with Windows");
 }
 
@@ -510,8 +598,8 @@ pub fn sync_autostart(wanted: bool) {
         return;
     }
     let Some(cmd) = run_command() else { return };
-    if win::autostart_get().as_deref() != Some(cmd.as_str()) {
-        let ok = win::autostart_set(Some(&cmd));
+    if system::autostart_get().as_deref() != Some(cmd.as_str()) {
+        let ok = system::autostart_set(Some(&cmd));
         tracing::info!(%cmd, ok, "start with Windows: entry written");
     }
 }

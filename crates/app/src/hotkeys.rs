@@ -67,7 +67,7 @@ impl Global for Hotkeys {}
 
 impl Hotkeys {
     /// `on_press` gets the number of a shortcut (see `action`) each time it is pressed.
-    pub fn new(on_press: impl Fn(u32) + 'static) -> Self {
+    pub fn new(on_press: impl Fn(u32) + Send + Sync + 'static) -> Self {
         Self {
             keys: Keys::new(on_press).expect("a window for the shortcuts"),
             wanted: Vec::new(),

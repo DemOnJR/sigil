@@ -11,12 +11,38 @@ Free and open source (MIT). Website: <https://poe2.pbcv.dev>
 
 ## Install
 
-Download `sigil.exe` from the [latest release](https://github.com/DemOnJR/sigil/releases/latest) and run it.
+**Windows:** download [`sigil.exe`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil.exe) and run it.
+
+**Linux:** download [`sigil-linux-x86_64`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil-linux-x86_64),
+allow it to run (file properties, or `chmod +x`), and start it. See [Linux](#linux) for what it needs.
+
 Sigil lives in the tray; its settings open from the tray icon. Run the game in **Windowed Fullscreen**.
 
 Sigil updates itself: it checks the latest release at startup and every 30 minutes, verifies the
 download (size and SHA-256) and restarts when no price popup is open. Both this and
-"Start with Windows" are switches in Settings.
+"Start with Windows" ("Start when you sign in" on Linux) are switches in Settings.
+
+## Linux
+
+One file for 64-bit PCs, no installer:
+
+```sh
+curl -LO https://github.com/DemOnJR/sigil/releases/latest/download/sigil-linux-x86_64
+chmod +x sigil-linux-x86_64
+./sigil-linux-x86_64
+```
+
+- **The game** runs through Steam's Proton (or Wine) as an X11 window, on an X11 desktop or on Wayland with
+  XWayland, which is what Proton does by default. Proton's own Wayland mode (`PROTON_ENABLE_WAYLAND=1`)
+  gives other programs no way to see the game, so Sigil doesn't work with it.
+- **The system** has glibc 2.35 or newer (any distribution since 2022), a Vulkan or OpenGL driver, and
+  `libxkbcommon-x11`, which desktops usually have.
+- **Prices on items in lists and tooltips** need Tesseract to read the names on screen; without it the rest
+  still works. Ubuntu and Debian: `sudo apt install tesseract-ocr`. Fedora: `sudo dnf install tesseract`.
+  Arch: `sudo pacman -S tesseract tesseract-data-eng`.
+- **The tray icon** needs a desktop that shows them. GNOME needs the AppIndicator extension (Ubuntu has it).
+  Without one, start Sigil from the app menu.
+- Tested on Ubuntu with GNOME on Wayland. Others should work; please report what doesn't.
 
 ## How it works
 
@@ -42,7 +68,7 @@ It never asks for your password or `POESESSID` cookie.
 
 | Crate | Role |
 |---|---|
-| `crates/app` | The overlay (`sigil.exe`): popup, settings, updater |
+| `crates/app` | The overlay: popup, settings, updater |
 | `crates/overlay-win` | The only game-facing code: window lookup, overlay styles, one input per key press |
 | `crates/item` | Item text parser |
 | `crates/proto` | Wire types, item ids, price tiers |
@@ -61,6 +87,15 @@ cargo run --release -p sigil
 
 A build made this way calls itself "local" and never replaces itself with a release.
 Settings are stored in `%APPDATA%\sigil\config\config.toml`.
+
+## Build (Linux)
+
+```sh
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+cargo run --release -p sigil
+```
+
+Settings are stored in `~/.config/sigil/config.toml`.
 
 ## Tests
 

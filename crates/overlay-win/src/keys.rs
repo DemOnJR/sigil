@@ -41,7 +41,7 @@ mod imp {
     impl Keys {
         /// `on_press` gets the id of a shortcut when it is pressed: once, however long the
         /// keys are held.
-        pub fn new(on_press: impl Fn(u32) + 'static) -> Option<Self> {
+        pub fn new(on_press: impl Fn(u32) + Send + Sync + 'static) -> Option<Self> {
             let on_press: Box<OnPress> = Box::new(Box::new(on_press));
             let class = windows_sys::core::w!("SigilKeys");
             // SAFETY: a window class and a message-only window of our own, made on the calling
@@ -117,12 +117,43 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux::Keys;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::Shortcut;
+    use crate::x11::Grabs;
+
+    /// The shortcuts held for Sigil. Without an X server there is no game either, and none is
+    /// ever pressed.
+    pub struct Keys(Option<Grabs>);
+
+    impl Keys {
+        /// `on_press` gets the id of a shortcut when it is pressed: once, however long the
+        /// keys are held.
+        pub fn new(on_press: impl Fn(u32) + Send + Sync + 'static) -> Option<Self> {
+            Some(Self(Grabs::new(on_press)))
+        }
+
+        pub fn hold(&self, id: u32, shortcut: Shortcut) -> std::io::Result<()> {
+            self.0.as_ref().map_or(Ok(()), |grabs| grabs.hold(id, shortcut))
+        }
+
+        pub fn give_back(&self, id: u32) {
+            if let Some(grabs) = &self.0 {
+                grabs.give_back(id);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Keys;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Keys {
-    pub fn new(_: impl Fn(u32) + 'static) -> Option<Self> {
+    pub fn new(_: impl Fn(u32) + Send + Sync + 'static) -> Option<Self> {
         Some(Self)
     }
     pub fn hold(&self, _: u32, _: Shortcut) -> std::io::Result<()> {

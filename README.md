@@ -1,7 +1,10 @@
-# Sigil
+# Sigil: PoE2 overlay for Windows and Linux
 
-A fast, clean price overlay for **Path of Exile 2**, written in Rust with [GPUI](https://gpui.rs).
+A fast, clean **price check overlay for Path of Exile 2** on **Windows** and **Linux** (Steam Proton, X11 and
+Wayland): press Alt+E over an item for its price, and see prices on the items in your inventory and stash.
+Written in Rust with [GPUI](https://gpui.rs): one small native program, no Electron, no Overwolf.
 Free and open source (MIT). Website: <https://poe2.pbcv.dev>
+([PoE2 overlay for Windows](https://poe2.pbcv.dev/windows), [PoE2 overlay for Linux](https://poe2.pbcv.dev/linux))
 
 > This product isn't affiliated with or endorsed by Grinding Gear Games.
 

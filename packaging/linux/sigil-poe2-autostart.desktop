@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sigil POE2 Overlay
+Comment=Price overlay for Path of Exile 2
+Exec="/usr/bin/sigil-poe2"
+TryExec=/usr/bin/sigil-poe2
+Icon=sigil-poe2
+X-GNOME-Autostart-enabled=true

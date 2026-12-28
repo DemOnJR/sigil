@@ -25,6 +25,15 @@ const MUTED: u32 = 0xa1a1aa;
 const ACCENT: u32 = 0xf2c14e;
 const DANGER: u32 = 0xe5484d;
 
+/// How far the player is with "Uninstall Sigil".
+#[derive(Clone, Copy, PartialEq)]
+enum Uninstall {
+    No,
+    /// Pressed once: asked whether they are sure.
+    Asked,
+    Working,
+}
+
 pub struct SettingsView {
     focus: FocusHandle,
     recording: Option<Action>,
@@ -32,6 +41,9 @@ pub struct SettingsView {
     services: Services,
     league_open: bool,
     status_open: bool,
+    uninstall: Uninstall,
+    /// Why Sigil is still there after "Remove everything".
+    uninstall_failed: Option<SharedString>,
     section: Section,
     /// Where the page on the right is scrolled to.
     scroll: gpui::ScrollHandle,
@@ -97,6 +109,8 @@ pub fn open(
         is_minimizable: true,
         // No Windows title bar: the app's own header carries the name and the window buttons.
         titlebar: Some(gpui::TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
+        // Which menu entry the window belongs to, for its icon in the dock.
+        app_id: cfg!(target_os = "linux").then(|| "sigil-poe2".to_owned()),
         window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
         ..Default::default()
     };
@@ -133,6 +147,8 @@ pub fn open(
                 focus,
                 recording: None,
                 notice: None,
+                uninstall: Uninstall::No,
+                uninstall_failed: None,
                 services,
                 league_open: false,
                 status_open: false,
@@ -708,7 +724,64 @@ impl SettingsView {
         rows
     }
 
-    fn about(&mut self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// "Uninstall Sigil": asks once more, then removes everything.
+    fn uninstall_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let button = |id: &'static str, text: &'static str, color: u32| {
+            div()
+                .id(id)
+                .px_3()
+                .py(px(6.))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(BG))
+                .text_sm()
+                .text_color(rgb(color))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(MUTED)))
+                .child(text)
+        };
+        let to = |state: Uninstall| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.uninstall = state;
+                this.uninstall_failed = None;
+                cx.notify();
+            })
+        };
+        match self.uninstall {
+            Uninstall::No => Self::row(
+                "Uninstall Sigil",
+                self.uninstall_failed.clone().unwrap_or("Removes the program, its settings and every other file of it.".into()),
+                button("uninstall", "Uninstall", TEXT).on_click(to(Uninstall::Asked)),
+            )
+            .when(self.uninstall_failed.is_some(), |row| row.text_color(rgb(DANGER))),
+            Uninstall::Asked => Self::row(
+                "Uninstall Sigil?",
+                "Your settings go too. This can't be undone.",
+                div().flex().flex_none().gap_2().child(button("uninstall-no", "Keep it", TEXT).on_click(to(Uninstall::No))).child(
+                    button("uninstall-yes", "Remove everything", DANGER).on_click(cx.listener(|this, _, _, cx| {
+                        this.uninstall = Uninstall::Working;
+                        cx.notify();
+                        // Comes back only when it did not work, or the password was not given.
+                        let work = cx.background_executor().spawn(async { crate::uninstall::run().to_string() });
+                        cx.spawn(async move |this, cx| {
+                            let err = work.await;
+                            this.update(cx, |this, cx| {
+                                this.uninstall = Uninstall::No;
+                                this.uninstall_failed = Some(format!("Not removed: {err}").into());
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })),
+                ),
+            ),
+            Uninstall::Working => Self::row("Uninstall Sigil", "Removing…", div()),
+        }
+    }
+
+    fn about(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let link = |id: &'static str, text: &'static str, url: &'static str| {
             div()
                 .id(id)
@@ -740,6 +813,7 @@ impl SettingsView {
             )
             .into_any_element(),
             Self::row("Settings file", config_path.display().to_string(), div()).into_any_element(),
+            self.uninstall_row(cx).into_any_element(),
             div()
                 .px_4()
                 .py_3()

@@ -16,7 +16,10 @@ Free and open source (MIT). Website: <https://poe2.pbcv.dev>
 
 **Windows:** download [`sigil.exe`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil.exe) and run it.
 
-**Linux:** download [`sigil-linux-x86_64`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil-linux-x86_64),
+**Ubuntu, Debian, Mint, Pop!_OS:** download [`sigil-poe2.deb`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil-poe2.deb),
+open it and press Install. Then start Sigil once from the app menu.
+
+**Other Linux:** download [`sigil-linux-x86_64`](https://github.com/DemOnJR/sigil/releases/latest/download/sigil-linux-x86_64),
 allow it to run (file properties, or `chmod +x`), and start it. See [Linux](#linux) for what it needs.
 
 Sigil lives in the tray; its settings open from the tray icon. Run the game in **Windowed Fullscreen**.
@@ -25,9 +28,25 @@ Sigil updates itself: it checks the latest release at startup and every 30 minut
 download (size and SHA-256) and restarts when no price popup is open. Both this and
 "Start with Windows" ("Start when you sign in" on Linux) are switches in Settings.
 
+To remove it, press **Uninstall** in Settings, About. It takes away the program, its settings and every
+other file Sigil made.
+
 ## Linux
 
-One file for 64-bit PCs, no installer:
+**The package** (`sigil-poe2.deb`, 64-bit, Ubuntu 22.04 or Debian 12 and newer) adds Sigil to the app menu,
+puts a shortcut on the desktop, starts it when you sign in and installs what it needs. In a terminal:
+
+```sh
+curl -LO https://github.com/DemOnJR/sigil/releases/latest/download/sigil-poe2.deb
+sudo apt install ./sigil-poe2.deb
+```
+
+It is called `sigil-poe2` because Debian's `sigil` is an e-book editor. Updates need no password: Sigil keeps
+newer builds in `~/.local/share/sigil-poe2`. Removed with apt instead of its own Uninstall button, Sigil
+leaves your settings in `~/.config/sigil`.
+
+**The single file** is for every other distribution. It adds itself to the app menu and starts when you
+sign in, from wherever you keep it:
 
 ```sh
 curl -LO https://github.com/DemOnJR/sigil/releases/latest/download/sigil-linux-x86_64

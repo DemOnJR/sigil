@@ -121,7 +121,7 @@ struct Latest {
 }
 
 /// The time part of a version (`abc1234-202612171530` → 202612171530), to never go backwards.
-fn stamp(version: &str) -> Option<u64> {
+pub fn stamp(version: &str) -> Option<u64> {
     version.rsplit('-').next()?.parse().ok()
 }
 
@@ -235,13 +235,16 @@ async fn cycle(
         !remote.version.is_empty() && remote.version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
         "unexpected version string"
     );
-    let target = staged_path()?;
+    let target = staged_path(&remote.version)?;
     if STAGED.lock().unwrap().as_deref() == Some(remote.version.as_str()) && target.exists() {
         return Ok(Outcome::Waiting);
     }
     set_status(Status::Downloading);
     // The exe gets the name it is installed from only after it has been verified.
-    let part = sibling(&std::env::current_exe()?, ".part");
+    let part = target.with_extension("part");
+    if let Some(folder) = target.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
     let url = format!("{base}/download/build-{}/{ASSET}", remote.version);
     let fetched = async {
         download(client, &url, &part, &remote).await?;
@@ -257,7 +260,12 @@ async fn cycle(
     Ok(Outcome::Ready(target))
 }
 
-fn staged_path() -> anyhow::Result<PathBuf> {
+fn staged_path(version: &str) -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(program) = crate::package::place_for(version) {
+        return Ok(sibling(&program, ".new"));
+    }
+    let _ = version;
     let exe = std::env::current_exe()?;
     Ok(sibling(&exe, ".new"))
 }
@@ -305,6 +313,19 @@ fn hex(bytes: &[u8]) -> String {
 /// Swap the verified exe in, start it with the same arguments and return; the caller then exits.
 /// On failure the old exe is back in place.
 pub fn install(staged: &Path) -> anyhow::Result<()> {
+    // From a package: the new build gets a place of its own, and there is nothing to swap.
+    #[cfg(target_os = "linux")]
+    if crate::package::program().is_some() {
+        let program = staged.with_extension("");
+        tracing::info!(program = %program.display(), "updater: installing");
+        std::fs::rename(staged, &program)?;
+        if let Err(err) = start_new(&program) {
+            std::fs::remove_file(&program).ok();
+            anyhow::bail!("could not start the new build: {err}");
+        }
+        tracing::info!("updater: new build started, exiting");
+        return Ok(());
+    }
     let exe = std::env::current_exe()?;
     let old = sibling(&exe, ".old");
     tracing::info!(exe = %exe.display(), "updater: installing");
@@ -314,11 +335,7 @@ pub fn install(staged: &Path) -> anyhow::Result<()> {
         std::fs::rename(&old, &exe).ok();
         anyhow::bail!("could not move the new exe into place: {err}");
     }
-    let spawned = std::process::Command::new(&exe)
-        .args(std::env::args_os().skip(1))
-        .env("SIGIL_RESTARTED", "1")
-        .spawn();
-    if let Err(err) = spawned {
+    if let Err(err) = start_new(&exe) {
         // Put the working build back.
         std::fs::remove_file(&exe).ok();
         std::fs::rename(&old, &exe).ok();
@@ -326,6 +343,10 @@ pub fn install(staged: &Path) -> anyhow::Result<()> {
     }
     tracing::info!("updater: new build started, exiting");
     Ok(())
+}
+
+fn start_new(exe: &Path) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("SIGIL_RESTARTED", "1").spawn()
 }
 
 /// Called after a failed [`install`] so the settings window shows why.
@@ -338,6 +359,10 @@ pub fn install_failed(err: &anyhow::Error) {
 
 /// First thing at startup: the leftovers of an update.
 pub fn clean_leftovers() {
+    #[cfg(target_os = "linux")]
+    if crate::package::program().is_some() {
+        return crate::package::clean();
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     for suffix in [".old", ".new", ".part"] {
         let path = sibling(&exe, suffix);
@@ -481,6 +506,8 @@ mod system {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
+    use crate::package::{NAME, program};
+
     /// Whoever listens here is the one Sigil of this user. The name lives in the kernel, not on
     /// the disk: it is gone with the process, however that ends.
     static LISTENER: Mutex<Option<UnixListener>> = Mutex::new(None);
@@ -526,22 +553,34 @@ mod system {
     }
 
     fn entry() -> Option<PathBuf> {
-        Some(directories::BaseDirs::new()?.config_dir().join("autostart/sigil.desktop"))
+        Some(directories::BaseDirs::new()?.config_dir().join(format!("autostart/{NAME}.desktop")))
     }
 
     pub fn autostart_get() -> Option<String> {
-        let text = std::fs::read_to_string(entry()?).ok()?;
+        let text = std::fs::read_to_string(entry()?);
+        if let (Some(program), Err(_)) = (program(), &text) {
+            // The package's own entry starts it.
+            return Some(crate::startmenu::quoted(program));
+        }
+        let text = text.ok()?;
         text.lines().find_map(|line| line.strip_prefix("Exec=")).map(str::to_owned)
     }
 
     pub fn autostart_set(command: Option<&str>) -> bool {
         let Some(entry) = entry() else { return false };
+        let remove = || std::fs::remove_file(&entry).map_or_else(|err| err.kind() == std::io::ErrorKind::NotFound, |()| true);
         match command {
+            Some(_) if program().is_some() => remove(),
             Some(command) => {
-                let text = format!("[Desktop Entry]\nType=Application\nName=Sigil POE2 Overlay\nExec={command}\nIcon=sigil\nX-GNOME-Autostart-enabled=true\n");
+                let text = format!("[Desktop Entry]\nType=Application\nName=Sigil POE2 Overlay\nExec={command}\nIcon={NAME}\nX-GNOME-Autostart-enabled=true\n");
                 entry.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && std::fs::write(&entry, text).is_ok()
             }
-            None => std::fs::remove_file(&entry).map_or_else(|err| err.kind() == std::io::ErrorKind::NotFound, |()| true),
+            // The package starts Sigil for everyone: this file in its place says not for this user.
+            None if program().is_some() => {
+                let text = "[Desktop Entry]\nType=Application\nName=Sigil POE2 Overlay\nHidden=true\n";
+                entry.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && std::fs::write(&entry, text).is_ok()
+            }
+            None => remove(),
         }
     }
 }
@@ -579,6 +618,8 @@ pub fn single_instance() -> bool {
 
 fn run_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "linux")]
+    let exe = crate::package::program().map_or(exe, Path::to_owned);
     #[cfg(target_os = "linux")]
     return Some(crate::startmenu::quoted(&exe));
     #[cfg(not(target_os = "linux"))]

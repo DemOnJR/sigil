@@ -12,6 +12,8 @@ mod hotkeys;
 mod icon;
 mod labels;
 mod overlay;
+#[cfg(target_os = "linux")]
+mod package;
 mod panel;
 mod ratebar;
 mod settings;
@@ -21,6 +23,7 @@ mod tray;
 mod upgrade;
 mod keywords;
 mod worth;
+mod uninstall;
 mod updater;
 
 use std::future::Future;
@@ -376,6 +379,13 @@ pub fn ui_font() -> gpui::SharedString {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        if uninstall::finish() {
+            return;
+        }
+        package::hand_over();
+    }
     // Tesseract would otherwise read with several threads at once, which the game needs more.
     #[cfg(target_os = "linux")]
     if std::env::var_os("OMP_THREAD_LIMIT").is_none() {

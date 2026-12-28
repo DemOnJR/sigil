@@ -1,4 +1,5 @@
-# Every push to main builds sigil.exe and sigil-linux-x86_64 and publishes both as the release
+# Every push to main builds sigil.exe, sigil-linux-x86_64 and sigil-poe2.deb (the same Linux program, to
+# install) and publishes them as the release
 # `build-<version>`, where <version> = <git short sha>-<UTC yyyymmddHHMM> (embedded in the program as
 # SIGIL_BUILD). The app's updater reads releases/latest/download/latest.json (latest-linux.json on Linux)
 # and downloads its file from the release that names. A pull request only builds and tests.
@@ -7,9 +8,9 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
+    paths: ['crates/**', 'packaging/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
   pull_request:
-    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
+    paths: ['crates/**', 'packaging/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
@@ -75,10 +76,24 @@ jobs:
           cargo build --release -p sigil --locked
           cp target/release/sigil sigil-linux-x86_64
           ldd sigil-linux-x86_64
+      - name: Build sigil-poe2.deb
+        env:
+          SIGIL_BUILD: ${{ needs.version.outputs.version }}
+        run: packaging/linux/build-deb.sh sigil-linux-x86_64 "$SIGIL_BUILD" sigil-poe2.deb
+      - name: Install and remove sigil-poe2.deb
+        run: |
+          apt-get install -y --no-install-recommends ./sigil-poe2.deb
+          if ldd /usr/bin/sigil-poe2 | grep 'not found'; then exit 1; fi
+          dpkg -L sigil-poe2 | while read -r f; do [ -d "$f" ] || echo "$f"; done | tee installed.txt
+          [ "$(wc -l < installed.txt)" -ge 4 ]
+          dpkg --purge sigil-poe2
+          while read -r f; do [ ! -e "$f" ]; done < installed.txt
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: sigil-linux-x86_64
+          path: |
+            sigil-linux-x86_64
+            sigil-poe2.deb
           if-no-files-found: error
           retention-days: 7
 
@@ -126,10 +141,10 @@ jobs:
           files="sigil.exe latest.json"
           if [ -f sigil-linux-x86_64 ]; then
             about sigil-linux-x86_64 > latest-linux.json
-            files="$files sigil-linux-x86_64 latest-linux.json"
-          elif gh release download --repo "$GITHUB_REPOSITORY" --pattern sigil-linux-x86_64 --pattern latest-linux.json; then
+            files="$files sigil-linux-x86_64 latest-linux.json sigil-poe2.deb"
+          elif gh release download --repo "$GITHUB_REPOSITORY" --pattern sigil-linux-x86_64 --pattern latest-linux.json --pattern sigil-poe2.deb; then
             # It keeps the version it was built as: with a newer one the app would update to itself for ever.
-            files="$files sigil-linux-x86_64 latest-linux.json"
+            files="$files $(ls sigil-linux-x86_64 latest-linux.json sigil-poe2.deb 2>/dev/null | xargs)"
           fi
           cat latest*.json
           sed 's/^/- /' notes.txt > body.md

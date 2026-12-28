@@ -1,0 +1,6 @@
+#!/bin/sh
+# Removed: stop the running Sigil. On an upgrade it stays, and the new one starts next time.
+set -e
+if [ "$1" = remove ]; then
+    pkill -x sigil-poe2 || true
+fi

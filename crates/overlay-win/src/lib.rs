@@ -14,6 +14,8 @@
 
 #[cfg(windows)]
 mod clipboard;
+#[cfg(target_os = "linux")]
+mod x11;
 pub mod dib;
 #[cfg(windows)]
 mod input;
@@ -22,6 +24,7 @@ pub mod ocr;
 pub mod surface;
 pub mod text;
 
+#[cfg(windows)]
 use dib::Dib;
 #[cfg(windows)]
 pub use input::{Input, set_alt_click_enabled, watch_input};
@@ -41,10 +44,13 @@ pub struct Frame {
     pub bgra: Pixels,
 }
 
-/// The bytes of a [`Frame`]: the memory Windows drew the capture into, read where it is, or a
+/// The bytes of a [`Frame`]: the memory the system drew the capture into, read where it is, or a
 /// list (a saved picture).
 pub enum Pixels {
+    #[cfg(windows)]
     Captured(Dib),
+    #[cfg(target_os = "linux")]
+    Shared(x11::shm::Shared),
     List(Vec<u8>),
 }
 
@@ -53,7 +59,10 @@ impl std::ops::Deref for Pixels {
 
     fn deref(&self) -> &[u8] {
         match self {
+            #[cfg(windows)]
             Pixels::Captured(dib) => dib.bytes(),
+            #[cfg(target_os = "linux")]
+            Pixels::Shared(shared) => shared.bytes(),
             Pixels::List(list) => list,
         }
     }
@@ -67,12 +76,17 @@ impl From<Vec<u8>> for Pixels {
 
 /// The memory of the last capture let go, kept for the next one: a picture is 8 MB at 1080p
 /// and one is taken about twice a second.
+#[cfg(windows)]
 static SPARE: std::sync::Mutex<Option<Dib>> = std::sync::Mutex::new(None);
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        if let Pixels::Captured(dib) = std::mem::replace(&mut self.bgra, Pixels::List(Vec::new())) {
-            *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dib);
+        match std::mem::replace(&mut self.bgra, Pixels::List(Vec::new())) {
+            #[cfg(windows)]
+            Pixels::Captured(dib) => *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dib),
+            #[cfg(target_os = "linux")]
+            Pixels::Shared(shared) => shared.give_back(),
+            Pixels::List(_) => {}
         }
     }
 }
@@ -86,10 +100,15 @@ fn memory_for(width: u32, height: u32) -> Option<Dib> {
 
 /// Let go of the memory kept for the next capture (the game went to the background).
 fn drop_spare_frame() {
-    *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(windows)]
+    {
+        *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    #[cfg(target_os = "linux")]
+    x11::shm::drop_spare();
 }
 
-/// A native window handle (`HWND` on Windows), as an integer so callers need no FFI types.
+/// A native window handle (`HWND` on Windows, the window's id on X11), as an integer so callers need no FFI types.
 pub type RawHwnd = isize;
 
 #[cfg(windows)]
@@ -565,9 +584,9 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
-    //! Non-Windows stubs so the workspace builds (and the server/tests run) everywhere.
+    //! Stubs for other systems so the workspace builds (and the server/tests run) everywhere.
     use super::{RawHwnd, Rect};
     pub fn game_window() -> Option<RawHwnd> { None }
     pub fn is_game_foreground() -> bool { false }
@@ -604,6 +623,14 @@ mod imp {
     pub fn watch_input(_: impl Fn(Input) + Send + Sync + 'static) {}
 }
 
+#[cfg(target_os = "linux")]
+pub use x11::{
+    Input, alt_down, capture_game, chat_command, close_window, copy_hovered_item, cursor_pos, drag_window, escape_down, focus_window,
+    foreground_window, game_rect, game_rect_of, game_scale, game_window, hide_window, is_game_foreground, move_window, own_foreground_title,
+    raise_overlay, set_alt_click_enabled, set_capture_excluded, set_window_capture, style_overlay, track_drag, trim_memory, watch_input,
+    window_capture_supported,
+};
+#[cfg(not(target_os = "linux"))]
 pub use imp::*;
 
 /// A place for a window of this width from which it can still be dragged: its top edge

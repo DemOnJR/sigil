@@ -97,6 +97,7 @@ pub fn open(
         is_minimizable: true,
         // No Windows title bar: the app's own header carries the name and the window buttons.
         titlebar: Some(gpui::TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
+        window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Client),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -463,8 +464,8 @@ impl SettingsView {
         );
         rows.push(
             Self::row(
-                "Start with Windows",
-                "Starts Sigil in the tray when you sign in.",
+                if cfg!(windows) { "Start with Windows" } else { "Start when you sign in" },
+                "Starts Sigil in the tray, ready for the game.",
                 Self::toggle("start-windows", config.start_with_windows, cx, |c| c.start_with_windows = !c.start_with_windows),
             )
             .into_any_element(),
@@ -591,7 +592,7 @@ impl SettingsView {
 
     fn overlay(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let config = cx.global::<Settings>().0.clone();
-        vec![
+        let mut rows = vec![
             Self::row(
                 "Prices on items",
                 "Labels on items in your inventory, stash and the Ritual window. Applies after a restart.",
@@ -663,7 +664,12 @@ impl SettingsView {
                 }),
             )
             .into_any_element(),
-        ]
+        ];
+        // X11 has no way to keep a window out of captures, so there is nothing to switch.
+        if cfg!(target_os = "linux") {
+            rows.pop();
+        }
+        rows
     }
 
     fn shortcuts(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -943,7 +949,17 @@ impl Render for SettingsView {
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .font_family("Segoe Fluent Icons")
+                .when(cfg!(windows), |s| s.font_family("Segoe Fluent Icons"))
+                // Windows acts on these areas by itself, other systems do not.
+                .when(!cfg!(windows), |s| {
+                    s.on_click(move |_, window, cx| match area {
+                        gpui::WindowControlArea::Max => window.zoom_window(),
+                        _ => {
+                            reapply(cx);
+                            window.remove_window();
+                        }
+                    })
+                })
                 .text_size(px(10.))
                 .text_color(rgb(MUTED))
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)) } else { s.bg(rgb(SURFACE)).text_color(rgb(TEXT)) })
@@ -953,6 +969,8 @@ impl Render for SettingsView {
                 .window_control_area(area)
                 .child(glyph)
         };
+        // Minimise, maximise, restore, close.
+        let glyphs = if cfg!(windows) { ["\u{e921}", "\u{e922}", "\u{e923}", "\u{e8bb}"] } else { ["\u{2013}", "\u{25a1}", "\u{25a3}", "\u{00d7}"] };
         let controls = div()
             .flex()
             .items_center()
@@ -962,9 +980,9 @@ impl Render for SettingsView {
             // `on_window_should_close`, like the old title bar's button).
             // Sigil lives in the tray, not on the taskbar: minimising closes this window too, and
             // the tray icon opens it again.
-            .child(control("win-min", "\u{e921}", gpui::WindowControlArea::Close, false))
-            .child(control("win-max", if maximized { "\u{e923}" } else { "\u{e922}" }, gpui::WindowControlArea::Max, false))
-            .child(control("win-close", "\u{e8bb}", gpui::WindowControlArea::Close, true));
+            .child(control("win-min", glyphs[0], gpui::WindowControlArea::Close, false))
+            .child(control("win-max", if maximized { glyphs[2] } else { glyphs[1] }, gpui::WindowControlArea::Max, false))
+            .child(control("win-close", glyphs[3], gpui::WindowControlArea::Close, true));
         let rows = match section {
             Section::General => self.general(cx),
             Section::Trade => self.trade(cx),
@@ -1019,7 +1037,7 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .bg(rgb(BG))
-            .font_family("Segoe UI")
+            .font_family(crate::ui_font())
             .child(
                 div()
                     .flex()
@@ -1032,6 +1050,7 @@ impl Render for SettingsView {
                     .border_color(rgb(BORDER))
                     // The header is the window's title bar: drag it to move the window.
                     .window_control_area(gpui::WindowControlArea::Drag)
+                    .when(!cfg!(windows), |s| s.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move()))
                     .child(sigil_mark(22.))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("Sigil"))
                     .child(

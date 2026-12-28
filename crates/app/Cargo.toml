@@ -25,13 +25,21 @@ serde_json.workspace = true
 gpui = "0.3"
 gpui_platform = "0.3"
 raw-window-handle = "0.6"
-tray-icon = "0.25"
 toml = "0.9"
 png = "0.18"
 directories = "6"
 sha2 = "0.10"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Over the game Sigil's windows have to be X11 windows, as the game is one: on a Wayland desktop
+# only those can be put in a place on the screen. Without GPUI's Wayland side there is also less
+# to load.
+gpui_platform = { version = "0.3", features = ["x11"] }
+# The tray icon, spoken over D-Bus directly: no GTK in memory.
+ksni = "0.4"
+
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.25"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security"] }
 # The Start menu shortcut is written through the shell's COM interface, and a graphics device is
 # held ready for the price popup (the same crate and features GPUI uses).

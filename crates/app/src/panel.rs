@@ -3691,6 +3691,7 @@ impl Render for Panel {
             .size_full()
             .rounded_xl()
             .overflow_hidden()
+            .when(cfg!(target_os = "linux"), |s| s.font_family(crate::ui_font()))
             .text_sm()
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)

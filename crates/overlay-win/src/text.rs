@@ -265,7 +265,124 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use crate::dib::Canvas;
+    use ab_glyph::{Font as _, FontRef, GlyphId, PxScale, ScaleFont as _, point};
+
+    /// What stands in for a font of Windows, by how wide and heavy its letters are.
+    const LIKE_IT: [&str; 11] = [
+        "Selawik", "Open Sans", "Noto Sans", "Adwaita Sans", "Inter", "Ubuntu Sans", "Ubuntu", "Cantarell", "Roboto", "DejaVu Sans", "Liberation Sans",
+    ];
+    /// The same for signs (triangles).
+    const SIGNS: [&str; 4] = ["Noto Sans Symbols2", "Noto Sans Symbols 2", "DejaVu Sans", "Noto Sans Math"];
+
+    /// The name of the family used in place of `family`: itself when it is installed.
+    pub fn family_for(family: &str) -> Option<String> {
+        find(family).map(|(name, _, _)| name)
+    }
+
+    /// The family's name, and its regular font: the file and its place in it.
+    fn find(family: &str) -> Option<(String, std::path::PathBuf, u32)> {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        let named = |name: &str| {
+            let id = fonts.query(&fontdb::Query { families: &[fontdb::Family::Name(name)], ..Default::default() })?;
+            let face = fonts.face(id)?;
+            match &face.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => Some((name.to_owned(), path.clone(), face.index)),
+                fontdb::Source::Binary(_) => None,
+            }
+        };
+        let others = if family.ends_with("Symbol") { &SIGNS[..] } else { &LIKE_IT[..] };
+        named(family).or_else(|| others.iter().find_map(|name| named(name)))
+    }
+
+    /// A font of this system in its regular weight. Sizes are in pixels per em.
+    pub struct Font(FontRef<'static>);
+
+    impl Font {
+        /// `family`, or the installed one most like it. `None` when there is none at all.
+        pub fn new(family: &str) -> Option<Self> {
+            let (_, path, index) = find(family)?;
+            // SAFETY: a font file of the system, which its package replaces and never rewrites
+            // in place. Only the parts that are drawn from are ever read into memory.
+            let file = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()?;
+            // Used for as long as the program runs.
+            let bytes: &'static memmap2::Mmap = Box::leak(Box::new(file));
+            FontRef::try_from_slice_and_index(bytes, index).ok().map(Self)
+        }
+
+        /// ab_glyph measures a font by its height from ascent to descent, not by its em.
+        fn scale(&self, size: f32) -> PxScale {
+            let em = self.0.units_per_em().unwrap_or(1000.0);
+            PxScale::from(size * self.0.height_unscaled() / em)
+        }
+
+        pub fn ascent(&self, size: f32) -> f32 {
+            self.0.as_scaled(self.scale(size)).ascent()
+        }
+
+        pub fn descent(&self, size: f32) -> f32 {
+            -self.0.as_scaled(self.scale(size)).descent()
+        }
+
+        /// Each glyph with its distance from the start of the line, and the line's width.
+        fn layout(&self, text: &str, size: f32) -> (Vec<(GlyphId, f32)>, f32) {
+            let font = self.0.as_scaled(self.scale(size));
+            let (mut at, mut before) = (0.0, None);
+            let mut glyphs = Vec::new();
+            for glyph in text.chars().map(|c| font.glyph_id(c)) {
+                at += before.map_or(0.0, |b| font.kern(b, glyph));
+                glyphs.push((glyph, at));
+                at += font.h_advance(glyph);
+                before = Some(glyph);
+            }
+            (glyphs, at)
+        }
+
+        pub fn width(&self, text: &str, size: f32) -> f32 {
+            self.layout(text, size).1
+        }
+
+        /// Draw `text` in `color` (`0xRRGGBB`), starting at `x` on the given baseline.
+        pub fn draw(&self, canvas: &mut Canvas, x: f32, baseline: f32, text: &str, size: f32, color: u32) {
+            let scale = self.scale(size);
+            for (glyph, pen) in self.layout(text, size).0 {
+                // Quarter pixels across, whole pixels down, as GPUI places its letters.
+                let across = ((x + pen) * 4.0).round() / 4.0;
+                let Some(shape) = self.0.outline_glyph(glyph.with_scale_and_position(scale, point(across, baseline.round()))) else { continue };
+                let from = shape.px_bounds().min;
+                shape.draw(|dx, dy, level| {
+                    // A little more solid than it is: light letters on dark look thin otherwise.
+                    let solid = level.clamp(0.0, 1.0).powf(0.8);
+                    canvas.dab(from.x as i32 + dx as i32, from.y as i32 + dy as i32, color, (solid * 255.0 + 0.5) as u8);
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn text_is_measured_and_drawn() {
+            // A bare build machine may have no fonts at all.
+            let Some(font) = Font::new("Segoe UI") else { return };
+            let one = font.width("1", 20.0);
+            assert!(one > 5.0 && one < 20.0, "{one}");
+            assert!(font.width("111", 20.0) > 2.0 * one);
+            assert_eq!(font.width("", 20.0), 0.0);
+            assert!((15.0..30.0).contains(&font.ascent(20.0)) && (2.0..12.0).contains(&font.descent(20.0)));
+            let mut canvas = Canvas::new(40, 30).unwrap();
+            font.draw(&mut canvas, 2.0, font.ascent(20.0), "8", 20.0, 0xffffff);
+            assert!(canvas.bytes().chunks_exact(4).any(|p| p[3] > 200));
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use crate::dib::Canvas;
 
@@ -294,3 +411,5 @@ mod imp {
 }
 
 pub use imp::Font;
+#[cfg(target_os = "linux")]
+pub use imp::family_for;

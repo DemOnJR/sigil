@@ -17,6 +17,7 @@ mod ratebar;
 mod settings;
 mod startmenu;
 mod tooltip;
+mod tray;
 mod upgrade;
 mod keywords;
 mod worth;
@@ -281,10 +282,12 @@ fn save_snapshot() -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Native handle of a GPUI window, for the Win32 overlay helpers.
+/// Native handle of a GPUI window, for the overlay helpers.
 pub fn hwnd(window: &gpui::Window) -> Option<sigil_overlay_win::RawHwnd> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get() as sigil_overlay_win::RawHwnd),
+        RawWindowHandle::Xlib(xlib) => Some(xlib.window as sigil_overlay_win::RawHwnd),
         _ => None,
     }
 }
@@ -362,15 +365,23 @@ enum Event {
     Quit,
 }
 
-/// The Sigil mark for the tray: the exe's own icon resource (the same picture as the exe and
-/// window icons), or the same mark drawn here if the resource can't be loaded.
-fn tray_icon_image() -> tray_icon::Icon {
-    tray_icon::Icon::from_resource(1, Some((32, 32)))
-        .or_else(|_| tray_icon::Icon::from_rgba(icon::rgba(32), 32, 32))
-        .expect("tray icon")
+/// The font of Sigil's windows: Segoe UI, or the installed one most like it.
+pub fn ui_font() -> gpui::SharedString {
+    static FONT: std::sync::OnceLock<gpui::SharedString> = std::sync::OnceLock::new();
+    #[cfg(target_os = "linux")]
+    let name = || sigil_overlay_win::text::family_for("Segoe UI").unwrap_or_else(|| "sans-serif".into()).into();
+    #[cfg(not(target_os = "linux"))]
+    let name = || "Segoe UI".into();
+    FONT.get_or_init(name).clone()
 }
 
 fn main() {
+    // Tesseract would otherwise read with several threads at once, which the game needs more.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("OMP_THREAD_LIMIT").is_none() {
+        // SAFETY: the first thing the program does: there is no other thread yet.
+        unsafe { std::env::set_var("OMP_THREAD_LIMIT", "1") };
+    }
     // Sigil has no console: SIGIL_LOG_FILE names a file for the log, and a crash of any
     // thread is always noted in crash.log beside the config (a dead scan thread would
     // otherwise only show as prices frozen on screen).
@@ -486,51 +497,26 @@ fn main() {
             });
         }
 
-        // Tray icon: the way to reach the settings and to quit.
-        let menu = tray_icon::menu::Menu::new();
-        let open_item = tray_icon::menu::MenuItem::new("Settings…", true, None);
-        let quit_item = tray_icon::menu::MenuItem::new("Quit Sigil", true, None);
-        menu.append_items(&[&open_item, &tray_icon::menu::PredefinedMenuItem::separator(), &quit_item]).ok();
-        let (open_id, quit_id) = (open_item.id().clone(), quit_item.id().clone());
-        {
-            let tx = tx.clone();
-            tray_icon::menu::MenuEvent::set_event_handler(Some(move |e: tray_icon::menu::MenuEvent| {
-                if e.id == open_id {
-                    tx.send(Event::OpenSettings).ok();
-                } else if e.id == quit_id {
-                    tx.send(Event::Quit).ok();
-                }
-            }));
-        }
-        {
-            let tx = tx.clone();
-            tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
-                // A left click opens the settings at once; the menu (Quit) is on right click.
-                if let tray_icon::TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                } = e
-                {
-                    tx.send(Event::OpenSettings).ok();
-                }
-            }));
-        }
         {
             let open_tx = tx.clone();
             updater::on_open_settings(move || {
                 open_tx.send(Event::OpenSettings).ok();
             });
         }
-        // No taskbar button: Sigil is reached from the tray icon, the Start menu and search.
-        let tray = tray_icon::TrayIconBuilder::new()
-            .with_tooltip("Sigil · Path of Exile 2 prices")
-            .with_icon(tray_icon_image())
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|err| tracing::warn!(%err, "no tray icon"))
-            .ok();
+        // Tray icon: the way to reach the settings and to quit. No taskbar button: Sigil is
+        // reached from the tray icon, the Start menu and search.
+        let tray = {
+            let (open_tx, quit_tx) = (tx.clone(), tx.clone());
+            tray::show(
+                &services.rt,
+                move || {
+                    open_tx.send(Event::OpenSettings).ok();
+                },
+                move || {
+                    quit_tx.send(Event::Quit).ok();
+                },
+            )
+        };
         // `sigil.exe --settings` opens the settings window at launch (for a shortcut).
         if first_run || std::env::args().any(|a| a == "--settings") {
             tx.send(Event::OpenSettings).ok();

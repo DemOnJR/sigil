@@ -53,30 +53,62 @@ struct Opened {
     under: bool,
 }
 
-/// Searches this copy of Sigil ran in the last few minutes, by shared-check key: the same
-/// item checked again costs the trade site nothing.
-type Kept = (std::time::Instant, PriceCheck, HashMap<String, Option<f64>>);
+/// The exalted value of each currency asked about (`None`: Sigil has no price for it).
+type RateMap = HashMap<String, Option<f64>>;
+
+/// A search this copy of Sigil ran in the last few minutes: when, what it found (with the
+/// listings loaded since) and the rates known.
+#[derive(Clone)]
+struct Kept {
+    at: std::time::Instant,
+    check: PriceCheck,
+    rates: RateMap,
+}
+
+/// Those searches by shared-check key: the same item checked again costs the trade site
+/// nothing.
 static RECENT: std::sync::Mutex<Vec<(String, Kept)>> = std::sync::Mutex::new(Vec::new());
 const RECENT_FOR: Duration = Duration::from_secs(600);
 const RECENT_MAX: usize = 24;
 
-fn recent(key: &str) -> Option<(PriceCheck, HashMap<String, Option<f64>>)> {
+fn recent(key: &str) -> Option<Kept> {
     let mut kept = RECENT.lock().ok()?;
-    kept.retain(|(_, (at, ..))| at.elapsed() < RECENT_FOR);
-    kept.iter().find(|(k, _)| k == key).map(|(_, (_, check, rates))| (check.clone(), rates.clone()))
+    kept.retain(|(_, k)| k.at.elapsed() < RECENT_FOR);
+    kept.iter().find(|(k, _)| k == key).map(|(_, k)| k.clone())
 }
 
-fn remember(key: &str, check: &PriceCheck, rates: &HashMap<String, Option<f64>>) {
+fn remember(key: &str, new: Kept) {
     let Ok(mut kept) = RECENT.lock() else { return };
-    kept.retain(|(k, (at, ..))| k != key && at.elapsed() < RECENT_FOR);
+    kept.retain(|(k, old)| k != key && old.at.elapsed() < RECENT_FOR);
     if kept.len() >= RECENT_MAX {
         kept.remove(0);
     }
-    kept.push((key.to_owned(), (std::time::Instant::now(), check.clone(), rates.clone())));
+    kept.push((key.to_owned(), new));
+}
+
+/// Add listings loaded and rates learned since to a kept search, unless a newer search took
+/// its place. It is no younger for it.
+fn amend(key: &str, check: &PriceCheck, rates: &RateMap) {
+    let Ok(mut kept) = RECENT.lock() else { return };
+    let Some((_, k)) = kept.iter_mut().find(|(k, old)| k == key && old.check.query_id == check.query_id) else { return };
+    if check.listings.len() > k.check.listings.len() {
+        k.check.listings = check.listings.clone();
+    }
+    k.rates.extend(rates.iter().map(|(c, r)| (c.clone(), *r)));
+}
+
+/// How long ago the listings on screen were asked for.
+fn checked_ago(age: Duration) -> String {
+    match age.as_secs() / 60 {
+        0 => "Checked just now".to_owned(),
+        m => format!("Checked {m} min ago"),
+    }
 }
 
 /// A finished trade search with every listing converted to exalted.
 struct TradeView {
+    /// When the trade site was asked.
+    at: std::time::Instant,
     check: PriceCheck,
     /// Value of each listing in exalted, when its currency has a known price.
     exalted: Vec<Option<f64>>,
@@ -87,12 +119,12 @@ struct TradeView {
     /// Exalted per Divine, to show large values in divines and pick the border tier.
     divine: Option<f64>,
     /// Exalted value of each currency seen so far (for listings fetched later).
-    rates: HashMap<String, Option<f64>>,
+    rates: RateMap,
 }
 
 impl TradeView {
-    fn new(check: PriceCheck, rates: HashMap<String, Option<f64>>, item: &Item) -> Self {
-        let mut view = TradeView { check, exalted: Vec::new(), estimate: None, own: crate::compare::rolled(item), alike: Vec::new(), divine: None, rates };
+    fn new(Kept { at, check, rates }: Kept, item: &Item) -> Self {
+        let mut view = TradeView { at, check, exalted: Vec::new(), estimate: None, own: crate::compare::rolled(item), alike: Vec::new(), divine: None, rates };
         view.reprice();
         view
     }
@@ -140,7 +172,7 @@ async fn add_rates(
     api: &crate::api::PriceApi,
     league: &str,
     currencies: impl IntoIterator<Item = String>,
-    rates: &mut HashMap<String, Option<f64>>,
+    rates: &mut RateMap,
 ) {
     rates.entry("exalted".into()).or_insert(Some(1.0));
     // Each once: an API that does not answer is not asked again for every listing.
@@ -163,7 +195,7 @@ async fn add_rates(
 
 /// Whether the currency of every listing has been answered for: only then is the estimate
 /// made from all the prices it should be.
-fn all_rated(listings: &[Listing], rates: &HashMap<String, Option<f64>>) -> bool {
+fn all_rated(listings: &[Listing], rates: &RateMap) -> bool {
     listings.iter().all(|l| rates.contains_key(&l.currency))
 }
 
@@ -382,8 +414,12 @@ pub struct Panel {
     _resize_task: Option<Task<()>>,
     /// The trade site asked us to wait until then (rate limit); counts down in the UI.
     retry_at: Option<std::time::Instant>,
-    /// Key of the search on screen: Search on the same one asks the trade site again.
+    /// Key of the search on screen.
     shown_key: Option<String>,
+    /// Why Refresh got nothing; the listings it was to replace stay on screen.
+    refresh_error: Option<SharedString>,
+    /// Asks for the rates missing from the listings on screen.
+    _rates_task: Option<Task<()>>,
     /// Searches left when the popup opened without searching, to keep some in reserve.
     held: Option<sigil_trade::ratelimit::Budget>,
     _countdown: Option<Task<()>>,
@@ -694,6 +730,8 @@ impl Panel {
             _resize_task: None,
             retry_at: None,
             shown_key: None,
+            refresh_error: None,
+            _rates_task: None,
             held: None,
             _countdown: None,
             _price_task: price_task,
@@ -873,6 +911,8 @@ impl Panel {
     fn drop_pending(&mut self) {
         self._search_task = None;
         self.more_task = None;
+        self._rates_task = None;
+        self.refresh_error = None;
         self.row_note = None;
         self.close_seller();
         if matches!(self.trade, Load::Loading) {
@@ -1233,13 +1273,8 @@ impl Panel {
             self.search(cx);
             return;
         };
-        if let Some((check, rates)) = recent(&key) {
-            let view = TradeView::new(check, rates, &self.item);
-            if let (Some(at), Some(e)) = (self.at, view.estimate) {
-                crate::overlay::pin_checked(at, e.value);
-            }
-            self.trade = Load::Ready(view);
-            self.shown_key = Some(key);
+        if let Some(kept) = recent(&key) {
+            self.show_kept(key, kept, cx);
             return;
         }
         let (league, s) = (self.league.clone(), self.services.clone());
@@ -1318,9 +1353,77 @@ impl Panel {
         }));
     }
 
-    /// The live search on the trade site (Search, Enter, Load sellers).
+    /// Show a search kept from the last few minutes, with nothing asked of the trade site.
+    fn show_kept(&mut self, key: String, kept: Kept, cx: &mut Context<Self>) {
+        let view = TradeView::new(kept, &self.item);
+        self.pin(&view);
+        self.shared = None;
+        self.trade = Load::Ready(view);
+        self.shown_key = Some(key);
+        self.dirty = false;
+        self.complete_rates(cx);
+    }
+
+    /// Put the estimate on the item's slot, once it is made from every price it should be.
+    fn pin(&self, view: &TradeView) {
+        if let (Some(at), Some(e)) = (self.at, view.estimate)
+            && all_rated(&view.check.listings, &view.rates)
+        {
+            crate::overlay::pin_checked(at, e.value);
+        }
+    }
+
+    /// Ask Sigil's server again for the rates it could not give for the listings on screen.
+    fn complete_rates(&mut self, cx: &mut Context<Self>) {
+        let (Load::Ready(view), Some(key)) = (&self.trade, self.shown_key.clone()) else { return };
+        if all_rated(&view.check.listings, &view.rates) {
+            return;
+        }
+        let (check, mut rates, league, s) = (view.check.clone(), view.rates.clone(), self.league.clone(), self.services.clone());
+        let api = s.api.clone();
+        self._rates_task = Some(cx.spawn(async move |this, cx| {
+            let rates = s
+                .run(async move {
+                    add_rates(&api, &league, check.listings.iter().map(|l| l.currency.clone()), &mut rates).await;
+                    amend(&key, &check, &rates);
+                    rates
+                })
+                .await;
+            this.update(cx, |p, cx| {
+                if let (Some(rates), Load::Ready(view)) = (rates, &mut p.trade) {
+                    view.rates.extend(rates);
+                    view.reprice();
+                }
+                if let Load::Ready(view) = &p.trade {
+                    p.pin(view);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Search, Enter, Load sellers: the answer of the last few minutes if there is one, the
+    /// trade site otherwise.
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.search_or_refresh(false, cx);
+    }
+
+    /// `fresh`: ask the trade site even when the same search was just run (Refresh).
+    fn search_or_refresh(&mut self, fresh: bool, cx: &mut Context<Self>) {
         if matches!(self.trade, Load::Loading) {
+            return;
+        }
+        // Pressed again with nothing changed: what is on screen is the answer, and listings
+        // still loading go on doing so.
+        if !fresh
+            && let Load::Ready(view) = &self.trade
+            && view.at.elapsed() < RECENT_FOR
+            && self.shown_key.is_some()
+            && self.shown_key == self.check_key()
+        {
+            self.dirty = false;
+            self.complete_rates(cx);
             return;
         }
         self.drop_pending();
@@ -1339,17 +1442,8 @@ impl Panel {
         self.found = self.asked_for();
         self.found_with = self.extras.iter().map(Extra::says).collect::<Vec<_>>().join(", ");
         let band = self.band_to_report();
-        // The same search from the last few minutes is still here; Search on the one
-        // already on screen is a request for fresh listings.
-        if self.shown_key.as_deref() != Some(key.as_str()) && let Some((check, rates)) = recent(&key) {
-            let view = TradeView::new(check, rates, &self.item);
-            if let (Some(at), Some(e)) = (self.at, view.estimate) {
-                crate::overlay::pin_checked(at, e.value);
-            }
-            self.shared = None;
-            self.trade = Load::Ready(view);
-            self.shown_key = Some(key);
-            self.dirty = false;
+        if !fresh && let Some(kept) = recent(&key) {
+            self.show_kept(key, kept, cx);
             return;
         }
         let share = cx.global::<crate::settings::Settings>().0.share_checks;
@@ -1361,6 +1455,7 @@ impl Panel {
         self.dirty = false;
         self.retry_at = None;
         self._countdown = None;
+        let asked = key.clone();
         self._search_task = Some(cx.spawn(async move |this, cx| {
             // The result is kept and shared from the network thread: a popup closed or
             // replaced before the answer comes loses neither.
@@ -1370,12 +1465,12 @@ impl Panel {
                     let mut rates = HashMap::new();
                     let currencies: Vec<String> = check.listings.iter().map(|l| l.currency.clone()).collect();
                     add_rates(&api, &league, currencies, &mut rates).await;
-                    // With a rate missing the estimate is off: it is then neither kept nor shared.
+                    // With a rate missing the estimate is off: it is then not shared, and the
+                    // rate is asked for again when the search is next looked at.
                     let complete = all_rated(&check.listings, &rates);
-                    if complete {
-                        remember(&key, &check, &rates);
-                    }
-                    let view = TradeView::new(check, rates, &item);
+                    let kept = Kept { at: std::time::Instant::now(), check, rates };
+                    remember(&key, kept.clone());
+                    let view = TradeView::new(kept, &item);
                     // Share the summary (prices and a count, nothing about sellers) so the
                     // next player with this search doesn't need the trade site.
                     let converted = view.estimate.is_some() || view.check.total == 0;
@@ -1395,14 +1490,11 @@ impl Panel {
                 })
                 .await;
             this.update(cx, |p, cx| {
+                let old = if fresh && !matches!(result, Some(Ok(_))) { recent(&asked) } else { None };
                 p.trade = match result {
                     Some(Ok((key, view))) => {
                         p.shown_key = Some(key);
-                        if let (Some(at), Some(e)) = (p.at, view.estimate)
-                            && all_rated(&view.check.listings, &view.rates)
-                        {
-                            crate::overlay::pin_checked(at, e.value);
-                        }
+                        p.pin(&view);
                         Load::Ready(view)
                     }
                     Some(Err(sigil_trade::TradeError::RateLimited(wait))) => {
@@ -1412,6 +1504,13 @@ impl Panel {
                     Some(Err(e)) => Load::Failed(e.to_string().into()),
                     None => Load::Failed("background runtime stopped".into()),
                 };
+                // Nothing newer to be had: back to the listings Refresh was pressed on.
+                if let Some(old) = old
+                    && let Load::Failed(why) = &p.trade
+                {
+                    p.refresh_error = Some(why.clone());
+                    p.show_kept(asked, old, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -1425,19 +1524,21 @@ impl Panel {
         if self.more_task.is_some() {
             return;
         }
-        let (Load::Ready(view), Some(client)) = (&self.trade, self.services.trade.clone()) else { return };
+        let (Load::Ready(view), Some(client), Some(key)) = (&self.trade, self.services.trade.clone(), self.shown_key.clone()) else { return };
         if view.check.next_page().is_empty() {
             return;
         }
-        let (check, mut rates, league, s) = (view.check.clone(), view.rates.clone(), self.league.clone(), self.services.clone());
+        let (mut check, mut rates, league, s) = (view.check.clone(), view.rates.clone(), self.league.clone(), self.services.clone());
         let api = s.api.clone();
         self.more_task = Some(cx.spawn(async move |this, cx| {
             let result = s
                 .run(async move {
                     let more = client.fetch_more(&check).await?;
                     // The listings already shown too: a rate that could not be had is asked for again.
-                    let currencies: Vec<String> = check.listings.iter().chain(&more).map(|l| l.currency.clone()).collect();
-                    add_rates(&api, &league, currencies, &mut rates).await;
+                    check.listings.extend(more.iter().cloned());
+                    add_rates(&api, &league, check.listings.iter().map(|l| l.currency.clone()), &mut rates).await;
+                    // Kept from here: a popup closed before they come does not lose them.
+                    amend(&key, &check, &rates);
                     Ok::<_, sigil_trade::TradeError>((more, rates))
                 })
                 .await;
@@ -1447,7 +1548,7 @@ impl Panel {
                     (Some(Ok((more, rates))), Load::Ready(view)) => {
                         let had_all = all_rated(&view.check.listings, &view.rates);
                         view.check.listings.extend(more);
-                        view.rates = rates;
+                        view.rates.extend(rates);
                         view.reprice();
                         // The price did not go on its slot while a rate was missing.
                         if let (Some(at), Some(e)) = (p.at, view.estimate)
@@ -4643,9 +4744,42 @@ impl Panel {
                         self.found
                     )),
                 )
+                .child(self.render_age(view, cx))
                 .when(!view.check.listings.is_empty(), |d| d.child(self.render_listings(view, cx)))
             }
         }
+    }
+
+    /// How old the listings on screen are, and the button that asks the trade site for new ones.
+    fn render_age(&self, view: &TradeView, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let left = self.retry_at.map_or(0, |at| at.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil() as u64);
+        // As tall without the button: the listings stay where they are.
+        let row = div().min_h(px(24.)).flex().items_center().justify_between().gap_2().text_xs().text_color(rgb(MUTED));
+        let row = match &self.refresh_error {
+            _ if left > 0 => return row.child(checked_ago(view.at.elapsed())).child(div().text_color(rgb(0xe0b050)).child(format!("Trade site busy, retry in {left} s"))),
+            Some(e) if self.retry_at.is_none() => row.child(div().min_w_0().text_color(rgb(DOWN)).child(format!("Not refreshed: {e}"))),
+            _ => row.child(checked_ago(view.at.elapsed())),
+        };
+        row.when(self.services.trade.is_some() && !self.dirty, |d| {
+            d.child(
+                div()
+                    .id("refresh")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .text_color(rgb(TEXT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SURFACE)))
+                    .child("Refresh")
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.search_or_refresh(true, cx);
+                        cx.notify();
+                    })),
+            )
+        })
     }
 
     /// When nothing is listed: one search further away that finds more, on a click.
@@ -5028,6 +5162,47 @@ fn paint_chart(bounds: Bounds<Pixels>, points: &[Point], window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_search_gains_listings_and_rates_but_no_time() {
+        let listing = |currency: &str| Listing { amount: 1.0, currency: currency.into(), seller: String::new(), indexed: String::new(), whisper: None, item: None };
+        let check = |id: &str, listings: Vec<Listing>| PriceCheck {
+            total: 20,
+            listings,
+            url: String::new(),
+            query_id: id.into(),
+            hashes: Vec::new(),
+            query: serde_json::Value::Null,
+            league: String::new(),
+        };
+        let at = std::time::Instant::now();
+        // A rate that could not be had does not keep the search from being kept.
+        remember("k", Kept { at, check: check("a", vec![listing("divine")]), rates: HashMap::new() });
+        assert!(!all_rated(&recent("k").unwrap().check.listings, &recent("k").unwrap().rates));
+
+        amend("k", &check("a", vec![listing("divine"), listing("exalted")]), &HashMap::from([("exalted".to_owned(), Some(1.0))]));
+        // Told later, by a task that started with fewer listings: neither takes from the other.
+        amend("k", &check("a", vec![listing("divine")]), &HashMap::from([("divine".to_owned(), Some(300.0))]));
+        // From before the search was run again.
+        amend("k", &check("old", vec![listing("chaos"), listing("chaos"), listing("chaos")]), &HashMap::from([("chaos".to_owned(), None)]));
+        let kept = recent("k").unwrap();
+        assert_eq!((kept.at, kept.check.listings.len(), kept.rates.len()), (at, 2, 2));
+        assert!(all_rated(&kept.check.listings, &kept.rates));
+
+        remember("k", Kept { at, check: check("b", Vec::new()), rates: HashMap::new() });
+        assert_eq!(recent("k").unwrap().check.query_id, "b");
+        if let Some(long_ago) = at.checked_sub(RECENT_FOR) {
+            remember("k", Kept { at: long_ago, check: check("c", Vec::new()), rates: HashMap::new() });
+            assert!(recent("k").is_none());
+        }
+    }
+
+    #[test]
+    fn the_age_of_the_listings_is_told_in_minutes() {
+        assert_eq!(checked_ago(Duration::from_secs(59)), "Checked just now");
+        assert_eq!(checked_ago(Duration::from_secs(60)), "Checked 1 min ago");
+        assert_eq!(checked_ago(Duration::from_secs(599)), "Checked 9 min ago");
+    }
 
     #[test]
     fn the_tiers_shown_fit_the_window() {

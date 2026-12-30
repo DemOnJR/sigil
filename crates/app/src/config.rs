@@ -46,8 +46,10 @@ pub struct Config {
     /// in (the trade site's names; empty for any). Kept from one item to the next.
     pub popup_listed: String,
     pub popup_priced: String,
-    /// Price tablets and waystones from their tooltip (one trade search per item).
-    pub tooltip_prices: bool,
+    /// Price rare gear, tablets and waystones as soon as the mouse is on them. Off unless asked
+    /// for: each takes one of the trade site's searches from the price checks. (Another name
+    /// than the setting had while it was on by default, so that it is off for everyone.)
+    pub hover_prices: bool,
     /// Upload the summary of each live trade search (prices and counts only) so other Sigil
     /// users get the same search from the API. Reading shared checks always works.
     pub share_checks: bool,
@@ -96,7 +98,7 @@ impl Default for Config {
             popup_mode: PopupMode::Minus10,
             popup_listed: String::new(),
             popup_priced: String::new(),
-            tooltip_prices: true,
+            hover_prices: false,
             share_checks: true,
             screen_prices: true,
             labels_inventory: Show::Always,

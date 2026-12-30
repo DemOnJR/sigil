@@ -381,7 +381,7 @@ impl Board {
     fn draw(&mut self, cx: &mut AsyncApp) {
         let (status, tooltips, share, unit) = cx.update(|cx| {
             let c = &cx.global::<crate::settings::Settings>().0;
-            (c.trade_status, c.tooltip_prices, c.share_checks, c.price_unit)
+            (c.trade_status, c.hover_prices, c.share_checks, c.price_unit)
         });
         // Prices are per league and listing status: a change makes them all stale.
         let market = (self.services.league(), status.id());
@@ -474,7 +474,9 @@ impl Board {
                 (Some(rare), _) => price_rare(&services, &market.0, rare, status, share).await,
                 (None, Some(trade)) => {
                     tracing::info!(kind = %query.kind, mods = query.filters.len(), "tooltip price search");
-                    let out = price_tooltip(&services, trade, &market.0, &query.body(status), share).await;
+                    let mut body = query.body(status);
+                    sigil_trade::reach::fit(&mut body);
+                    let out = price_tooltip(&services, trade, &market.0, &body, share).await;
                     if let Err(err) = &out {
                         tracing::warn!(%err, "tooltip price search failed");
                     }
@@ -541,12 +543,16 @@ async fn price_rare(
     }
     // Items with at least 90% of each mod that tells this one apart: what the popup asks at
     // "-10%" with all of them ticked (a tooltip shows no tiers to choose by).
-    let chosen: Vec<sigil_trade::ModFilter> =
+    let mut chosen: Vec<sigil_trade::ModFilter> =
         sigil_trade::identity(&item, stats).into_iter().map(|index| sigil_trade::as_much(&item, stats, index, sigil_trade::BROAD)).collect();
+    sigil_trade::by_worth(&item, &mut chosen);
     let mut body = sigil_trade::build_query(&item, stats, &chosen, status);
     if let Some(kind) = any_base {
         sigil_trade::any_base(&mut body, kind);
     }
+    // With some of its mods left out it is no search of the band, and an estimate only.
+    let whole = sigil_trade::reach::fit(&mut body).is_empty();
+    let band = band.filter(|_| whole);
     let mut out = price_tooltip(services, trade, league, &body, share).await;
     // Nothing listed has all of its mods: what items with all but one of them are listed
     // for. Shown as an estimate ("~"), and not filed as a search of similar items, which it
@@ -554,7 +560,8 @@ async fn price_rare(
     let mut loose = false;
     if matches!(out, Ok((None, _)))
         // With under four mods, one fewer says too little.
-        && let Some(wider) = sigil_trade::all_but_one(&body, 4)
+        && whole
+        && let Some(wider) = sigil_trade::all_but_one(&body, 4).filter(sigil_trade::reach::fits).or_else(|| one_less(&body))
     {
         loose = true;
         // A second search: it waits for its own turn, so hovering never sends more than one
@@ -577,6 +584,13 @@ async fn price_rare(
             (None, Some(retry_in(&err)))
         }
     }
+}
+
+/// The search without the last of its mods, of four or more.
+fn one_less(body: &serde_json::Value) -> Option<serde_json::Value> {
+    sigil_trade::all_but_one(body, 4)?;
+    let mut less = body.clone();
+    sigil_trade::reach::give_up(&mut less).map(|_| less)
 }
 
 /// Start the scanner thread and the UI task that turns its scenes into labels.

@@ -671,9 +671,9 @@ impl SettingsView {
             )
             .into_any_element(),
             Self::row(
-                "Tablet and waystone prices",
-                "Prices a tablet or waystone from its tooltip: one trade search per item.",
-                Self::toggle("tooltip-prices", config.tooltip_prices, cx, |c| c.tooltip_prices = !c.tooltip_prices),
+                "Price check on hover",
+                "Searches for rare gear, tablets and waystones as soon as the mouse is on them. Uses up trade searches; off, only your shortcut does.",
+                Self::toggle("hover-prices", config.hover_prices, cx, |c| c.hover_prices = !c.hover_prices),
             )
             .into_any_element(),
             Self::row(

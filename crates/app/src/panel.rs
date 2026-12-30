@@ -502,6 +502,8 @@ pub struct Panel {
     extras: Vec<Extra>,
     /// What the search on screen asked for on top (`extras` may have changed since).
     found_with: String,
+    /// The modifiers it did not ask for, to fit what the trade site takes at once.
+    found_without: String,
     /// Where the item is on screen, kept while there are `extras`: a search for another
     /// item's worth must not be pinned on this one.
     at_kept: Option<(i32, i32)>,
@@ -787,6 +789,7 @@ impl Panel {
             bonuses: None,
             extras: Vec::new(),
             found_with: String::new(),
+            found_without: String::new(),
             at_kept: None,
             _upgrade_task: None,
             _ticker: ticker,
@@ -956,7 +959,7 @@ impl Panel {
     /// The shared-check key of the search the popup would run now.
     fn check_key(&self) -> Option<String> {
         let stats = self.services.stats.get()?;
-        Some(sigil_trade::check_key(&self.league, &self.query(&stats)))
+        Some(sigil_trade::check_key(&self.league, &self.query(&stats).0))
     }
 
     /// Keep the popup's choices for the next item: the mode, the listing type, how new and
@@ -973,23 +976,73 @@ impl Panel {
         });
     }
 
-    /// The search as the popup stands.
-    fn query(&self, stats: &sigil_trade::StatIndex) -> serde_json::Value {
-        let mut query = sigil_trade::build_query(&self.search, stats, &self.chosen_filters(), self.status);
-        if self.loose {
-            query = sigil_trade::all_but_one(&query, 2).unwrap_or(query);
+    /// The search as the popup stands, made to fit what the trade site takes at once, and the
+    /// modifiers left out for that.
+    fn query(&self, stats: &sigil_trade::StatIndex) -> (serde_json::Value, Vec<String>) {
+        use sigil_trade::reach;
+        let mut chosen = self.chosen_filters();
+        sigil_trade::by_worth(&self.search, &mut chosen);
+        let plain = sigil_trade::build_query(&self.search, stats, &chosen, self.status);
+        if self.loose
+            && let Some(wider) = sigil_trade::all_but_one(&plain, 2).map(|q| self.narrowed(q)).filter(reach::fits)
+        {
+            return (wider, Vec::new());
         }
+        let mut query = self.narrowed(plain);
+        let mut out = reach::fit(&mut query);
+        if self.loose {
+            // "Any one of them missing" is too much to ask: then without the least of them.
+            out.extend(reach::give_up(&mut query));
+        } else if self.close && out.is_empty() {
+            let mut closer = query.clone();
+            sigil_trade::most_of(&mut closer, &self.search, stats, &self.other_rolls());
+            if reach::fits(&closer) {
+                query = closer;
+            }
+        }
+        let name = |id: &String| {
+            let extra = self.extras.iter().find(|e| e.stat == *id).map(|e| e.text.clone());
+            let own = || {
+                let m = chosen.iter().filter_map(|f| self.search.mods.get(f.index)).find(|m| stats.find(&self.search, m).is_some_and(|f| f.ids.contains(&id.as_str())))?;
+                Some(m.template())
+            };
+            let prop = || self.props.iter().find(|(p, _)| p.key == *id).map(|(p, _)| p.label.to_owned());
+            named(&extra.or_else(own).or_else(prop).unwrap_or_default())
+        };
+        (query, out.iter().map(name).collect())
+    }
+
+    /// The search with nothing left out, on the trade website: the player's browser may be
+    /// logged in there and allowed more. Sigil itself never logs in or sees a cookie.
+    fn full_url(&self) -> Option<String> {
+        let stats = self.services.stats.get()?;
+        let query = self.narrowed(sigil_trade::build_query(&self.search, &stats, &self.chosen_filters(), self.status));
+        Some(sigil_trade::query_url(&self.league, &query))
+    }
+
+    /// Whether the trade site takes the search with "at least so many of its other bonuses".
+    fn others_fit(&self) -> bool {
+        self.services.stats.get().is_some_and(|stats| {
+            let mut query = self.narrowed(sigil_trade::build_query(&self.search, &stats, &self.chosen_filters(), self.status));
+            sigil_trade::most_of(&mut query, &self.search, &stats, &self.other_rolls());
+            sigil_trade::reach::fits(&query)
+        })
+    }
+
+    /// A search for the modifiers ticked, with everything else the popup asks for.
+    fn narrowed(&self, mut query: serde_json::Value) -> serde_json::Value {
         if self.search.corrupted && !self.match_corrupted {
             sigil_trade::any_corruption(&mut query);
-        }
-        if self.close && !self.loose {
-            sigil_trade::most_of(&mut query, &self.search, stats, &self.other_rolls());
         }
         if let Some((kind, true)) = self.any_base {
             sigil_trade::any_base(&mut query, kind);
         }
         for (p, _) in self.props.iter().filter(|(_, on)| *on) {
             sigil_trade::require(&mut query, p.group, p.key, self.least(p));
+            if p.group == "stat" {
+                // Ticked by hand, as the bonuses below: the last to be left out.
+                sigil_trade::and_filters(&mut query).rotate_right(1);
+            }
         }
         sigil_trade::listed_within(&mut query, sigil_trade::LISTED[self.listed].0);
         sigil_trade::priced_in(&mut query, sigil_trade::PRICED[self.priced].0);
@@ -1000,7 +1053,7 @@ impl Panel {
                     filter["value"][key] = bound.into();
                 }
             }
-            sigil_trade::and_filters(&mut query).push(filter);
+            sigil_trade::and_filters(&mut query).insert(0, filter);
         }
         query
     }
@@ -1244,7 +1297,8 @@ impl Panel {
             && self.match_corrupted
             && !self.loose
             // Closer items than the band is of.
-            && !(self.close && sigil_trade::most(self.other_rolls().len()).is_some())
+            && !(self.close && sigil_trade::most(self.other_rolls().len()).is_some() && self.others_fit())
+            && self.found_without.is_empty()
             && self.listed == 0
             && self.priced == 0
             && self.props.iter().all(|(_, on)| !on)
@@ -1269,6 +1323,7 @@ impl Panel {
         self.loose = false;
         self.found = self.asked_for();
         self.found_with = self.extras.iter().map(Extra::says).collect::<Vec<_>>().join(", ");
+        self.found_without = self.services.stats.get().map(|stats| self.query(&stats).1.join(", ")).unwrap_or_default();
         let Some(key) = self.check_key() else {
             self.search(cx);
             return;
@@ -1435,7 +1490,8 @@ impl Panel {
             self.trade = Load::Failed("trade stat list still loading, try Search again".into());
             return;
         };
-        let query = self.query(&stats);
+        let (query, without) = self.query(&stats);
+        self.found_without = without.join(", ");
         let key = sigil_trade::check_key(&self.league, &query);
         self.held = None;
         self.similar = None;
@@ -1500,6 +1556,13 @@ impl Panel {
                     Some(Err(sigil_trade::TradeError::RateLimited(wait))) => {
                         p.start_countdown(wait, cx);
                         Load::Failed("rate limited".into())
+                    }
+                    // Less fits than was thought: once more, asking for less.
+                    Some(Err(sigil_trade::TradeError::TooComplex { again: true })) => {
+                        p.trade = Load::Skipped;
+                        p.search_or_refresh(fresh, cx);
+                        cx.notify();
+                        return;
                     }
                     Some(Err(e)) => Load::Failed(e.to_string().into()),
                     None => Load::Failed("background runtime stopped".into()),
@@ -4397,7 +4460,7 @@ impl Panel {
         };
         let corrupted = self.search.corrupted && sigil_trade::asks_corruption(&self.search);
         let others = self.other_rolls().len();
-        let most = sigil_trade::most(others);
+        let most = sigil_trade::most(others).filter(|_| self.others_fit());
         if last_block.is_some() && (corrupted || self.any_base.is_some() || most.is_some()) {
             list = list.child(div().my_1().h(px(1.)).w_full().bg(rgba(BORDER)));
         }
@@ -4744,6 +4807,30 @@ impl Panel {
                         self.found
                     )),
                 )
+                .when(!self.found_without.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().min_w_0().text_color(rgb(0xe0b050)).child(format!("Left out, too much for one search: {}", self.found_without)))
+                            .child(
+                                div()
+                                    .id("full-search")
+                                    .flex_shrink_0()
+                                    .text_color(rgb(ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .child("Full search ↗")
+                                    .on_click(cx.listener(|p, _, _, cx| {
+                                        if let Some(url) = p.full_url() {
+                                            cx.open_url(&url);
+                                        }
+                                    })),
+                            ),
+                    )
+                })
                 .child(self.render_age(view, cx))
                 .when(!view.check.listings.is_empty(), |d| d.child(self.render_listings(view, cx)))
             }
@@ -4807,7 +4894,7 @@ impl Panel {
             && self.services.stats.get().is_some_and(|stats| {
                 sigil_trade::all_but_one(&sigil_trade::build_query(&self.search, &stats, &self.chosen_filters(), self.status), 2).is_some()
             });
-        let others = self.close && !self.loose && sigil_trade::most(self.other_rolls().len()).is_some();
+        let others = self.close && !self.loose && sigil_trade::most(self.other_rolls().len()).is_some() && self.others_fit();
         if !one_less && !rolls && !others {
             return None;
         }

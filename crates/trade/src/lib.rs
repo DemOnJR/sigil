@@ -13,6 +13,7 @@
 
 mod choose;
 pub mod ratelimit;
+pub mod reach;
 
 pub use choose::*;
 
@@ -35,6 +36,10 @@ pub enum TradeError {
     /// Said plainly: the address that failed is no use to the player.
     #[error("the trade site did not answer. Press Search to try again")]
     Http(#[from] reqwest::Error),
+    /// Turned down for asking too much at once. `again`: what fits was lowered, so the same
+    /// search made anew ([`reach::fit`]) asks for less.
+    #[error("this is too much for the trade site to look for at once. Untick a modifier and press Search")]
+    TooComplex { again: bool },
     #[error("trade site error {code}: {message}")]
     Api { code: i64, message: String },
     /// The site itself failed (502-504 is asked once more first, when the limits allow it soon).
@@ -647,6 +652,9 @@ pub struct SearchResult {
     pub id: String,
     pub total: u64,
     pub result: Vec<String>,
+    /// How much the site found this search to ask for ([`reach`]).
+    #[serde(default)]
+    complexity: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -819,8 +827,14 @@ impl PriceCheck {
     pub fn seller_url(&self, account: &str) -> String {
         let mut query = self.query.clone();
         query["query"]["filters"]["trade_filters"] = json!({ "filters": { "account": { "input": account } } });
-        format!("{TRADE_ORIGIN}/trade2/search/poe2/{}?q={}", encode(&self.league), encode(&query.to_string()))
+        query_url(&self.league, &query)
     }
+}
+
+/// A search not run yet, as a trade-website link: the website runs it as whoever is logged in
+/// there, who may ask for more at once than Sigil may ([`reach`]).
+pub fn query_url(league: &str, body: &Value) -> String {
+    format!("{TRADE_ORIGIN}/trade2/search/poe2/{}?q={}", encode(league), encode(&body.to_string()))
 }
 
 pub struct TradeClient {
@@ -878,8 +892,17 @@ impl TradeClient {
 
     pub async fn search(&self, league: &str, body: &Value) -> Result<SearchResult, TradeError> {
         let url = format!("{TRADE_ORIGIN}/api/trade2/search/poe2/{}", encode(league));
-        let resp = self.send(&self.search_limit, self.http.post(url).json(body)).await?;
-        Ok(resp.json().await?)
+        let resp = match self.send(&self.search_limit, self.http.post(url).json(body)).await {
+            Err(TradeError::Api { message, .. }) if message.contains("too complex") => {
+                return Err(TradeError::TooComplex { again: reach::lower(body) });
+            }
+            resp => resp?,
+        };
+        let found: SearchResult = resp.json().await?;
+        if let Some(counted) = found.complexity {
+            reach::learn(body, counted);
+        }
+        Ok(found)
     }
 
     pub async fn fetch(&self, query_id: &str, hashes: &[String]) -> Result<Vec<Listing>, TradeError> {

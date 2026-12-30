@@ -364,6 +364,18 @@ pub fn identity(item: &Item, stats: &StatIndex) -> Vec<usize> {
         .collect()
 }
 
+/// Put the filters a price hangs on most first: when a search has room for a few only, those
+/// are asked for ([`crate::reach::fit`]).
+pub fn by_worth(item: &Item, filters: &mut [ModFilter]) {
+    filters.sort_by_key(|f| {
+        let Some(m) = item.mods.get(f.index) else { return (true, u32::MAX) };
+        let text = normalize(&m.template());
+        let sought = m.kind == ModKind::Pseudo || ["to level of", "# to spirit", "increased movement speed"].iter().any(|t| text.contains(t));
+        // No tier is told of: between the good ones and the others.
+        (minor_kind(m), if sought { 0 } else { m.tier.map_or(3, u32::from) })
+    });
+}
+
 /// The filter for items with as much of a modifier as `item` has, less a tolerance.
 pub fn as_much(item: &Item, stats: &StatIndex, index: usize, tolerance: f64) -> ModFilter {
     let (min, max) = item.mods.get(index).map_or((None, None), |m| Row::new(item, m, Some(stats)).bounds(tolerance));
